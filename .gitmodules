@@ -1,0 +1,4 @@
+[submodule "external/psprecomp"]
+	path = external/psprecomp
+	url = https://github.com/vVKamiVv/psprecomp.git
+	branch = persona
