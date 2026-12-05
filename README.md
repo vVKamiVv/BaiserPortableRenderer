@@ -32,7 +32,7 @@ software rasterizer on the same display list: a frame that differs means a bug i
 4. Smooth frame rates: in-between frames from interpolated camera and object matrices, for
    games whose logic runs at 30 or 60 fps.
 5. The rest of the GE, for games that use it: stencil (the framebuffer alpha), colour test,
-   logic ops, write masks, skinning, morphing, patches, block transfers, mip levels and
+   logic ops, write masks, skinning, patches, block transfers, mip levels and
    texture projection. Each is added to psprecomp's software rasterizer first (its
    `docs/RENDERER.md`, "Not yet built"), then here.
 
