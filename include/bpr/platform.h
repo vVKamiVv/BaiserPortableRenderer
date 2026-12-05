@@ -2,9 +2,11 @@
  *
  * A window that shows the PSP display, turns the keyboard and a gamepad into
  * sceCtrl input, and an audio output. It replaces psprecomp's Win32 window
- * (psprecomp/window.h) with the same contract: the window runs on a host
- * thread of its own and reads the game's front buffer once per display
- * refresh, so it never waits on the game and the game never waits on it.
+ * (psprecomp/window.h). The window lives on the process's main thread, as
+ * macOS requires, so the host runs the game on a thread of its own: open the
+ * window on the main thread, start the game's thread, then run the window's
+ * loop on the main thread. The window reads the game's front buffer, so it
+ * never waits on the game and the game never waits on it.
  *
  *   Keyboard            Gamepad (by position)   PSP
  *   arrows              d-pad                   d-pad
@@ -17,11 +19,14 @@
  *   Enter               Start                   Start
  *   Backspace           Back / Select           Select
  *
- *   F11, Alt+Enter      borderless fullscreen on and off
- *   F2                  sharp (nearest) or smooth (linear) scaling
+ *   F11                 borderless fullscreen on and off
+ *   Alt+Enter           exclusive fullscreen on and off
+ *   F2                  scaling: sharp bilinear (the default), nearest, linear
  *
  * The picture is drawn through SDL's GPU API (Direct3D 12, Vulkan or Metal),
- * scaled to the window with the PSP's aspect, at the display's refresh rate.
+ * scaled to the window with the PSP's aspect. It is presented when the game
+ * shows a new picture, with vsync, so a variable-refresh display follows the
+ * game's frame rate.
  */
 #ifndef BPR_PLATFORM_H
 #define BPR_PLATFORM_H
@@ -33,11 +38,15 @@ extern "C" {
 #endif
 
 /* Open the window, `scale` times the PSP's 480x272, or with `scale` 0 as
- * large a whole multiple as fits most of the screen. Returns 0 once the
- * window is open, -1 if it could not be. */
-int bpr_window_start(const char *title, int scale);
+ * large a whole multiple as fits most of the screen. Call on the main thread.
+ * Returns 0 once the window is open, -1 if it could not be. */
+int bpr_window_open(const char *title, int scale);
 
-/* Nonzero once the user has closed the window. */
+/* Run the window on the main thread: input, presenting, until the user closes
+ * it or `quit` (if not NULL) returns nonzero. */
+void bpr_window_run(int (*quit)(void));
+
+/* Nonzero once the window has closed. Any thread may ask. */
 int bpr_window_closed(void);
 
 /* Play 16-bit stereo at `rate` Hz on the default device. The device thread
