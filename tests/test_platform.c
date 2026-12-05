@@ -1,0 +1,38 @@
+/* The platform layer's arithmetic: where the picture goes in a window, and a
+ * stick to the PSP's axes. No window is opened, so this runs anywhere. */
+
+#include "bpr/platform.h"
+
+#include <stdio.h>
+
+/* psprecomp's, which a host links; unused here. */
+int psp_display_read(uint32_t *out) { (void)out; return -1; }
+void psp_ctrl_set(uint32_t buttons, uint8_t ax, uint8_t ay) { (void)buttons; (void)ax; (void)ay; }
+
+static int failures;
+
+#define CHECK(cond, ...) \
+    do { if (!(cond)) { fprintf(stderr, "FAIL %s:%d: ", __FILE__, __LINE__); fprintf(stderr, __VA_ARGS__); \
+                        fputc('\n', stderr); failures++; } } while (0)
+
+int main(void) {
+    int x, y, w, h;
+    bpr_fit(480, 272, &x, &y, &w, &h);
+    CHECK(x == 0 && y == 0 && w == 480 && h == 272, "1x fills: %d,%d %dx%d", x, y, w, h);
+    bpr_fit(1920, 1080, &x, &y, &w, &h);
+    CHECK(x == 7 && y == 0 && w == 1905 && h == 1080, "16:9 gets side bars: %d,%d %dx%d", x, y, w, h);
+    bpr_fit(1000, 1000, &x, &y, &w, &h);
+    CHECK(x == 0 && y == 217 && w == 1000 && h == 566, "square gets top and bottom bars: %d,%d %dx%d", x, y, w, h);
+
+    uint8_t ax, ay;
+    bpr_stick(7000, -3000, &ax, &ay);
+    CHECK(ax == 128 && ay == 128, "inside the dead zone is rest: %d %d", ax, ay);
+    bpr_stick(32767, 0, &ax, &ay);
+    CHECK(ax == 255 && ay == 128, "full right: %d %d", ax, ay);
+    bpr_stick(0, -32768, &ax, &ay);
+    CHECK(ax == 128 && ay == 0, "full up is 0 (PSP y grows downwards): %d %d", ax, ay);
+
+    if (failures) { fprintf(stderr, "platform: %d failure(s)\n", failures); return 1; }
+    puts("platform: all tests passed");
+    return 0;
+}
