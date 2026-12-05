@@ -1,4 +1,4 @@
-// The GE's per-pixel work at 1x, as psprecomp's software rasterizer does it
+// The GE's per-pixel work, as psprecomp's software rasterizer does it
 // (its src/render.c, fragment()): texture function, alpha test, fog, dither and
 // the framebuffer format, in the same integer steps, so a GPU frame can be
 // compared with a software one pixel for pixel. Depth test and most blending
@@ -40,7 +40,7 @@ VSOut vs_main(VSIn i) {
     uint4 u0;       // flags, texture environment colour, fog colour, framebuffer format
     uint4 u1;       // texture width, height, alpha test (func | ref << 8 | mask << 16), fixed source colour
     int4  dith[4];  // the dither matrix, row by row
-    uint4 u2;       // MINZ, MAXZ
+    uint4 u2;       // MINZ, MAXZ, the target's scale
 };
 
 #define F_CLEAR     (1u << 0)
@@ -59,6 +59,7 @@ VSOut vs_main(VSIn i) {
 #define F_QUANT     (1u << 18)
 #define F_DNEG      (1u << 19)   // dither subtracted: the source term of a reverse subtract
 #define F_REST      (1u << 20)   // the second pass: how far the dithered source term went below 0
+#define F_COPY      (1u << 21)   // guest VRAM drawn over the target as it is, alpha included
 
 int4 unpack(uint c) { return int4(c & 255u, (c >> 8) & 255u, (c >> 16) & 255u, c >> 24); }
 int mul8(int a, int b) { return (a * b + 127) / 255; }
@@ -152,7 +153,8 @@ int4 quantize(int4 c, uint fmt) {
 
 float4 ps_main(VSOut i) : SV_Target0 {
     uint fl = u0.x;
-    int2 pix = int2(i.pos.xy);
+    if (fl & F_COPY) return float4(texel((int)floor(i.uv.x), (int)floor(i.uv.y))) / 255.0;
+    int2 pix = int2(i.pos.xy) / max((int)u2.z, 1);      // PSP pixels
     if (fl & F_ZRANGE) {
         int z = (int)clamp(floor(i.pos.z * 65535.0 + 0.5), 0.0, 65535.0);
         if (z < (int)u2.x || z > (int)u2.y) discard;

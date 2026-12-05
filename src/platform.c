@@ -47,7 +47,9 @@ static SDL_Window *g_win;
 static SDL_GPUDevice *g_dev;
 static SDL_GPUTexture *g_tex;               /* the PSP picture, 480x272 */
 static SDL_GPUTexture *g_big;               /* SHARP's whole-multiple copy of it */
-static int g_big_k;
+static int g_display_h;                     /* bpr_platform_display_height, read on the main thread */
+static int display_height(void);
+static int g_big_w;                         /* its width, to know when to remake it */
 static SDL_GPUTransferBuffer *g_tb;
 
 static uint32_t keyboard(void) {
@@ -121,7 +123,8 @@ static void present(int filter) {
     }
     /* The GPU backend's picture when it drew the shown framebuffer, else
      * guest VRAM uploaded. */
-    SDL_GPUTexture *src = bpr_backend_picture();
+    int scale = 1;
+    SDL_GPUTexture *src = bpr_backend_picture(&scale);
     const int have = src || psp_display_read(px) == 0;
     if (!src && have) {
         src = g_tex;
@@ -142,23 +145,23 @@ static void present(int filter) {
     if (have) {
         int x, y, w, h;
         bpr_fit((int)sw_w, (int)sw_h, &x, &y, &w, &h);
-        const int k = w / W;
+        const int pw = W * scale, ph = H * scale, k = w / pw;     /* the picture: scale x the PSP's */
         if (filter == SHARP && k > 1) {
-            if (g_big_k != k) {
+            if (g_big_w != pw * k) {
                 if (g_big) SDL_ReleaseGPUTexture(g_dev, g_big);
                 const SDL_GPUTextureCreateInfo ti = {
                     .type = SDL_GPU_TEXTURETYPE_2D, .format = SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM,
                     .usage = SDL_GPU_TEXTUREUSAGE_SAMPLER | SDL_GPU_TEXTUREUSAGE_COLOR_TARGET,
-                    .width = (Uint32)(W * k), .height = (Uint32)(H * k), .layer_count_or_depth = 1, .num_levels = 1 };
+                    .width = (Uint32)(pw * k), .height = (Uint32)(ph * k), .layer_count_or_depth = 1, .num_levels = 1 };
                 g_big = SDL_CreateGPUTexture(g_dev, &ti);
-                g_big_k = g_big ? k : 0;
+                g_big_w = g_big ? pw * k : 0;
             }
         }
         if (filter == SHARP && k > 1 && g_big) {
-            blit(cmd, src, W, H, g_big, 0, 0, W * k, H * k, SDL_GPU_FILTER_NEAREST);
-            blit(cmd, g_big, W * k, H * k, sw, x, y, w, h, SDL_GPU_FILTER_LINEAR);
+            blit(cmd, src, pw, ph, g_big, 0, 0, pw * k, ph * k, SDL_GPU_FILTER_NEAREST);
+            blit(cmd, g_big, pw * k, ph * k, sw, x, y, w, h, SDL_GPU_FILTER_LINEAR);
         } else {
-            blit(cmd, src, W, H, sw, x, y, w, h, filter == NEAREST ? SDL_GPU_FILTER_NEAREST : SDL_GPU_FILTER_LINEAR);
+            blit(cmd, src, pw, ph, sw, x, y, w, h, filter == NEAREST ? SDL_GPU_FILTER_NEAREST : SDL_GPU_FILTER_LINEAR);
         }
     }
     SDL_SubmitGPUCommandBuffer(cmd);
@@ -170,6 +173,7 @@ int bpr_window_open(const char *title, int scale) {
         SDL_Log("bpr: SDL_Init: %s", SDL_GetError());
         return -1;
     }
+    g_display_h = display_height();     /* here: display queries belong on the main thread */
     if (scale <= 0) {       /* the largest whole multiple within 70% of the screen's height */
         SDL_Rect r;
         scale = SDL_GetDisplayUsableBounds(SDL_GetPrimaryDisplay(), &r) ? r.h * 7 / 10 / H : 2;
@@ -253,6 +257,15 @@ void bpr_window_run(int (*quit)(void)) {
 }
 
 SDL_GPUDevice *bpr_platform_device(void) { return g_dev; }
+
+/* The primary display's height in pixels, or 272 if unknown. */
+static int display_height(void) {
+    const SDL_DisplayID id = SDL_GetPrimaryDisplay();
+    const SDL_DisplayMode *m = id ? SDL_GetDesktopDisplayMode(id) : NULL;
+    return m ? (int)((float)m->h * (m->pixel_density > 0.0f ? m->pixel_density : 1.0f)) : H;
+}
+
+int bpr_platform_display_height(void) { return g_display_h ? g_display_h : display_height(); }
 
 int bpr_window_closed(void) { return SDL_GetAtomicInt(&g_closed) != 0; }
 

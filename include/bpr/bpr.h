@@ -29,6 +29,14 @@ extern "C" {
  * difference, default 1) from frame BPR_CHECK_FROM on, as PPM pairs. */
 extern const psp_render_backend bpr_backend;
 
+/* Before init: draw at `scale` (1-8; 0 picks enough for the display's
+ * height) times the PSP's resolution, with
+ * `msaa` samples (1, 2, 4 or 8; less if the GPU can't), and with
+ * `full_colour` dithering and 16-bit framebuffer rounding left out. The
+ * defaults, 1, 1 and 0, draw what the PSP draws; BPR_CHECK compares each
+ * scale x scale block's mean with the software pixel. */
+void bpr_backend_options(int scale, int msaa, int full_colour);
+
 /* Prints to stderr what the backend could not draw exactly. */
 void bpr_backend_report(void);
 

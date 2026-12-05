@@ -7,7 +7,8 @@ A GPU renderer for PSP static recompilations built on
 **Status:** the SDL3 platform layer (window, input, audio and presenter) and the GPU backend at
 the PSP's own resolution are in place. In Persona's 3D scenes on Direct3D 12 the GPU's frames
 differ from the software rasterizer's by a mean of about 0.01 per channel (0 to 255); its title
-screen on Vulkan by 0.001. Higher resolutions are next.
+screen on Vulkan by 0.001. It can also draw at up to 8 times that resolution, with MSAA and
+without the PSP's dithering (`bpr_backend_options`).
 
 ## How it fits
 
@@ -38,6 +39,13 @@ destination is applied in the shader with the software's rounding, and a dithere
 below 0 gets a second pass, since a colour target can't hold a negative value. The doubled-alpha
 blend factors are approximated and counted (`bpr_backend_report`).
 
+Before `init`, `bpr_backend_options(scale, msaa, full_colour)` sets the picture's size (1 to 8
+times the PSP's, or 0 for enough to cover the display's height), multisample anti-aliasing (2, 4
+or 8 samples, fewer if the GPU can't) and full colour (no dithering or 16-bit rounding). The
+software rasterizer keeps drawing guest VRAM at 1x; VRAM the CPU wrote is drawn into the scaled
+target nearest-neighbour. When scaled, `BPR_CHECK` compares each scale x scale block's mean with
+the software pixel, so edges differ (a mean of about 0.7 in Persona's dungeon at 2x and 4x).
+
 The platform layer (`include/bpr/platform.h`, `src/platform.c`) replaces psprecomp's Win32
 window. The window lives on the process's main thread, as macOS requires, so the host runs the
 game on a thread of its own: `bpr_window_open` opens the window on the main thread, the host
@@ -62,8 +70,8 @@ callback.
 2. GPU drawing at native resolution through SDL3's GPU API (done): GE texture functions,
    blending, alpha test, fog, dithering, depth, culling, CLUT textures, a texture cache, VRAM
    framebuffers as render targets. Checked against the software rasterizer frame by frame.
-3. Beyond the PSP: higher internal resolution, anti-aliasing, anisotropic filtering, full
-   colour output, PPSSPP-format texture packs.
+3. Beyond the PSP: higher internal resolution, anti-aliasing and full colour output (done);
+   PPSSPP-format texture packs, anisotropic filtering.
 4. Smooth frame rates: in-between frames from interpolated camera and object matrices, for
    games whose logic runs at 30 or 60 fps.
 5. The rest of the GE, for games that use it: stencil (the framebuffer alpha), colour test,

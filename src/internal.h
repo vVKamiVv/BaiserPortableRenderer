@@ -8,9 +8,13 @@
  * backend then makes its own. */
 SDL_GPUDevice *bpr_platform_device(void);
 
-/* The backend's picture of the framebuffer the game shows, a 512 x 272
- * R8G8B8A8 texture, or NULL when the GPU did not draw it (the window then
- * shows guest VRAM). Any thread may ask. */
-SDL_GPUTexture *bpr_backend_picture(void);
+/* The primary display's height in pixels: read when the window opened (on the
+ * main thread), else now, on the caller's thread (headless). */
+int bpr_platform_display_height(void);
+
+/* The backend's picture of the framebuffer the game shows, an R8G8B8A8
+ * texture of 512 x 272 times *scale (set only with a picture), or NULL when the
+ * GPU did not draw it (the window then shows guest VRAM). Any thread may ask. */
+SDL_GPUTexture *bpr_backend_picture(int *scale);
 
 #endif
