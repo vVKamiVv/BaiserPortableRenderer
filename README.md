@@ -24,13 +24,20 @@ A host selects the backend by name (`"baiser"`). Every GPU frame can be checked 
 software rasterizer on the same display list: a frame that differs means a bug in one of them.
 
 The platform layer (`include/bpr/platform.h`, `src/platform.c`) replaces psprecomp's Win32
-window with the same contract. `bpr_window_start` opens a window on a host thread of its own. It
-reads the game's front buffer (`psp_display_read`) once per display refresh and draws it through
-SDL's GPU API (Direct3D 12, Vulkan or Metal), scaled with the PSP's aspect, with vsync. The same
-thread turns the keyboard and a gamepad into sceCtrl input (`psp_ctrl_set`); gamepads are mapped
-by position (south = Cross), and the full table is in `platform.h`. F11 or Alt+Enter turns
-borderless fullscreen on and off; F2 switches between sharp (nearest) and smooth (linear)
-scaling. `bpr_audio_start` plays 16-bit stereo through SDL3, pulling samples from a host
+window. The window lives on the process's main thread, as macOS requires, so the host runs the
+game on a thread of its own: `bpr_window_open` opens the window on the main thread, the host
+starts the game's thread, then `bpr_window_run(quit)` runs the window there until it is closed or
+`quit` returns nonzero. `bpr_window_closed` can be asked from any thread.
+
+The window reads the game's front buffer (`psp_display_read`) and draws it through SDL's GPU API
+(Direct3D 12, Vulkan or Metal), scaled with the PSP's aspect. It presents a picture only when the
+game shows a new one (`psp_display_vblanks` changed), with vsync, so a variable-refresh display
+follows the game's frame rate; window changes and a stalled game still redraw every 100 ms. The
+same thread turns the keyboard and a gamepad into sceCtrl input (`psp_ctrl_set`); gamepads are
+mapped by position (south = Cross), and the full table is in `platform.h`. F11 turns borderless
+fullscreen on and off, Alt+Enter exclusive fullscreen (at the desktop's mode). F2 cycles three
+filters: sharp bilinear (the default: a nearest copy at the largest whole multiple that fits,
+then linear to the window), nearest and linear. `bpr_audio_start` plays 16-bit stereo through SDL3, pulling samples from a host
 callback.
 
 ## Planned
@@ -67,6 +74,9 @@ SDL3 (release-3.4.22) from [libsdl-org/SDL](https://github.com/libsdl-org/SDL) a
 statically, so it needs internet. `-DBPR_SDL3=OFF` builds the backend alone. The tests are
 `test_backend` and, with SDL3, `test_platform` (letterbox maths and stick mapping; it opens no
 window).
+
+CI (`.github/workflows/ci.yml`) builds and runs the tests on Windows, Ubuntu and macOS runners.
+On Linux, SDL3 needs the X11, Wayland and audio dev packages listed there.
 
 ## Licence
 
