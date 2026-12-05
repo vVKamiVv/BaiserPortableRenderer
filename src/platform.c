@@ -1,6 +1,7 @@
 /* The SDL3 platform layer. See include/bpr/platform.h. */
 
 #include "bpr/platform.h"
+#include "internal.h"
 #include "psprecomp/hle.h"
 
 #include <SDL3/SDL.h>
@@ -118,8 +119,12 @@ static void present(int filter) {
         SDL_SubmitGPUCommandBuffer(cmd);        /* minimised: nothing to draw into */
         return;
     }
-    const int have = psp_display_read(px) == 0;
-    if (have) {
+    /* The GPU backend's picture when it drew the shown framebuffer, else
+     * guest VRAM uploaded. */
+    SDL_GPUTexture *src = bpr_backend_picture();
+    const int have = src || psp_display_read(px) == 0;
+    if (!src && have) {
+        src = g_tex;
         uint32_t *dst = SDL_MapGPUTransferBuffer(g_dev, g_tb, true);
         if (dst) {
             for (int i = 0; i < W * H; i++) dst[i] = px[i] | 0xFF000000u;   /* alpha is the PSP's stencil */
@@ -150,10 +155,10 @@ static void present(int filter) {
             }
         }
         if (filter == SHARP && k > 1 && g_big) {
-            blit(cmd, g_tex, W, H, g_big, 0, 0, W * k, H * k, SDL_GPU_FILTER_NEAREST);
+            blit(cmd, src, W, H, g_big, 0, 0, W * k, H * k, SDL_GPU_FILTER_NEAREST);
             blit(cmd, g_big, W * k, H * k, sw, x, y, w, h, SDL_GPU_FILTER_LINEAR);
         } else {
-            blit(cmd, g_tex, W, H, sw, x, y, w, h, filter == NEAREST ? SDL_GPU_FILTER_NEAREST : SDL_GPU_FILTER_LINEAR);
+            blit(cmd, src, W, H, sw, x, y, w, h, filter == NEAREST ? SDL_GPU_FILTER_NEAREST : SDL_GPU_FILTER_LINEAR);
         }
     }
     SDL_SubmitGPUCommandBuffer(cmd);
@@ -246,6 +251,8 @@ void bpr_window_run(int (*quit)(void)) {
     }
     SDL_SetAtomicInt(&g_closed, 1);
 }
+
+SDL_GPUDevice *bpr_platform_device(void) { return g_dev; }
 
 int bpr_window_closed(void) { return SDL_GetAtomicInt(&g_closed) != 0; }
 

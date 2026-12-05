@@ -1,0 +1,227 @@
+/* See prims.h. Each rule here is the software rasterizer's (psprecomp
+ * src/render.c), restated for a GPU that samples pixel centres and fills by
+ * the top-left rule. */
+
+#include "prims.h"
+
+#include <math.h>
+#include <stdint.h>
+
+#define SUB 16      /* 12.4 positions: 16 subpixels per pixel */
+
+/* 64-bit: a vertex projected far off screen overflows a 32-bit product. */
+static int64_t edge(const psp_vertex *p, const psp_vertex *q, int64_t x, int64_t y) {
+    return ((int64_t)q->x - p->x) * (y - p->y) - ((int64_t)q->y - p->y) * (x - p->x);
+}
+
+/* TFLT's minify or magnify filter from texels per pixel. */
+static float tex_linear(const psp_draw_state *st, float dudx, float dvdy) {
+    if (!st->tex_enable) return 0.0f;
+    return (fabsf(dudx) >= 1.0625f || fabsf(dvdy) >= 1.0625f ? st->tex_min_linear : st->tex_mag_linear) ? 1.0f : 0.0f;
+}
+
+/* A vertex at pixel position (sx, sy), depth z (0..65535). w > 0 makes the
+ * GPU interpolate u and v perspective-correct, as the software does when w
+ * differs; colour and fog are noperspective in the shader. */
+static void put(bpr_vert *o, float sx, float sy, float z, float w, uint32_t rgba,
+                float u, float v, float fog, float lin, int tw, int th) {
+    o->pos[0] = (sx * 2.0f / (float)tw - 1.0f) * w;
+    o->pos[1] = (1.0f - sy * 2.0f / (float)th) * w;
+    o->pos[2] = z / 65535.0f * w;
+    o->pos[3] = w;
+    for (int i = 0; i < 4; i++) o->col[i] = (float)((rgba >> (8 * i)) & 0xFF);
+    o->uv[0] = u;
+    o->uv[1] = v;
+    o->fog = fog;
+    o->lin = lin;
+}
+
+/* The software samples a pixel 7/16 into it, a GPU at its centre: moving the
+ * triangle a sixteenth right and down makes the two the same point, and the
+ * top-left rule then leaves right edges and flat bottoms to the neighbour, as
+ * the software's IsRightSideOrFlatBottomLine does. */
+static int tri(const psp_vertex *a, const psp_vertex *b, const psp_vertex *c, const psp_draw_state *st,
+               int cull, int tw, int th, bpr_vert *out) {
+    if (a->behind || b->behind || c->behind) return 0;
+    const int64_t area = edge(a, b, c->x, c->y);
+    if (area == 0 || (cull > 0 && area < 0) || (cull < 0 && area > 0)) return 0;
+    const float bx = (float)(b->x - a->x) / SUB, by = (float)(b->y - a->y) / SUB;
+    const float cx = (float)(c->x - a->x) / SUB, cy = (float)(c->y - a->y) / SUB;
+    const float areaf = bx * cy - by * cx;
+    const float lin = tex_linear(st, ((b->u - a->u) * cy - (c->u - a->u) * by) / areaf,
+                                 ((c->v - a->v) * bx - (b->v - a->v) * cx) / areaf);
+    const psp_vertex *p[3] = { a, b, c };
+    for (int i = 0; i < 3; i++) {
+        const psp_vertex *q = p[i];
+        const float w = st->xf && q->w > 0 ? q->w : 1.0f;
+        put(&out[i], (float)(q->x + 1) / SUB, (float)(q->y + 1) / SUB, q->z, w,
+            st->gouraud ? q->rgba : c->rgba, q->u, q->v, q->fog, lin, tw, th);
+    }
+    return 3;
+}
+
+/* A pixel is drawn when its centre, 16 * x + 8, lies within the corners, the
+ * far one included: the far edges move out half a subpixel so the top-left
+ * rule keeps a centre lying on them. Texture coordinates run linearly from
+ * one corner to the other; colour, depth and fog are the second vertex's. */
+static int sprite(const psp_vertex *a, const psp_vertex *b, const psp_draw_state *st, int tw, int th, bpr_vert *out) {
+    if (a->behind || b->behind) return 0;
+    const int X0 = a->x < b->x ? a->x : b->x, X1 = a->x > b->x ? a->x : b->x;
+    const int Y0 = a->y < b->y ? a->y : b->y, Y1 = a->y > b->y ? a->y : b->y;
+    if (X0 == X1 || Y0 == Y1) return 0;
+    const float du = (b->u - a->u) * SUB / (float)(b->x - a->x);
+    const float dv = (b->v - a->v) * SUB / (float)(b->y - a->y);
+    const float lin = tex_linear(st, du, dv);
+    const float xs[2] = { (float)X0, (float)X1 + 0.5f }, ys[2] = { (float)Y0, (float)Y1 + 0.5f };
+    static const int corner[6][2] = { { 0, 0 }, { 1, 0 }, { 0, 1 }, { 1, 0 }, { 1, 1 }, { 0, 1 } };
+    for (int i = 0; i < 6; i++) {
+        const float x = xs[corner[i][0]], y = ys[corner[i][1]];
+        put(&out[i], x / SUB, y / SUB, b->z, 1.0f, b->rgba,
+            a->u + (x - (float)a->x) / SUB * du, a->v + (y - (float)a->y) / SUB * dv, b->fog, lin, tw, th);
+    }
+    return 6;
+}
+
+static uint32_t lerp_rgba(uint32_t a, uint32_t b, float t) {
+    uint32_t r = 0;
+    for (int s = 0; s < 32; s += 8) {
+        const float ca = (float)((a >> s) & 0xFF), cb = (float)((b >> s) & 0xFF);
+        r |= (uint32_t)(int)(ca + (cb - ca) * t + 0.5f) << s;
+    }
+    return r;
+}
+
+/* Triangles with a vertex behind the eye, cut at the near plane (z >= -w in
+ * clip space) and the part in front drawn, as the software's sw_clipped. */
+static int clipped(int prim, const psp_vertex *v, int n, const psp_draw_state *st, int cull,
+                   int tw, int th, bpr_vert *out) {
+    if (!st->xf) return 0;
+    const int step = prim == PSP_PRIM_TRIANGLES ? 3 : 1;
+    int total = 0;
+    for (int i = 0; i + 2 < n; i += step) {
+        const int k[3] = { prim == PSP_PRIM_TRIANGLE_FAN ? 0 : i, i + 1, i + 2 };
+        psp_vertex o[4];
+        int m = 0, ok = 1;
+        for (int e = 0; e < 3; e++) {
+            const psp_vertex *a = &v[k[e]], *b = &v[k[(e + 1) % 3]];
+            const float da = a->clip[2] + a->clip[3], db = b->clip[2] + b->clip[3];
+            if (da >= 0) { o[m] = *a; ok &= !a->behind; m++; }
+            if ((da >= 0) != (db >= 0)) {
+                const float t = da / (da - db);
+                o[m] = *a;
+                for (int r = 0; r < 4; r++) o[m].clip[r] = a->clip[r] + (b->clip[r] - a->clip[r]) * t;
+                for (int r = 0; r < 3; r++) o[m].pos[r] = a->pos[r] + (b->pos[r] - a->pos[r]) * t;
+                o[m].u = a->u + (b->u - a->u) * t;
+                o[m].v = a->v + (b->v - a->v) * t;
+                o[m].fog = a->fog + (b->fog - a->fog) * t;
+                o[m].rgba = lerp_rgba(a->rgba, b->rgba, t);
+                o[m].behind = !psp_project(st->xf, o[m].clip, &o[m]);
+                ok &= !o[m].behind;
+                m++;
+            }
+        }
+        if (m < 3 || !ok) continue;
+        if (!st->gouraud)
+            for (int j = 0; j < m; j++) o[j].rgba = v[k[2]].rgba;
+        const int c = prim == PSP_PRIM_TRIANGLE_STRIP && (i & 1) ? -cull : cull;
+        total += tri(&o[0], &o[1], &o[2], st, c, tw, th, out + total);
+        if (m == 4) total += tri(&o[0], &o[2], &o[3], st, c, tw, th, out + total);
+    }
+    return total;
+}
+
+int bpr_triangles(int prim, const psp_vertex *v, int count, const psp_draw_state *st,
+                  int tw, int th, bpr_vert *out, int *skipped) {
+    /* Through mode is culled too; clear mode never. Odd strip triangles wind
+     * the other way. */
+    const int cull = st->cull && !st->clear ? (st->cull_ccw ? 1 : -1) : 0;
+    int n = 0;
+    if (prim >= PSP_PRIM_TRIANGLES && prim <= PSP_PRIM_TRIANGLE_FAN)
+        for (int i = 0; i < count; i++)
+            if (v[i].behind) return clipped(prim, v, count, st, cull, tw, th, out);
+    switch (prim) {
+    case PSP_PRIM_SPRITES:
+        for (int i = 0; i + 1 < count; i += 2) n += sprite(&v[i], &v[i + 1], st, tw, th, out + n);
+        break;
+    case PSP_PRIM_TRIANGLES:
+        for (int i = 0; i + 2 < count; i += 3) n += tri(&v[i], &v[i + 1], &v[i + 2], st, cull, tw, th, out + n);
+        break;
+    case PSP_PRIM_TRIANGLE_STRIP:
+        for (int i = 0; i + 2 < count; i++)
+            n += tri(&v[i], &v[i + 1], &v[i + 2], st, (i & 1) ? -cull : cull, tw, th, out + n);
+        break;
+    case PSP_PRIM_TRIANGLE_FAN:
+        for (int i = 1; i + 1 < count; i++) n += tri(&v[0], &v[i], &v[i + 1], st, cull, tw, th, out + n);
+        break;
+    default:            /* points and lines: not drawn yet */
+        (*skipped)++;
+        break;
+    }
+    return n;
+}
+
+/* A pixel's quad, every corner with the same attributes. */
+static int pixel(int x, int y, float z, uint32_t rgba, float u, float v, float fog, float lin,
+                 int tw, int th, bpr_vert *out) {
+    static const int corner[6][2] = { { 0, 0 }, { 1, 0 }, { 0, 1 }, { 1, 0 }, { 1, 1 }, { 0, 1 } };
+    for (int i = 0; i < 6; i++)
+        put(&out[i], (float)(x + corner[i][0]), (float)(y + corner[i][1]), z, 1.0f, rgba, u, v, fog, lin, tw, th);
+    return 6;
+}
+
+/* The software's line_span: narrows [lo, hi) to the steps at which
+ * p0 + d * i / steps can fall in [0, size), with a step of slack. */
+static int line_span(double p0, int64_t d, int64_t steps, int size, double *lo, double *hi) {
+    if (!d) return p0 >= 0 && p0 < size && *lo < *hi;
+    double t0 = -p0 * (double)steps / (double)d, t1 = (size - p0) * (double)steps / (double)d;
+    if (t0 > t1) { const double t = t0; t0 = t1; t1 = t; }
+    if (t0 - 1 > *lo) *lo = t0 - 1;
+    if (t1 + 1 < *hi) *hi = t1 + 1;
+    return *lo < *hi;
+}
+
+static float lerp_uv(float ua, float ub, const psp_vertex *a, const psp_vertex *b, float t) {
+    if (a->w > 0 && b->w > 0 && a->w != b->w) {
+        const float pa = (1.0f - t) / a->w, pb = t / b->w;
+        return (ua * pa + ub * pb) / (pa + pb);
+    }
+    return ua + (ub - ua) * t;
+}
+
+static int floor16(int v) { return v >= 0 ? v / SUB : -((SUB - 1 - v) / SUB); }
+
+/* The software's sw_line (PPSSPP's DrawLine): max(|dx|, |dy|) / 16 steps
+ * from a, the end pixel left out; a line running left or up starts one
+ * subpixel back. Flat shading takes b's colour. */
+int bpr_line(const psp_vertex *a, const psp_vertex *b, const psp_draw_state *st, int tw, int th, bpr_vert *out) {
+    if (a->behind || (b && b->behind)) return 0;
+    if (!b)
+        return pixel(floor16(a->x), floor16(a->y), a->z, a->rgba, a->u, a->v, a->fog, tex_linear(st, 0, 0),
+                     tw, th, out);
+    int64_t dx = (int64_t)b->x - a->x, dy = (int64_t)b->y - a->y;
+    const int64_t adx = dx < 0 ? -dx : dx, ady = dy < 0 ? -dy : dy;
+    const int64_t steps = (adx > ady ? adx : ady) / SUB;
+    if (!steps) return 0;
+    if (dx < 0 && dx >= -SUB) dx++;
+    if (dy < 0 && dy >= -SUB) dy++;
+    const double x0 = a->x > b->x ? a->x - 1.0 : a->x, y0 = a->y > b->y ? a->y - 1.0 : a->y;
+    double lo = 0, hi = (double)steps;
+    if (!line_span(x0, dx, steps, 480 * SUB, &lo, &hi) || !line_span(y0, dy, steps, 272 * SUB, &lo, &hi)) return 0;
+    const float lin = tex_linear(st, (b->u - a->u) / (float)steps, (b->v - a->v) / (float)steps);
+    int n = 0;
+    for (int64_t i = (int64_t)lo; (double)i < hi && n + 6 <= BPR_LINE_MAX; i++) {
+        const float t = (float)i / (float)steps;
+        uint32_t col = b->rgba;
+        if (st->gouraud) {
+            col = 0;
+            for (int s = 0; s < 32; s += 8)
+                col |= (uint32_t)(((a->rgba >> s & 0xFF) * (uint64_t)(steps - i) +
+                                   (b->rgba >> s & 0xFF) * (uint64_t)i) / (uint64_t)steps) << s;
+        }
+        n += pixel((int)floor((x0 + (double)dx * (double)i / (double)steps) / SUB),
+                   (int)floor((y0 + (double)dy * (double)i / (double)steps) / SUB), a->z + (b->z - a->z) * t,
+                   col, lerp_uv(a->u, b->u, a, b, t), lerp_uv(a->v, b->v, a, b, t),
+                   a->fog + (b->fog - a->fog) * t, lin, tw, th, out + n);
+    }
+    return n;
+}
