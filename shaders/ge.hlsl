@@ -1,0 +1,191 @@
+// The GE's per-pixel work at 1x, as psprecomp's software rasterizer does it
+// (its src/render.c, fragment()): texture function, alpha test, fog, dither and
+// the framebuffer format, in the same integer steps, so a GPU frame can be
+// compared with a software one pixel for pixel. Depth test and most blending
+// are the GPU's fixed function; a source factor that needs no destination is
+// applied here, with the software's rounding.
+//
+// Built by tools/shaders.py into DXIL (Direct3D 12) and SPIR-V (Vulkan).
+// Bindings follow SDL's GPU conventions: fragment storage buffers in set /
+// space 2, fragment uniforms in set / space 3.
+
+struct VSIn {
+    [[vk::location(0)]] float4 pos : TEXCOORD0;   // clip space
+    [[vk::location(1)]] float4 col : TEXCOORD1;   // 0..255 per channel
+    [[vk::location(2)]] float4 uvf : TEXCOORD2;   // u, v (texels), fog, bilinear
+};
+
+struct VSOut {
+    float4 pos : SV_Position;
+    [[vk::location(0)]] noperspective float4 col : TEXCOORD0;   // the GE doesn't correct colour
+    [[vk::location(1)]] float2 uv : TEXCOORD1;                  // ...but does texture coordinates
+    [[vk::location(2)]] noperspective float fog : TEXCOORD2;
+    [[vk::location(3)]] nointerpolation float lin : TEXCOORD3;
+};
+
+VSOut vs_main(VSIn i) {
+    VSOut o;
+    o.pos = i.pos;
+    o.col = i.col;
+    o.uv = i.uvf.xy;
+    o.fog = i.uvf.z;
+    o.lin = i.uvf.w;
+    return o;
+}
+
+// Decoded texels, 0xAABBGGRR, tex_w x tex_h.
+[[vk::binding(0, 2)]] StructuredBuffer<uint> T : register(t0, space2);
+
+[[vk::binding(0, 3)]] cbuffer U : register(b0, space3) {
+    uint4 u0;       // flags, texture environment colour, fog colour, framebuffer format
+    uint4 u1;       // texture width, height, alpha test (func | ref << 8 | mask << 16), fixed source colour
+    int4  dith[4];  // the dither matrix, row by row
+    uint4 u2;       // MINZ, MAXZ
+};
+
+#define F_CLEAR     (1u << 0)
+#define F_TEX       (1u << 1)
+#define F_TFUNC     2           // 3 bits
+#define F_TALPHA    (1u << 5)
+#define F_TDOUBLE   (1u << 6)
+#define F_CLAMPU    (1u << 7)
+#define F_CLAMPV    (1u << 8)
+#define F_ATEST     (1u << 9)
+#define F_FOG       (1u << 10)
+#define F_DITHER    (1u << 11)
+#define F_ZRANGE    (1u << 12)
+#define F_PREMUL    (1u << 13)
+#define F_SRC       14          // 4 bits: the source blend factor applied here
+#define F_QUANT     (1u << 18)
+#define F_DNEG      (1u << 19)   // dither subtracted: the source term of a reverse subtract
+#define F_REST      (1u << 20)   // the second pass: how far the dithered source term went below 0
+
+int4 unpack(uint c) { return int4(c & 255u, (c >> 8) & 255u, (c >> 16) & 255u, c >> 24); }
+int mul8(int a, int b) { return (a * b + 127) / 255; }
+
+int4 texel(int x, int y) {
+    int w = (int)u1.x, h = (int)u1.y;
+    x = (u0.x & F_CLAMPU) ? clamp(x, 0, w - 1) : (x & (w - 1));
+    y = (u0.x & F_CLAMPV) ? clamp(y, 0, h - 1) : (y & (h - 1));
+    return unpack(T[y * w + x]);
+}
+
+// Four texels around (u, v) - 0.5, weighted in 1/16 steps.
+int4 bilinear(float2 uv) {
+    float2 f = uv - 0.5;
+    float2 b = floor(f);
+    int x = (int)b.x, y = (int)b.y;
+    int wx = (int)((f.x - b.x) * 16.0), wy = (int)((f.y - b.y) * 16.0);
+    int4 t00 = texel(x, y);
+    if (wx == 0 && wy == 0) return t00;
+    int4 top = t00 * (16 - wx) + texel(x + 1, y) * wx;
+    int4 bot = texel(x, y + 1) * (16 - wx) + texel(x + 1, y + 1) * wx;
+    return (top * (16 - wy) + bot * wy) >> 8;
+}
+
+int4 combine(int4 t, int4 c) {
+    uint fl = u0.x;
+    bool ta = (fl & F_TALPHA) != 0;
+    int4 o;
+    uint fn = (fl >> F_TFUNC) & 7u;
+    if (fn == 0u) {             // modulate
+        o.rgb = (t.rgb * c.rgb + 127) / 255;
+        o.a = ta ? mul8(t.a, c.a) : c.a;
+    } else if (fn == 1u) {      // decal
+        o.rgb = ta ? (t.rgb * t.a + c.rgb * (255 - t.a) + 127) / 255 : t.rgb;
+        o.a = c.a;
+    } else if (fn == 2u) {      // blend towards the environment colour
+        int3 e = unpack(u0.y).rgb;
+        o.rgb = (c.rgb * (255 - t.rgb) + e * t.rgb + 127) / 255;
+        o.a = ta ? mul8(t.a, c.a) : c.a;
+    } else if (fn == 3u) {      // replace
+        o.rgb = t.rgb;
+        o.a = ta ? t.a : c.a;
+    } else {                    // add
+        o.rgb = t.rgb + c.rgb;
+        o.a = ta ? mul8(t.a, c.a) : c.a;
+    }
+    if (fl & F_TDOUBLE) o.rgb *= 2;
+    return clamp(o, 0, 255);
+}
+
+bool alpha_pass(int a) {
+    uint at = u1.z;
+    int mask = (int)((at >> 16) & 255u), ref = (int)((at >> 8) & 255u) & mask;
+    a &= mask;
+    uint fn = at & 7u;
+    if (fn == 0u) return false;
+    if (fn == 1u) return true;
+    if (fn == 2u) return a == ref;
+    if (fn == 3u) return a != ref;
+    if (fn == 4u) return a < ref;
+    if (fn == 5u) return a <= ref;
+    if (fn == 6u) return a > ref;
+    return a >= ref;
+}
+
+// A source factor that needs nothing from the destination.
+int src_factor(uint code, int ch, int a) {
+    if (code == 2u) return a;
+    if (code == 3u) return 255 - a;
+    if (code == 6u) return min(2 * a, 255);
+    if (code == 7u) return max(255 - 2 * a, 0);
+    return unpack(u1.w)[ch];    // 10: SFIX
+}
+
+// What a 16-bit framebuffer keeps of a colour, read back as 8 bits.
+int4 quantize(int4 c, uint fmt) {
+    if (fmt == 0u) {
+        int3 q = int3(c.r >> 3, c.g >> 2, c.b >> 3);
+        return int4((q.r << 3) | (q.r >> 2), (q.g << 2) | (q.g >> 4), (q.b << 3) | (q.b >> 2), 255);
+    }
+    if (fmt == 1u) {
+        int3 q = c.rgb >> 3;
+        return int4((q << 3) | (q >> 2), (c.a >> 7) * 255);
+    }
+    if (fmt == 2u) {
+        int4 q = c >> 4;
+        return (q << 4) | q;
+    }
+    return c;
+}
+
+float4 ps_main(VSOut i) : SV_Target0 {
+    uint fl = u0.x;
+    int2 pix = int2(i.pos.xy);
+    if (fl & F_ZRANGE) {
+        int z = (int)clamp(floor(i.pos.z * 65535.0 + 0.5), 0.0, 65535.0);
+        if (z < (int)u2.x || z > (int)u2.y) discard;
+    }
+    int4 c = clamp(int4(floor(i.col + 0.5)), 0, 255);
+    int d = (fl & F_DITHER) ? dith[pix.y & 3][pix.x & 3] : 0;
+    if (fl & F_DNEG) d = -d;
+    if (!(fl & F_CLEAR)) {
+        if (fl & F_TEX) {
+            // Interpolation lands a hair either side of a 1/16 texel step the
+            // software hits exactly (1:1 sprites and UI); that close, take the step.
+            float2 uv = i.uv, g = round(uv * 16.0) / 16.0;
+            if (abs(uv.x - g.x) < 1.0 / 1024.0) uv.x = g.x;
+            if (abs(uv.y - g.y) < 1.0 / 1024.0) uv.y = g.y;
+            int4 t;
+            if (i.lin != 0.0) t = bilinear(uv);
+            else t = texel((int)floor(uv.x), (int)floor(uv.y));
+            c = combine(t, c);
+        }
+        if ((fl & F_ATEST) && !alpha_pass(c.a)) discard;
+        if (fl & F_FOG) {
+            int f = i.fog >= 1.0 ? 255 : (i.fog > 0.0 ? (int)(i.fog * 256.0) : 0);
+            int3 fc = unpack(u0.z).rgb;
+            c.rgb = (c.rgb * f + fc * (255 - f) + 255) / 256;
+        }
+        if (fl & F_PREMUL) {
+            uint code = (fl >> F_SRC) & 15u;
+            c.r = mul8(c.r, src_factor(code, 0, c.a));
+            c.g = mul8(c.g, src_factor(code, 1, c.a));
+            c.b = mul8(c.b, src_factor(code, 2, c.a));
+        }
+    }
+    c.rgb = clamp((fl & F_REST) ? -(c.rgb + d) : c.rgb + d, 0, 255);
+    if (fl & F_QUANT) c = quantize(c, u0.w);
+    return float4(c) / 255.0;
+}

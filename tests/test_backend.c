@@ -1,22 +1,146 @@
-/* The backend fills psprecomp's interface completely, and until it draws, its
- * init() fails so a host keeps the software backend. */
+/* GE primitives to GPU triangles (src/prims.c), checked without a GPU: the
+ * software rasterizer's rules for winding, culling, flat shading, sprites,
+ * the sample point and near-plane cutting. */
 
-#include "bpr/bpr.h"
+#include "../src/prims.h"
 
+#include <math.h>
 #include <stdio.h>
 #include <string.h>
 
+/* psprecomp's, which a host links: the same arithmetic as its render.c. */
+int psp_project(const psp_xform *xf, const float c[4], psp_vertex *out) {
+    if (c[3] <= 0) return 0;
+    out->x = (int)floorf((c[0] * xf->xscale / c[3] + xf->xpos) * 16.0f + 0.375f - xf->offx * 16.0f);
+    out->y = (int)floorf((c[1] * xf->yscale / c[3] + xf->ypos) * 16.0f + 0.375f - xf->offy * 16.0f);
+    out->z = c[2] / c[3] * xf->zscale + xf->zpos;
+    out->w = c[3];
+    return 1;
+}
+
 static int failures;
 
-#define CHECK(cond, msg) \
-    do { if (!(cond)) { fprintf(stderr, "FAIL %s:%d: %s\n", __FILE__, __LINE__, msg); failures++; } } while (0)
+#define CHECK(cond, ...) \
+    do { if (!(cond)) { fprintf(stderr, "FAIL %s:%d: ", __FILE__, __LINE__); fprintf(stderr, __VA_ARGS__); \
+                        fputc('\n', stderr); failures++; } } while (0)
+
+#define TW 512
+#define TH 272
+
+static psp_vertex vx(int x, int y, uint32_t rgba) {
+    psp_vertex v;
+    memset(&v, 0, sizeof v);
+    v.x = x * 16;
+    v.y = y * 16;
+    v.rgba = rgba;
+    v.fog = 1.0f;
+    return v;
+}
+
+/* A GPU vertex's position back in pixels. */
+static float px_x(const bpr_vert *o) { return (o->pos[0] / o->pos[3] + 1.0f) * TW / 2.0f; }
+static float px_y(const bpr_vert *o) { return (1.0f - o->pos[1] / o->pos[3]) * TH / 2.0f; }
 
 int main(void) {
-    const psp_render_backend *b = &bpr_backend;
-    CHECK(b->name && strcmp(b->name, "baiser") == 0, "backend name is \"baiser\"");
-    CHECK(b->init && b->shutdown && b->set_target && b->draw && b->finish && b->present,
-          "every entry point is set");
-    CHECK(b->init(480, 272) != 0, "init fails until the backend draws");
+    static bpr_vert out[BPR_TRIS_MAX(8)], out2[BPR_LINE_MAX];
+    psp_draw_state st;
+    memset(&st, 0, sizeof st);
+    st.gouraud = 1;
+    int skipped = 0;
+
+    /* A triangle moves a sixteenth right and down: the software samples a
+     * pixel 7/16 into it, a GPU at its centre. */
+    psp_vertex t[3] = { vx(10, 10, 0xFF0000FF), vx(20, 10, 0xFF00FF00), vx(10, 20, 0xFFFF0000) };
+    int n = bpr_triangles(PSP_PRIM_TRIANGLES, t, 3, &st, TW, TH, out, &skipped);
+    CHECK(n == 3, "one triangle, three vertices: %d", n);
+    CHECK(fabsf(px_x(&out[0]) - 10.0625f) < 1e-4f && fabsf(px_y(&out[0]) - 10.0625f) < 1e-4f,
+          "sample shift: %f %f", px_x(&out[0]), px_y(&out[0]));
+    CHECK(out[1].col[1] == 255.0f && out[2].col[2] == 255.0f, "Gouraud keeps each vertex's colour");
+    CHECK(out[0].pos[3] == 1.0f, "through mode is affine: w %f", out[0].pos[3]);
+
+    st.gouraud = 0;
+    n = bpr_triangles(PSP_PRIM_TRIANGLES, t, 3, &st, TW, TH, out, &skipped);
+    CHECK(n == 3 && out[0].col[2] == 255.0f && out[1].col[2] == 255.0f && out[0].col[0] == 0.0f,
+          "flat shading takes the last vertex's colour");
+    st.gouraud = 1;
+
+    /* Culling, decided on the 12.4 edge function. This triangle's is > 0. */
+    st.cull = 1;
+    st.cull_ccw = 1;
+    n = bpr_triangles(PSP_PRIM_TRIANGLES, t, 3, &st, TW, TH, out, &skipped);
+    CHECK(n == 3, "kept with edge function >= 0: %d", n);
+    st.cull_ccw = 0;
+    n = bpr_triangles(PSP_PRIM_TRIANGLES, t, 3, &st, TW, TH, out, &skipped);
+    CHECK(n == 0, "dropped when only edge function <= 0 is kept: %d", n);
+    psp_vertex strip[4] = { vx(0, 0, 0), vx(10, 0, 0), vx(0, 10, 0), vx(10, 10, 0) };
+    n = bpr_triangles(PSP_PRIM_TRIANGLE_STRIP, strip, 4, &st, TW, TH, out, &skipped);
+    CHECK(n == 6 || n == 0, "a strip quad is kept or dropped whole: %d", n);
+    st.clear = 1;
+    n = bpr_triangles(PSP_PRIM_TRIANGLES, t, 3, &st, TW, TH, out, &skipped);
+    CHECK(n == 3, "clear mode is never culled: %d", n);
+    st.clear = 0;
+    st.cull = 0;
+
+    psp_vertex flat[3] = { vx(0, 0, 0), vx(10, 0, 0), vx(20, 0, 0) };
+    CHECK(bpr_triangles(PSP_PRIM_TRIANGLES, flat, 3, &st, TW, TH, out, &skipped) == 0, "zero area draws nothing");
+
+    /* Sprites: corners at whole pixels 2..6 cover pixel centres 2.5..5.5, so
+     * the far edge sits half a subpixel past 6. Colour and depth are the
+     * second vertex's. */
+    psp_vertex sp[2] = { vx(2, 3, 0xFF000000), vx(6, 5, 0xFF123456) };
+    sp[1].z = 1000.0f;
+    sp[0].u = 0; sp[1].u = 8; sp[0].v = 0; sp[1].v = 4;
+    st.tex_enable = 1;
+    n = bpr_triangles(PSP_PRIM_SPRITES, sp, 2, &st, TW, TH, out, &skipped);
+    CHECK(n == 6, "a sprite is two triangles: %d", n);
+    float minx = 1e9f, maxx = -1e9f;
+    for (int i = 0; i < n; i++) {
+        if (px_x(&out[i]) < minx) minx = px_x(&out[i]);
+        if (px_x(&out[i]) > maxx) maxx = px_x(&out[i]);
+    }
+    CHECK(fabsf(minx - 2.0f) < 1e-4f && fabsf(maxx - 6.03125f) < 1e-4f, "sprite spans x %f..%f", minx, maxx);
+    CHECK(out[0].col[0] == 0x56 && out[0].col[2] == 0x12, "sprite colour from the second vertex");
+    CHECK(fabsf(out[0].pos[2] * 65535.0f - 1000.0f) < 0.01f, "sprite depth from the second vertex");
+    CHECK(fabsf(out[0].uv[0]) < 1e-4f && out[0].lin == 0.0f, "u 0 at the near corner; minify filter off");
+    st.tex_min_linear = 1;
+    n = bpr_triangles(PSP_PRIM_SPRITES, sp, 2, &st, TW, TH, out, &skipped);
+    CHECK(out[0].lin == 1.0f, "2 texels per pixel minifies with TFLT's minify filter");
+    st.tex_enable = 0;
+
+    /* Near-plane cutting: one vertex behind the eye (w <= 0) makes a quad. */
+    psp_xform xf;
+    memset(&xf, 0, sizeof xf);
+    xf.xscale = 240; xf.yscale = -136; xf.zscale = 32767; xf.xpos = 240; xf.ypos = 136; xf.zpos = 32767;
+    st.xf = &xf;
+    psp_vertex c[3];
+    const float clip[3][4] = { { -1, -1, 0, 2 }, { 1, -1, 0, 2 }, { 0, 1, -3, -1 } };
+    for (int i = 0; i < 3; i++) {
+        memset(&c[i], 0, sizeof c[i]);
+        memcpy(c[i].clip, clip[i], sizeof clip[i]);
+        c[i].fog = 1.0f;
+        c[i].behind = !psp_project(&xf, c[i].clip, &c[i]);
+    }
+    n = bpr_triangles(PSP_PRIM_TRIANGLES, c, 3, &st, TW, TH, out, &skipped);
+    CHECK(n == 6, "a triangle cut by the near plane draws as two: %d", n);
+    for (int i = 0; i < n; i++) CHECK(out[i].pos[3] > 0, "cut vertices are in front: w %f", out[i].pos[3]);
+    st.xf = NULL;
+
+    skipped = 0;
+    n = bpr_triangles(PSP_PRIM_LINES, t, 2, &st, TW, TH, out, &skipped);
+    CHECK(n == 0 && skipped == 1, "lines are counted, not drawn: %d %d", n, skipped);
+
+    /* A line steps from a, its end pixel left out: x 2..5 on row 3. */
+    psp_vertex ln[2] = { vx(2, 3, 0xFF0000FF), vx(6, 3, 0xFFFF0000) };
+    n = bpr_line(&ln[0], &ln[1], &st, TW, TH, out2);
+    CHECK(n == 24, "four pixels, six vertices each: %d", n);
+    CHECK(fabsf(px_x(&out2[0]) - 2.0f) < 1e-4f && fabsf(px_y(&out2[0]) - 3.0f) < 1e-4f &&
+          fabsf(px_x(&out2[18 + 4]) - 6.0f) < 1e-4f, "covers pixels 2..5");
+    CHECK(out2[18].col[0] == 0x3F && out2[18].col[2] == 0xBF, "Gouraud by step: %f %f", out2[18].col[0], out2[18].col[2]);
+    n = bpr_line(&ln[1], &ln[0], &st, TW, TH, out2);
+    CHECK(n == 24 && fabsf(px_x(&out2[0]) - 5.0f) < 1e-4f, "the other way covers the same pixels: %f", px_x(&out2[0]));
+    n = bpr_line(&ln[0], NULL, &st, TW, TH, out2);
+    CHECK(n == 6 && out2[0].col[0] == 255.0f, "a point is one pixel in its own colour: %d", n);
+
     if (failures) { fprintf(stderr, "backend: %d failure(s)\n", failures); return 1; }
     puts("backend: all tests passed");
     return 0;

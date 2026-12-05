@@ -16,9 +16,21 @@ extern "C" {
 
 #define BPR_VERSION "0.0.0"
 
-/* The backend, selected by name ("baiser") through psprecomp's adapter.
- * Not implemented yet: init() fails, so a host keeps the software backend. */
+/* The backend. A host calls bpr_backend.init(480, 272) and, if it returns 0,
+ * psp_render_use(&bpr_backend). init fails, and the host keeps the software
+ * backend, when no GPU takes DXIL or SPIR-V.
+ *
+ * At the PSP's resolution, the GPU draws every primitive into a render target
+ * per VRAM framebuffer, and psprecomp's software rasterizer draws it into
+ * guest VRAM as well, so VRAM stays exact for the game's CPU. The SDL3 window
+ * (bpr/platform.h) shows the GPU's picture. BPR_CHECK=1 compares the two
+ * every frame and logs the difference; BPR_CHECK_DIR=<folder> saves the
+ * first 20 frames that differ by at least BPR_CHECK_MIN (mean absolute
+ * difference, default 1) from frame BPR_CHECK_FROM on, as PPM pairs. */
 extern const psp_render_backend bpr_backend;
+
+/* Prints to stderr what the backend could not draw exactly. */
+void bpr_backend_report(void);
 
 #ifdef __cplusplus
 }
