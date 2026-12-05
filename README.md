@@ -75,7 +75,8 @@ statically, so it needs internet. `-DBPR_SDL3=OFF` builds the backend alone. The
 `test_backend` and, with SDL3, `test_platform` (letterbox maths and stick mapping; it opens no
 window).
 
-CI (`.github/workflows/ci.yml`) builds and runs the tests on Windows, Ubuntu and macOS runners.
+CI (`.github/workflows/ci.yml`) builds and runs the tests on Windows and Ubuntu runners. A macOS
+runner passed once (commit dd253e0) and is left out for now.
 On Linux, SDL3 needs the X11, Wayland and audio dev packages listed there.
 
 ## Licence
