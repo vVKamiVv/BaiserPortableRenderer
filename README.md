@@ -25,13 +25,16 @@ software rasterizer on the same display list: a frame that differs means a bug i
 
 1. Presenter: an SDL3 window showing the software rasterizer's frames, scaled.
 2. GPU drawing at native resolution through SDL3's GPU API: GE texture functions, blending,
-   alpha and colour tests, fog, depth, the framebuffer alpha as stencil, CLUT textures, a
-   texture cache, VRAM framebuffers as render targets. Checked against the software
-   rasterizer frame by frame.
+   alpha test, fog, dithering, depth, culling, CLUT textures, a texture cache, VRAM
+   framebuffers as render targets. Checked against the software rasterizer frame by frame.
 3. Beyond the PSP: higher internal resolution, anti-aliasing, anisotropic filtering, full
    colour output, PPSSPP-format texture packs.
 4. Smooth frame rates: in-between frames from interpolated camera and object matrices, for
    games whose logic runs at 30 or 60 fps.
+5. The rest of the GE, for games that use it: stencil (the framebuffer alpha), colour test,
+   logic ops, write masks, skinning, morphing, patches, block transfers, mip levels and
+   texture projection. Each is added to psprecomp's software rasterizer first (its
+   `docs/RENDERER.md`, "Not yet built"), then here.
 
 ## Building
 
