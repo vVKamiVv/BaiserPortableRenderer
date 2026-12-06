@@ -28,8 +28,9 @@
 #include "shaders/ge_dxil.h"
 #include "shaders/ge_spirv.h"
 
-#define TW 512              /* every render target: the widest PSP framebuffer */
-#define TH 272
+#define TW 512              /* every render target's texture: the widest PSP framebuffer, */
+#define TH 512              /* and the tallest; its VRAM is the rows it drew (target.h) */
+#define SH 272              /* the rows a picture shows */
 #define MAX_VERTS   (1 << 16)
 #define MAX_DRAWS   8192
 #define MAX_TARGETS 8
@@ -63,11 +64,12 @@ typedef struct {
      * since the last snapshot, which then copies only that (VRAM elsewhere is stale). */
     int stale, dx0, dy0, dx1, dy1, wx0, wy0, wx1, wy1;
     int unresolved;                 /* MSAA: ms has draws tex doesn't yet (resolve) */
+    int h;                          /* rows of VRAM it covers: SH, or as far down as it was drawn */
 } target;
 /* dirty: VRAM holds depth the GPU buffer lacks -- a new buffer, a primitive the
  * software drew, or the CPU writing there -- so VRAM (zbw wide) replaces the
  * buffer before its next GPU draw; snap holds that copy. */
-typedef struct { uint32_t addr; SDL_GPUTexture *tex; int fresh, dirty; uint32_t zbw; SDL_GPUBuffer *snap; } zbuf;
+typedef struct { uint32_t addr; SDL_GPUTexture *tex; int fresh, dirty; uint32_t zbw; SDL_GPUBuffer *snap; int h; } zbuf;
 typedef struct { uint32_t key; SDL_GPUGraphicsPipeline *p; } pipe;
 /* own: the decoded texture; buf: what draws read, own or a pack's image of
  * w x h texels, which u and v are scaled by sx, sy to reach; filter: the
@@ -311,10 +313,10 @@ static int covers(const frame_rec *f, int t) {
         const rec_prim *r = &f->p[i];
         if (r->d.t != t) continue;
         if (r->prim != PSP_PRIM_SPRITES || !(r->d.u.u0[0] & (F_CLEAR | F_COPY)) || ((r->d.pipe >> 12) & 7) != 7 ||
-            r->d.sc.x > 0 || r->d.sc.y > 0 || r->d.sc.w < 480 * g_scale || r->d.sc.h < TH * g_scale) break;
+            r->d.sc.x > 0 || r->d.sc.y > 0 || r->d.sc.w < 480 * g_scale || r->d.sc.h < SH * g_scale) break;
         const psp_vertex *v = f->v + r->first;
         for (int k = 0; k + 1 < r->count; k += 2) {
-            if (SDL_min(v[k].y, v[k + 1].y) > 0 || SDL_max(v[k].y, v[k + 1].y) < TH * 16) continue;
+            if (SDL_min(v[k].y, v[k + 1].y) > 0 || SDL_max(v[k].y, v[k + 1].y) < SH * 16) continue;
             /* Columns whose centre, 16 * x + 8, lies within the corners: what sprite() in prims.c draws. */
             const int x0 = SDL_max((SDL_min(v[k].x, v[k + 1].x) + 7) / 16, 0);
             const int x1 = SDL_min((SDL_max(v[k].x, v[k + 1].x) + 8) / 16, 480);
@@ -414,7 +416,7 @@ static int zbuf_for(uint32_t addr) {
     if (g_nz == MAX_ZBUFS) return 0;
     SDL_GPUTexture *t = make_texture(g_zfmt, SDL_GPU_TEXTUREUSAGE_DEPTH_STENCIL_TARGET, g_samples);
     if (!t) return g_nz ? 0 : -1;
-    g_z[g_nz] = (zbuf){ addr, t, 1, addr != 0, 0, NULL };     /* starts as VRAM has it */
+    g_z[g_nz] = (zbuf){ addr, t, 1, addr != 0, 0, NULL, SH };     /* starts as VRAM has it */
     return g_nz++;
 }
 
@@ -436,10 +438,10 @@ static void snapshot(target *t, int z) {
     for (int i = 0; i < g_b.nd; i++)
         if (&g_t[g_b.d[i].t] == t) { flush(); break; }
     if (g_b.nv + 6 > MAX_VERTS || g_b.nd + 1 > MAX_DRAWS) flush();
-    uint32_t *px = malloc((size_t)TW * TH * 4);
+    uint32_t *px = malloc((size_t)TW * t->h * 4);
     if (!px) return;
     const uint32_t bytes = t->fmt == 3 ? 4u : 2u;
-    for (uint32_t y = 0; y < TH; y++) {
+    for (uint32_t y = 0; y < (uint32_t)t->h; y++) {
         const uint8_t *row = psp_mem_ptr(t->addr + y * t->stride * bytes, t->stride * bytes);
         for (uint32_t x = 0; x < TW; x++) {
             uint32_t c = 0;
@@ -452,11 +454,11 @@ static void snapshot(target *t, int z) {
     }
     /* Without software drawing, only what the CPU wrote: the rest of VRAM is stale. */
     const int part = !g_sw && t->wx1 > t->wx0 && t->wy1 > t->wy0;
-    const int x0 = part ? t->wx0 : 0, y0 = part ? t->wy0 : 0, x1 = part ? t->wx1 : TW, y1 = part ? t->wy1 : TH;
+    const int x0 = part ? t->wx0 : 0, y0 = part ? t->wy0 : 0, x1 = part ? t->wx1 : TW, y1 = part ? t->wy1 : t->h;
     t->wx0 = t->wy0 = t->wx1 = t->wy1 = 0;
     t->dirty = 0;
     t->snap = renew(t->snap, TW * TH * 4);
-    queue_upload(px, TW * TH * 4, t->snap);
+    queue_upload(px, TW * (uint32_t)t->h * 4, t->snap);
     psp_vertex c[2];
     memset(c, 0, sizeof c);
     c[0].x = x0 * 16;
@@ -474,7 +476,7 @@ static void snapshot(target *t, int z) {
                    .bc = { 1, 1, 1, 1 }, .pipe = 15u << 12 };    /* no blend or depth test; writes alpha */
     d.u.u0[0] = F_COPY | F_CLAMPU | F_CLAMPV;
     d.u.u1[0] = TW;
-    d.u.u1[1] = TH;
+    d.u.u1[1] = (uint32_t)t->h;
     record(&d, 0, PSP_PRIM_SPRITES, c, 2, &st);
     push(&g_b, &d, 0, bpr_triangles(PSP_PRIM_SPRITES, c, 2, &st, TW, TH, g_b.v + g_b.nv, &skipped));
 }
@@ -490,22 +492,22 @@ static void zsnapshot(target *t, int z) {
         const SDL_GPUBufferCreateInfo bi = { .usage = SDL_GPU_BUFFERUSAGE_GRAPHICS_STORAGE_READ, .size = TW * TH * 4 };
         if (!(zb->snap = SDL_CreateGPUBuffer(g_dev, &bi))) return;
     }
-    uint32_t *px = malloc((size_t)TW * TH * 4);
+    uint32_t *px = malloc((size_t)TW * zb->h * 4);
     if (!px) return;
-    for (uint32_t y = 0; y < TH; y++) {
+    for (uint32_t y = 0; y < (uint32_t)zb->h; y++) {
         const uint8_t *row = psp_mem_ptr(zb->addr + y * zb->zbw * 2, zb->zbw * 2);
         for (uint32_t x = 0; x < TW; x++)
             px[y * TW + x] = row && x < zb->zbw ? (uint32_t)row[x * 2] | (uint32_t)row[x * 2 + 1] << 8 : 0;
     }
     zb->dirty = 0;
     zb->snap = renew(zb->snap, TW * TH * 4);
-    queue_upload(px, TW * TH * 4, zb->snap);
+    queue_upload(px, TW * (uint32_t)zb->h * 4, zb->snap);
     psp_vertex c[2];
     memset(c, 0, sizeof c);
     c[1].x = TW * 16;
-    c[1].y = TH * 16;
+    c[1].y = zb->h * 16;
     c[1].u = TW;
-    c[1].v = TH;
+    c[1].v = (float)zb->h;
     psp_draw_state st;
     memset(&st, 0, sizeof st);
     int skipped = 0;
@@ -1053,14 +1055,30 @@ static uint32_t gpu_keep_mask(const psp_draw_state *st) {
 static void software_one(const psp_vertex *v, int count, const psp_draw_state *st, int x0, int y0, int x1, int y1);
 static void vram_read(uint32_t addr, uint32_t size);
 static void vram_sync(target *t);
+static void written(target *t, int x0, int x1, int y0, int y1);
+
+/* t drawn down to row rows - 1: the rows past what it covered are VRAM's before its next
+ * GPU draw, as a CPU write's are. */
+static void reach(target *t, int rows) {
+    if (rows <= t->h) return;
+    written(t, 0, (int)t->stride, t->h, rows);
+    t->h = rows;
+}
 
 static void gpu_draw(int prim, const psp_vertex *v, int count, const psp_draw_state *st) {
     if (g_cur < 0 || count <= 0) return;
     const int lines = prim == PSP_PRIM_POINTS || prim == PSP_PRIM_LINES || prim == PSP_PRIM_LINE_STRIP;
     const int room = lines ? BPR_LINE_MAX : BPR_TRIS_MAX(count < PIECE ? count : PIECE);
     const int x0 = st->sc_x0 < 0 ? 0 : st->sc_x0, y0 = st->sc_y0 < 0 ? 0 : st->sc_y0;
-    const int x1 = st->sc_x1 > 479 ? 479 : st->sc_x1, y1 = st->sc_y1 > 271 ? 271 : st->sc_y1;
+    const int x1 = st->sc_x1 > TW - 1 ? TW - 1 : st->sc_x1, y1 = st->sc_y1 > TH - 1 ? TH - 1 : st->sc_y1;
     if (x1 < x0 || y1 < y0) return;
+    /* The lowest row it can reach, within the scissor: a target covers VRAM that far down. */
+    int bottom = y0;
+    for (int i = 0; i < count && bottom < y1; i++) {
+        const int y = lines ? v[i].y >> 4 : (v[i].y - 1) >> 4;      /* an edge on a row's top leaves it */
+        bottom = v[i].behind ? y1 : SDL_max(bottom, SDL_min(y, y1));
+    }
+    reach(&g_t[g_cur], bottom + 1);
     /* GE features this path doesn't draw yet: the software draws the
      * primitive into VRAM, which replaces the target before the next GPU draw. */
     const uint32_t keep = gpu_keep_mask(st);
@@ -1091,7 +1109,7 @@ static void gpu_draw(int prim, const psp_vertex *v, int count, const psp_draw_st
     }
     /* Before this primitive and its snapshots go in; a frame that begins with a clear over
      * all of it needs none. */
-    if (!(st->clear && prim == PSP_PRIM_SPRITES && x0 == 0 && y0 == 0 && x1 == 479 && y1 == 271)) take_base(g_cur);
+    if (!(st->clear && prim == PSP_PRIM_SPRITES && x0 == 0 && y0 == 0 && x1 >= 479 && y1 >= SH - 1)) take_base(g_cur);
     if (g_b.nv + room + 12 > MAX_VERTS || g_b.nd + 4 > MAX_DRAWS) flush();    /* + colour and depth snapshots */
 
     /* What may flush comes first, before this primitive's vertices go in. */
@@ -1109,6 +1127,7 @@ static void gpu_draw(int prim, const psp_vertex *v, int count, const psp_draw_st
     t->stale = 1;
     if (t->dirty) snapshot(t, z);       /* before the software draws this primitive into VRAM */
     if (have_z) g_z[z].zbw = (uint32_t)st->zbw;
+    if (t->h > g_z[z].h) g_z[z].h = t->h;   /* rows grown into keep the GPU's depth: games clear it first */
     if (g_z[z].dirty) zsnapshot(t, z);
     if (st->tex_enable && !st->clear) {
         te = texture(st, max_v);
@@ -1512,15 +1531,15 @@ static uint32_t as_stored(uint32_t c, int fmt) {
     }
 }
 
-/* The GPU's frame against guest VRAM, which the software drew (scaled: each
- * scale x scale block's mean against its pixel): the mean absolute difference
+/* The GPU's frame against guest VRAM, which the software drew, over all the
+ * target covers (scaled: each scale x scale block's mean against its pixel): the mean absolute difference
  * per channel, and the share of pixels off by more than 8 in any channel.
  * BPR_CHECK_DIR=<folder> saves the first 20 frames that differ (mean above
  * BPR_CHECK_MIN, default 1; from frame BPR_CHECK_FROM on) as PPM pairs, and
  * when scaled the GPU's picture at full size. */
-/* A picture (TW x TH times the scale) read back, waiting for the GPU; free() it. */
-static uint32_t *download(SDL_GPUTexture *tex) {
-    const int pw = TW * g_scale, ph = TH * g_scale;
+/* A picture's first `rows` rows (TW wide, times the scale) read back, waiting for the GPU; free() it. */
+static uint32_t *download(SDL_GPUTexture *tex, int rows) {
+    const int pw = TW * g_scale, ph = rows * g_scale;
     const SDL_GPUTransferBufferCreateInfo ti = { .usage = SDL_GPU_TRANSFERBUFFERUSAGE_DOWNLOAD,
                                                  .size = (Uint32)(pw * ph * 4) };
     SDL_GPUTransferBuffer *tb = SDL_CreateGPUTransferBuffer(g_dev, &ti);
@@ -1553,15 +1572,16 @@ static uint32_t *download(SDL_GPUTexture *tex) {
 static void check(const target *t) {
     static double sum, worst;
     static uint32_t frames, worst_frame, dumps;
-    static uint32_t sw[480 * 272], gq[480 * 272];
-    const int sc = g_scale, pw = TW * sc;
-    uint32_t *gpu = download(t->tex);
+    static uint32_t sw[TW * TH], gq[TW * TH];
+    /* All the target covers: its stride (up to TW) by the rows it was drawn down to. */
+    const int sc = g_scale, pw = TW * sc, w = t->stride < TW ? (int)t->stride : TW, h = t->h;
+    uint32_t *gpu = download(t->tex, h);
     if (!gpu) return;
     uint64_t ad = 0, off = 0;
     const uint32_t bytes = t->fmt == 3 ? 4u : 2u;
-    for (int y = 0; y < 272; y++) {
-        const uint8_t *row = psp_mem_ptr(t->addr + (uint32_t)y * t->stride * bytes, 480 * bytes);
-        for (int x = 0; x < 480; x++) {
+    for (int y = 0; y < h; y++) {
+        const uint8_t *row = psp_mem_ptr(t->addr + (uint32_t)y * t->stride * bytes, (uint32_t)w * bytes);
+        for (int x = 0; x < w; x++) {
             uint32_t s = 0;
             if (row) s = bytes == 4 ? (uint32_t)row[x * 4] | (uint32_t)row[x * 4 + 1] << 8 | (uint32_t)row[x * 4 + 2] << 16
                                     : psp_color_expand((uint32_t)row[x * 2] | (uint32_t)row[x * 2 + 1] << 8, t->fmt);
@@ -1581,11 +1601,11 @@ static void check(const target *t) {
                 if (dlt > m) m = dlt;
             }
             off += m > 8;
-            sw[y * 480 + x] = s;
-            gq[y * 480 + x] = g;
+            sw[y * w + x] = s;
+            gq[y * w + x] = g;
         }
     }
-    const double mad = (double)ad / (480.0 * 272.0 * 3.0);
+    const double mad = (double)ad / ((double)w * h * 3.0);
     sum += mad;
     frames++;
     if (mad > worst) { worst = mad; worst_frame = g_frame; }
@@ -1594,25 +1614,25 @@ static void check(const target *t) {
     if (dir && mad > (min ? SDL_atof(min) : 1.0) && g_frame >= (first ? (uint32_t)SDL_atoi(first) : 0u) && dumps < 20) {
         char path[512];
         snprintf(path, sizeof path, "%s/f%06u_gpu.ppm", dir, g_frame);
-        write_ppm(path, gq, 480, 272, 480);
+        write_ppm(path, gq, w, h, w);
         snprintf(path, sizeof path, "%s/f%06u_sw.ppm", dir, g_frame);
-        write_ppm(path, sw, 480, 272, 480);
+        write_ppm(path, sw, w, h, w);
         if (sc > 1) {                   /* and the picture as drawn */
             snprintf(path, sizeof path, "%s/f%06u_gpu_%dx.ppm", dir, g_frame, sc);
-            write_ppm(path, gpu, 480 * sc, 272 * sc, pw);
+            write_ppm(path, gpu, w * sc, h * sc, pw);
         }
         dumps++;
     }
     free(gpu);
     if (frames % 120 == 0 || mad > 4.0)
         fprintf(stderr, "bpr check: frame %u mad %.3f (%.2f%% of pixels off by >8); %u frames mean %.3f, "
-                "worst %.3f at %u\n", g_frame, mad, 100.0 * (double)off / (480.0 * 272.0), frames,
+                "worst %.3f at %u\n", g_frame, mad, 100.0 * (double)off / ((double)w * h), frames,
                 sum / frames, worst, worst_frame);
 }
 
 /* Mean absolute difference per channel of two pictures' 480 x 272 (times the scale) corners. */
 static double picture_mad(const uint32_t *a, const uint32_t *b) {
-    const int pw = TW * g_scale, w = 480 * g_scale, h = TH * g_scale;
+    const int pw = TW * g_scale, w = 480 * g_scale, h = SH * g_scale;
     uint64_t ad = 0;
     for (int y = 0; y < h; y++)
         for (int x = 0; x < w; x++)
@@ -1639,7 +1659,7 @@ static uint32_t *redraw_read(const frame_rec *b, const frame_rec *a, int mode, f
     if (!own) return NULL;
     SDL_GPUTexture *shown = g_rt.tex;
     g_rt.tex = own;
-    uint32_t *px = redraw(b, a, mode, t) ? download(own) : NULL;
+    uint32_t *px = redraw(b, a, mode, t) ? download(own, SH) : NULL;
     g_rt.tex = shown;
     return px;
 }
@@ -1647,7 +1667,7 @@ static uint32_t *redraw_read(const frame_rec *b, const frame_rec *a, int mode, f
 static void redraw_check(const target *t, int ahead) {
     static double sum_same, worst_same, sum_ahead;
     static uint32_t n_same, n_ahead, dumps;
-    uint32_t *game = download(t->tex);
+    uint32_t *game = download(t->tex, SH);
     if (!game) return;
     /* g_mu until read back: the window's redraws go to the same g_rt and g_cam_hits. */
     SDL_LockMutex(g_mu);
@@ -1677,13 +1697,13 @@ static void redraw_check(const target *t, int ahead) {
         char path[512];
         const int pw = TW * g_scale;
         snprintf(path, sizeof path, "%s/f%06u_game.ppm", dir, g_frame);
-        write_ppm(path, game, 480 * g_scale, TH * g_scale, pw);
+        write_ppm(path, game, 480 * g_scale, SH * g_scale, pw);
         SDL_LockMutex(g_mu);
         uint32_t *half = redraw_read(&g_shown[1], &g_shown[0], MOVED, 0.5f);
         SDL_UnlockMutex(g_mu);
         if (half) {
             snprintf(path, sizeof path, "%s/f%06u_half%s.ppm", dir, g_frame, g_shown[1].moving ? "_cam" : "");
-            write_ppm(path, half, 480 * g_scale, TH * g_scale, pw);
+            write_ppm(path, half, 480 * g_scale, SH * g_scale, pw);
         }
         free(half);
         dumps++;
@@ -1770,7 +1790,7 @@ static int bpr_init(int width, int height) {
     }
     if (g_scale == 0) {     /* the smallest whole multiple that covers the display's height */
         const int h = bpr_platform_display_height();
-        g_scale = SDL_clamp((h + TH - 1) / TH, 1, 8);
+        g_scale = SDL_clamp((h + SH - 1) / SH, 1, 8);
     }
     for (; g_msaa > 1; g_msaa /= 2) {
         g_samples = g_msaa == 8 ? SDL_GPU_SAMPLECOUNT_8 : g_msaa == 4 ? SDL_GPU_SAMPLECOUNT_4 : SDL_GPU_SAMPLECOUNT_2;
@@ -1833,6 +1853,7 @@ static void bpr_set_target(uint32_t addr, uint32_t stride, int fmt) {
         }
         i = g_nt++;
         g_t[i] = (target){ addr, stride, fmt, tex, ms, snap, 1 };
+        g_t[i].h = SH;
     } else if (g_t[i].stride != stride || g_t[i].fmt != fmt) {
         if (g_t[i].stale && !g_sw) vram_sync(&g_t[i]);     /* the GPU's picture, in the old layout, before VRAM replaces it */
         g_t[i].stride = stride;
@@ -1876,7 +1897,7 @@ static void vram_sync(target *t) {
     if (t->dirty) return;               /* not taken (no memory): the download would cover what the CPU wrote */
     flush();
     resolve(t);
-    uint32_t *gpu = download(t->tex);
+    uint32_t *gpu = download(t->tex, t->dy1);
     if (!gpu) return;                   /* still stale: the next read tries again */
     t->stale = 0;
     g_syncs++;
@@ -1915,7 +1936,7 @@ static void vram_read(uint32_t addr, uint32_t size) {
     if (g_sw) return;
     addr &= PSP_ADDR_MASK;
     for (int i = 0; i < g_nt; i++) {
-        const uint32_t len = g_t[i].stride * TH * (g_t[i].fmt == 3 ? 4u : 2u);
+        const uint32_t len = g_t[i].stride * (uint32_t)g_t[i].h * (g_t[i].fmt == 3 ? 4u : 2u);
         if (g_t[i].stale && addr < g_t[i].addr + len && addr + size > g_t[i].addr) vram_sync(&g_t[i]);
     }
 }
@@ -1985,7 +2006,7 @@ static void bpr_vram_access(uint32_t addr, uint32_t size, int write) {
     addr &= PSP_ADDR_MASK;              /* the CPU writes VRAM through its uncached mirror too */
     for (int i = 0; i < g_nt; i++) {
         target *t = &g_t[i];
-        const uint32_t bytes = t->fmt == 3 ? 4u : 2u, rowb = t->stride * bytes, len = rowb * TH;
+        const uint32_t bytes = t->fmt == 3 ? 4u : 2u, rowb = t->stride * bytes, len = rowb * (uint32_t)t->h;
         if (!(addr < t->addr + len && addr + size > t->addr)) continue;
         /* The rows and columns written, within the target. */
         const uint32_t s = addr > t->addr ? addr - t->addr : 0, e = (addr + size < t->addr + len ? addr + size - t->addr : len) - 1;
@@ -1999,7 +2020,7 @@ static void bpr_vram_access(uint32_t addr, uint32_t size, int write) {
         written(t, x0, x1, y0, y1);
     }
     for (int i = 0; i < g_nz; i++) {
-        const uint32_t len = g_z[i].zbw * TH * 2;
+        const uint32_t len = g_z[i].zbw * (uint32_t)g_z[i].h * 2;
         if (g_z[i].addr && addr < g_z[i].addr + len && addr + size > g_z[i].addr) g_z[i].dirty = 1;
     }
 }
