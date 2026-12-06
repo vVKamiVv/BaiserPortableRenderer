@@ -8,7 +8,9 @@ A GPU renderer for PSP static recompilations built on
 the PSP's own resolution are in place. In Persona's 3D scenes on Direct3D 12 the GPU's frames
 differ from the software rasterizer's by a mean of about 0.01 per channel (0 to 255); its title
 screen on Vulkan by 0.001. It can also draw at up to 8 times that resolution, with MSAA and
-without the PSP's dithering (`bpr_backend_options`).
+without the PSP's dithering (`bpr_backend_options`), and draw frames in between the game's
+(`bpr_backend_smooth`): in Persona's dungeon a frame drawn again matches the game's exactly, and
+one moved on by the camera hook differs from the game's next by a mean of 0.1 to 0.8.
 
 ## How it fits
 
@@ -66,14 +68,41 @@ starts the game's thread, then `bpr_window_run(quit)` runs the window there unti
 
 The window reads the game's front buffer (`psp_display_read`) and draws it through SDL's GPU API
 (Direct3D 12, Vulkan or Metal), scaled with the PSP's aspect. It presents a picture only when the
-game shows a new one (`psp_display_vblanks` changed), with vsync, so a variable-refresh display
-follows the game's frame rate; window changes and a stalled game still redraw every 100 ms. The
+game shows a new one (`psp_display_vblanks` changed; every refresh with frames in between,
+below), with vsync, so a variable-refresh display follows the game's frame rate; window changes and a stalled game still redraw every 100 ms. The
 same thread turns the keyboard and a gamepad into sceCtrl input (`psp_ctrl_set`); gamepads are
 mapped by position (south = Cross), and the full table is in `platform.h`. F11 turns borderless
 fullscreen on and off, Alt+Enter exclusive fullscreen (at the desktop's mode). F2 cycles three
 filters: sharp bilinear (the default: a nearest copy at the largest whole multiple that fits,
 then linear to the window), nearest and linear. `bpr_audio_start` plays 16-bit stereo through SDL3, pulling samples from a host
 callback.
+
+`bpr_backend_smooth(1)`, before `init`, turns on frames in between, so a display faster than the
+game's frame rate gets a new picture at every refresh. Each frame the game shows is recorded:
+every primitive's draw state, input vertices and matrices. A present keeps a frame only when new
+primitives were drawn into the target it shows, so a game showing a buffer again changes nothing.
+The window then presents at every refresh and draws the newest frame again for that moment
+(`src/frames.c` holds the maths, tested without a GPU in `test_frames`):
+- With a host camera hook (`bpr_backend_camera(capture, move)`): `capture` runs on the game's
+  thread as each frame is shown and says whether the camera is moving by a rule the host knows,
+  saving up to `BPR_CAMERA_STATE` (256) bytes; `move` runs on the window's thread and gives the
+  VIEW the game drew with and the one for t game frames later. 3D primitives drawn with that view
+  are drawn through the moved one, with no delay; 2D stays as drawn. When a move has just ended,
+  the last frame is held rather than going back.
+- Without a hook, each primitive is drawn between its place in the last two frames, so the
+  picture runs one game frame late. Primitives are paired by vertex address, type and vertex
+  count, then by order. World, view and projection blend: rotation by quaternion slerp, scale
+  and translation linearly. 2D vertices move linearly unless one jumps more than 64 pixels. A
+  matrix that moves more than 2000 units or turns more than 0.75 between frames counts as a cut
+  and is not blended.
+
+Fog is computed again for a primitive drawn through other matrices (psprecomp's `psp_xform`
+carries FOG1 and FOG2). To check it headless, `BPR_REDRAW_CHECK=1` (which turns smoothing on)
+draws each shown frame again as it was and compares it with the game's picture, which should
+match exactly, and compares a frame the camera hook moved on by one game frame with the game's
+next one. `BPR_REDRAW_DIR=<folder>` (the folder must exist) with `BPR_CHECK_FROM=<frame>` saves
+40 frames as PPM: `fNNNNNN_game` as the game drew it, and `fNNNNNN_half` (or `_half_cam` when the
+camera hook moved it) half a frame later.
 
 ## Planned
 
@@ -84,8 +113,9 @@ callback.
    framebuffers as render targets. Checked against the software rasterizer frame by frame.
 3. Beyond the PSP: higher internal resolution, anti-aliasing, full colour output and
    PPSSPP-format texture packs (done); anisotropic filtering.
-4. Smooth frame rates: in-between frames from interpolated camera and object matrices, for
-   games whose logic runs at 30 or 60 fps.
+4. Smooth frame rates: in-between frames from interpolated camera and object matrices, or from
+   a host's camera hook, for games whose logic runs at 30 or 60 fps (in place, opt-in:
+   `bpr_backend_smooth`).
 5. The rest of the GE, for games that use it: stencil (the framebuffer alpha), colour test,
    logic ops, write masks, skinning, patches, block transfers, mip levels and
    texture projection. Each is added to psprecomp's software rasterizer first (its
@@ -108,7 +138,8 @@ The option `BPR_SDL3` (on by default) builds `baiser`. The first configure fetch
 (release-3.4.22) from [libsdl-org/SDL](https://github.com/libsdl-org/SDL) and links it
 statically, so it needs internet. `-DBPR_SDL3=OFF` builds `baiser_prims` alone. The tests are
 `test_backend` (primitives to triangles and lines, no GPU), `test_texpack` (texture-pack
-hashes, keys and `textures.ini` lookups) and, with SDL3, `test_platform`
+hashes, keys and `textures.ini` lookups), `test_frames` (matrix blending, drawing a primitive
+again through other matrices, pairing primitives across frames) and, with SDL3, `test_platform`
 (letterbox maths and stick mapping; it opens no window).
 
 The compiled shaders are checked in (`src/shaders/`). After changing `shaders/ge.hlsl`,

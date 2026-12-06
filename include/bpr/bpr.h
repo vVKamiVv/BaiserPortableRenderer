@@ -44,6 +44,32 @@ void bpr_backend_options(int scale, int msaa, int full_colour);
  * rasterizer and BPR_CHECK keep the original. */
 void bpr_backend_textures(const char *pack_dir, const char *dump_dir);
 
+/* Before init: frames in between the game's (on), so a display faster than
+ * the game's frame rate gets a new picture every refresh. Each frame the game
+ * shows is kept; the window draws it again for each refresh, either with
+ * every primitive between its place in the frame before and in this one
+ * (interpolation: the picture runs one game frame late), or, while the host's
+ * camera hook (bpr_backend_camera) says the camera moves by a known rule,
+ * with the 3D world seen from where the camera is by then (no delay). 2D is
+ * moved between its places in the first case and drawn as it was in the
+ * second. BPR_REDRAW_CHECK=1 turns it on and checks it headless. */
+void bpr_backend_smooth(int on);
+
+/* The state a camera hook keeps per frame. */
+#define BPR_CAMERA_STATE 256
+
+/* On the game's thread, as each frame is shown: whether the camera is moving
+ * by a rule the host knows, and what `move` needs to follow it, saved in
+ * `state` (BPR_CAMERA_STATE bytes). */
+typedef int (*bpr_camera_capture)(void *state);
+/* On the window's thread, for t game frames after that frame was shown (0 to
+ * 1 and beyond): `from`, the VIEW matrix the game drew its 3D world with, and
+ * `to`, the one for t; 4x3 in the GE's order. Primitives drawn with `from`
+ * are drawn again with `to`. Returns 0 to draw the frame as it is. */
+typedef int (*bpr_camera_move)(const void *state, float t, float from[12], float to[12]);
+/* Before init: the host's camera hook, for bpr_backend_smooth. */
+void bpr_backend_camera(bpr_camera_capture capture, bpr_camera_move move);
+
 /* Prints to stderr what the backend could not draw exactly. */
 void bpr_backend_report(void);
 
