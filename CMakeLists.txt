@@ -1,8 +1,10 @@
 cmake_minimum_required(VERSION 3.20)
-project(BaiserPortableRenderer VERSION 0.0.0 LANGUAGES C)
+project(BaiserPortableRenderer VERSION 0.0.0 LANGUAGES C CXX)
 
 set(CMAKE_C_STANDARD 11)
 set(CMAKE_C_STANDARD_REQUIRED ON)
+set(CMAKE_CXX_STANDARD 17)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
 
 # psprecomp's headers (render.h, the backend interface). The library calls psprecomp too, so a
 # host links psprecomp; the tests stub what they use.
@@ -13,9 +15,39 @@ if(NOT EXISTS "${BPR_PSPRECOMP_DIR}/include/psprecomp/render.h")
                         "Run `git submodule update --init`, or set BPR_PSPRECOMP_DIR.")
 endif()
 
-# Primitives to GPU triangles: plain C, tested without a GPU.
-add_library(baiser_prims STATIC src/prims.c src/texpack.c src/frames.c)
+# Texture-pack images, fetched from their official repositories at pinned versions and
+# built from their sources here (their own CMake set options a host project would see):
+# miniz (MIT) reads textures.zip and zlib-compressed ZIM images, bcdec (MIT) decodes the
+# BC blocks of DDS images, and Basis Universal's transcoder (Apache-2.0) KTX2 images,
+# with the zstd decoder it bundles (BSD) for KTX2 and zstd-compressed ZIM images.
+include(FetchContent)
+FetchContent_Declare(miniz GIT_REPOSITORY https://github.com/richgel999/miniz.git
+                           GIT_TAG 3.1.2 GIT_SHALLOW TRUE SOURCE_SUBDIR no-cmake)
+FetchContent_Declare(bcdec GIT_REPOSITORY https://github.com/iOrange/bcdec.git
+                           GIT_TAG 80859ed3b7afb1c527a2a99d70c61457bea72d0c SOURCE_SUBDIR no-cmake)
+FetchContent_Declare(basisu GIT_REPOSITORY https://github.com/BinomialLLC/basis_universal.git
+                            GIT_TAG v2_0_3 GIT_SHALLOW TRUE SOURCE_SUBDIR no-cmake)
+FetchContent_MakeAvailable(miniz bcdec basisu)
+file(WRITE "${CMAKE_CURRENT_BINARY_DIR}/miniz_export/miniz_export.h" "#define MINIZ_EXPORT\n")
+file(WRITE "${CMAKE_CURRENT_BINARY_DIR}/bcdec.c" "#define BCDEC_IMPLEMENTATION\n#include <bcdec.h>\n")
+add_library(baiser_deps STATIC "${CMAKE_CURRENT_BINARY_DIR}/bcdec.c"
+    "${miniz_SOURCE_DIR}/miniz.c" "${miniz_SOURCE_DIR}/miniz_tdef.c" "${miniz_SOURCE_DIR}/miniz_tinfl.c"
+    "${miniz_SOURCE_DIR}/miniz_zip.c"
+    "${basisu_SOURCE_DIR}/transcoder/basisu_transcoder.cpp" "${basisu_SOURCE_DIR}/zstd/zstddeclib.c")
+target_include_directories(baiser_deps PUBLIC "${miniz_SOURCE_DIR}" "${CMAKE_CURRENT_BINARY_DIR}/miniz_export"
+                                              "${basisu_SOURCE_DIR}/transcoder" "${basisu_SOURCE_DIR}/zstd"
+                                              "${bcdec_SOURCE_DIR}")
+target_compile_definitions(baiser_deps PUBLIC BASISD_SUPPORT_KTX2=1 BASISD_SUPPORT_KTX2_ZSTD=1)
+if(MSVC)
+    target_compile_options(baiser_deps PRIVATE /W0 /utf-8)
+else()
+    target_compile_options(baiser_deps PRIVATE -w)
+endif()
+
+# Primitives to GPU triangles and texture-pack lookups: no GPU code, tested without a GPU.
+add_library(baiser_prims STATIC src/prims.c src/texpack.c src/frames.c src/image.c src/ktx2.cpp)
 target_include_directories(baiser_prims PUBLIC include "${BPR_PSPRECOMP_DIR}/include")
+target_link_libraries(baiser_prims PRIVATE baiser_deps)
 if(MSVC)
     target_compile_options(baiser_prims PRIVATE /W4 /utf-8)
 else()
@@ -28,7 +60,6 @@ endif()
 # texture decoder, guest memory, the display), so a host links psprecomp too.
 option(BPR_SDL3 "Build the GPU backend and the SDL3 platform layer (fetches SDL3)" ON)
 if(BPR_SDL3)
-    include(FetchContent)
     set(SDL_SHARED OFF CACHE BOOL "" FORCE)
     set(SDL_STATIC ON CACHE BOOL "" FORCE)
     set(SDL_TEST_LIBRARY OFF CACHE BOOL "" FORCE)
@@ -55,7 +86,7 @@ if(BPR_BUILD_TESTS)
     endif()
     add_test(NAME backend COMMAND test_backend)
     add_executable(test_texpack tests/test_texpack.c)
-    target_link_libraries(test_texpack PRIVATE baiser_prims)
+    target_link_libraries(test_texpack PRIVATE baiser_prims baiser_deps)   # miniz writes its zip
     add_test(NAME texpack COMMAND test_texpack WORKING_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}")
     add_executable(test_frames tests/test_frames.c)
     target_link_libraries(test_frames PRIVATE baiser_prims)

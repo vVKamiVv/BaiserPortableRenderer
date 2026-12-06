@@ -18,6 +18,8 @@ int psp_project(const psp_xform *xf, const float c[4], psp_vertex *out) {
     return 1;
 }
 
+float psp_fog(const psp_xform *xf, float vz) { return (vz + xf->fog_end) * xf->fog_slope; }
+
 static int failures;
 
 #define CHECK(cond, ...) \

@@ -18,6 +18,17 @@ int psp_project(const psp_xform *xf, const float c[4], psp_vertex *out) {
     return 1;
 }
 
+/* TFLT's choice without mip levels, as psprecomp's psp_tex_select: minify
+ * past one texel per pixel, TEXLEVEL's bias in 1/16 steps. */
+int psp_tex_select(const psp_draw_state *st, float dudx, float dvdy, float w, int *level, int *frac) {
+    (void)w;
+    const float d = fabsf(dudx) > fabsf(dvdy) ? fabsf(dudx) : fabsf(dvdy);
+    const int detail = (d > 0 ? (int)floorf(log2f(d) * 16.0f) : -9999) + st->tex_level_bias;
+    if (level) *level = 0;
+    if (frac) *frac = 0;
+    return detail > 0 ? st->tex_min_linear : st->tex_mag_linear;
+}
+
 static int failures;
 
 #define CHECK(cond, ...) \

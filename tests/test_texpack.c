@@ -3,6 +3,7 @@
  * and textures.ini's lookups. A fake 2 MB RAM at 0x08800000 stands in for
  * psprecomp's memory. */
 #include "../src/texpack.h"
+#include "miniz.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -49,10 +50,22 @@ static int counts(const psp_draw_state *st, int max_v, uint32_t off) {
     return a != b;
 }
 
+static int g_nlev;
+
 static const char *find(uint64_t ck, uint32_t h, int *filter) {
     int w = 16, hh = 16;
-    return bpr_pack_find(ck, h, filter, &w, &hh);
+    const char *const *f = bpr_pack_find(ck, h, filter, &w, &hh, &g_nlev);
+    return f ? f[0] : NULL;
 }
+
+static int write_file(const char *name, const void *d, size_t n) {
+    FILE *f = fopen(name, "wb");
+    if (!f) return 0;
+    const int ok = fwrite(d, 1, n, f) == n;
+    return fclose(f) == 0 && ok;
+}
+
+static void put32(uint8_t *p, uint32_t v) { p[0] = (uint8_t)v; p[1] = (uint8_t)(v >> 8); p[2] = (uint8_t)(v >> 16); p[3] = (uint8_t)(v >> 24); }
 
 static int write_ini(const char *text) {
     FILE *f = fopen("textures.ini", "w");
@@ -106,9 +119,9 @@ int main(void) {
                                  "0c0000000000000000000002.png" };
     const char *err;
     CHECK(write_ini("[options]\nversion = 1\n"), "write ini");
-    CHECK(bpr_pack_open(".", NULL, 0, &err) != 0 && strstr(err, "not specified"), "no hash type: refused");
+    CHECK(bpr_pack_open(".", NULL, 0, NULL, &err) != 0 && strstr(err, "not specified"), "no hash type: refused");
     CHECK(write_ini("[options]\nhash = md5\n"), "write ini");
-    CHECK(bpr_pack_open(".", NULL, 0, &err) != 0 && strstr(err, "unsupported"), "unknown hash type: refused");
+    CHECK(bpr_pack_open(".", NULL, 0, NULL, &err) != 0 && strstr(err, "unsupported"), "unknown hash type: refused");
     CHECK(write_ini("\xEF\xBB\xBF[options]\n"         /* a UTF-8 BOM, as Notepad writes */
                     "hash = quick\n"
                     "ignoreAddress = true\n"
@@ -125,7 +138,7 @@ int main(void) {
                     "[hashranges]\n"
                     "0x08800000,512,512 = 480,272\n"
                     "08800000,64,64 = 128,128\n"), "write ini");
-    CHECK(bpr_pack_open(".", root, 4, &err) == 0 && bpr_pack_active(), "pack opens: %s", err ? err : "");
+    CHECK(bpr_pack_open(".", root, 4, NULL, &err) == 0 && bpr_pack_active(), "pack opens: %s", err ? err : "");
     int filter;
     const char *f = find(0x0880000000000707ull, 0xDEADBEEFu, &filter);
     CHECK(f && !strcmp(f, "a.png") && filter == 1, "exact key, its own filter");
@@ -145,10 +158,10 @@ int main(void) {
     CHECK(f && !strcmp(f, "over.png"), "the ini wins over a root file");
     CHECK(!find(0x0DD0000000000999ull, 9u, &filter) && filter == 2, "an unknown key finds nothing, still filtered");
     int w = 512, hh = 512;
-    bpr_pack_find(0x0880000000000909ull, 0, &filter, &w, &hh);
+    bpr_pack_find(0x0880000000000909ull, 0, &filter, &w, &hh, &g_nlev);
     CHECK(w == 480 && hh == 272, "hashrange: %dx%d", w, hh);
     w = hh = 64;
-    bpr_pack_find(0x0880000000000606ull, 0, &filter, &w, &hh);
+    bpr_pack_find(0x0880000000000606ull, 0, &filter, &w, &hh, &g_nlev);
     CHECK(w == 64 && hh == 64, "a hashrange bigger than the texture is ignored");
     st = tex(RAM_BASE, 512, 512, 512, PSP_TPSM_8888);
     CHECK(!counts(&st, -1, 300 * 2048) && !counts(&st, -1, 1920) && counts(&st, -1, 1919),
@@ -156,9 +169,106 @@ int main(void) {
     char name[25];
     bpr_pack_name(0x0880000000000707ull, 0xDEADBEEFu, name);
     CHECK(!strcmp(name, "0880000000000707deadbeef"), "name %s", name);
+    CHECK(!bpr_pack_video(), "videos left alone by default");
     bpr_pack_close();
+
+    /* Levels: hash_N up to the first gap, or an empty name; [games]: a
+     * per-game file whose names replace textures.ini's for its keys. */
+    CHECK(write_ini("[options]\nhash = xxh64\nvideo = 1\nskipLastDXT1Blocks128x64 = 1\n"
+                    "[games]\nULUS10432 = persona.ini\nULJS00000 = missing.ini\nULES00000 = nohash.ini\n"
+                    "[hashes]\n"
+                    "0d0000000000000000000001 = l0.png\n0d0000000000000000000001_1 = l1.png\n"
+                    "0d0000000000000000000001_2 = l2.png\n0d0000000000000000000001_4 = l4.png\n"
+                    "0d0000000000000000000002 = m0.png\n0d0000000000000000000002_1 =\n"
+                    "0d0000000000000000000002_2 = m2.png\n"
+                    "0880000000000707deadbeef = a.png\n0880000000000707deadbeef_1 = a1.png\n"), "write ini");
+    static const char game[] = "[options]\nhash =\n[hashes]\n0880000000000707deadbeef = b.png\n";
+    CHECK(write_file("persona.ini", game, sizeof game - 1), "write game ini");
+    CHECK(bpr_pack_open(".", NULL, 0, "ulus10432", &err) == 0, "pack with [games] opens: %s", err ? err : "");
+    f = find(0x0D00000000000000ull, 1u, &filter);
+    CHECK(f && !strcmp(f, "l0.png") && g_nlev == 3, "levels to the first gap: %d", g_nlev);
+    f = find(0x0D00000000000000ull, 2u, &filter);
+    CHECK(f && !strcmp(f, "m0.png") && g_nlev == 1, "an empty level name ends the list: %d", g_nlev);
+    f = find(0x0880000000000707ull, 0xDEADBEEFu, &filter);
+    CHECK(f && !strcmp(f, "b.png") && g_nlev == 1, "the [games] file's names replace the key's whole list");
+    CHECK(bpr_pack_video(), "video = 1");
+    st = tex(RAM_BASE, 128, 128, 64, PSP_TPSM_DXT1);
+    CHECK(counts(&st, 0, 4087) && !counts(&st, 0, 4090), "skipLastDXT1Blocks128x64 leaves the last block out");
+    st = tex(RAM_BASE, 128, 128, 128, PSP_TPSM_DXT1);
+    CHECK(counts(&st, 0, 8190), "...only at 128x64");
+    CHECK(bpr_pack_open(".", NULL, 0, "ULJS00000", &err) != 0 && strstr(err, "missing"), "a missing [games] file refuses the pack");
+    static const char nohash[] = "[hashes]\n0880000000000707deadbeef = c.png\n";
+    CHECK(write_file("nohash.ini", nohash, sizeof nohash - 1), "write game ini");
+    CHECK(bpr_pack_open(".", NULL, 0, "ULES00000", &err) == 0 && (f = find(0x0880000000000707ull, 0xDEADBEEFu, &filter)) &&
+          !strcmp(f, "c.png"), "a [games] file may leave the hash type out: %s", err ? err : "");
+    bpr_pack_close();
+    remove("persona.ini");
+    remove("nohash.ini");
     remove("textures.ini");
-    CHECK(!bpr_pack_active() && bpr_pack_open("no-such-dir", NULL, 0, &err) != 0, "nothing to replace: refused");
+
+    /* textures.zip wins over the folder: its root's hash-named files, any case. */
+    mz_zip_archive zip;
+    memset(&zip, 0, sizeof zip);
+    static const char zini[] = "[options]\nhash = xxh32\n";
+    CHECK(mz_zip_writer_init_file(&zip, "textures.zip", 0) &&
+          mz_zip_writer_add_mem(&zip, "textures.ini", zini, sizeof zini - 1, MZ_DEFAULT_COMPRESSION) &&
+          mz_zip_writer_add_mem(&zip, "0e0000000000000000000003.png", "png", 3, MZ_DEFAULT_COMPRESSION) &&
+          mz_zip_writer_add_mem(&zip, "sub/0f0000000000000000000004.png", "png", 3, MZ_DEFAULT_COMPRESSION) &&
+          mz_zip_writer_finalize_archive(&zip), "write zip");
+    mz_zip_writer_end(&zip);
+    CHECK(bpr_pack_open(".", root, 4, NULL, &err) == 0, "zip pack opens: %s", err ? err : "");
+    CHECK(find(0x0E00000000000000ull, 3u, &filter) && !find(0x0F00000000000000ull, 4u, &filter) &&
+          !find(0x0B00000000000000ull, 1u, &filter), "the zip's root only, not the folder's");
+    size_t n;
+    char *d = bpr_pack_read("TEXTURES.INI", &n);
+    CHECK(d && n == sizeof zini - 1 && !memcmp(d, zini, n), "files read from the zip, any case");
+    free(d);
+    bpr_pack_close();
+    memset(&zip, 0, sizeof zip);
+    CHECK(mz_zip_writer_init_file(&zip, "textures.zip", 0) &&
+          mz_zip_writer_add_mem(&zip, "0e0000000000000000000003.png", "png", 3, 0) &&
+          mz_zip_writer_finalize_archive(&zip), "write zip");
+    mz_zip_writer_end(&zip);
+    CHECK(bpr_pack_open(".", NULL, 0, NULL, &err) != 0 && strstr(err, "no textures.ini"), "a zip needs textures.ini");
+    remove("textures.zip");
+
+    /* DDS: BC1, 8x8 with two levels; each block all colour 0, red. */
+    uint8_t dds[128 + 5 * 8] = { 'D', 'D', 'S', ' ' };
+    put32(dds + 12, 8);
+    put32(dds + 16, 8);
+    put32(dds + 28, 2);
+    put32(dds + 80, 4);
+    memcpy(dds + 84, "DXT1", 4);
+    for (int i = 0; i < 5; i++) { dds[128 + 8 * i] = 0x00; dds[129 + 8 * i] = 0xF8; }
+    int iw, ih;
+    CHECK(bpr_image_levels(dds, sizeof dds) == 2, "DDS levels");
+    uint32_t *px = bpr_image_decode(dds, sizeof dds, 1, &iw, &ih);
+    CHECK(px && iw == 4 && ih == 4 && px[0] == 0xFF0000FFu && px[15] == 0xFF0000FFu, "DDS level 1: %08x", px ? px[0] : 0);
+    free(px);
+    CHECK(!bpr_image_decode(dds, sizeof dds - 1, 1, &iw, &ih), "a cut-short DDS is refused");
+    put32(dds + 28, 0xFFFFFFFFu);
+    CHECK(bpr_image_levels(dds, sizeof dds) == 0, "a DDS with a negative level count is refused");
+
+    /* ZIM: RGBA8888, raw and zlib. */
+    uint8_t zim[16 + 8] = { 'Z', 'I', 'M', 'G' };
+    put32(zim + 4, 2);
+    put32(zim + 8, 1);
+    put32(zim + 16, 0x11223344u);
+    put32(zim + 20, 0x55667788u);
+    px = bpr_image_decode(zim, sizeof zim, 0, &iw, &ih);
+    CHECK(px && iw == 2 && ih == 1 && px[1] == 0x55667788u, "raw ZIM");
+    free(px);
+    uint8_t zz[64];
+    mz_ulong zn = sizeof zz - 16;
+    memcpy(zz, zim, 16);
+    put32(zz + 12, 0x100);
+    CHECK(mz_compress(zz + 16, &zn, zim + 16, 8) == MZ_OK, "compress");
+    px = bpr_image_decode(zz, 16 + zn, 0, &iw, &ih);
+    CHECK(px && px[0] == 0x11223344u && px[1] == 0x55667788u && bpr_image_levels(zz, 16 + zn) == 1, "zlib ZIM");
+    free(px);
+    CHECK(!bpr_image_decode((const uint8_t *)"nothing at all", 14, 0, &iw, &ih) && !bpr_image_levels((const uint8_t *)"x", 1),
+          "not an image: refused");
+    CHECK(!bpr_pack_active() && bpr_pack_open("no-such-dir", NULL, 0, NULL, &err) != 0, "nothing to replace: refused");
 
     free(ram);
     if (failures) printf("%d failures\n", failures);

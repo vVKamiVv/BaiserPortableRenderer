@@ -42,7 +42,7 @@ enum {
     F_CLEAR = 1u << 0, F_TEX = 1u << 1, F_TFUNC = 2, F_TALPHA = 1u << 5, F_TDOUBLE = 1u << 6,
     F_CLAMPU = 1u << 7, F_CLAMPV = 1u << 8, F_ATEST = 1u << 9, F_FOG = 1u << 10, F_DITHER = 1u << 11,
     F_ZRANGE = 1u << 12, F_PREMUL = 1u << 13, F_SRC = 14, F_QUANT = 1u << 18, F_DNEG = 1u << 19,
-    F_REST = 1u << 20, F_COPY = 1u << 21, F_NEAREST = 1u << 22, F_LINEAR = 1u << 23
+    F_REST = 1u << 20, F_COPY = 1u << 21, F_NEAREST = 1u << 22, F_LINEAR = 1u << 23, F_VIDEO = 1u << 24
 };
 
 /* tex: the picture, scale x the PSP's size; ms: what is drawn into with MSAA
@@ -63,15 +63,18 @@ typedef struct { uint32_t key; SDL_GPUGraphicsPipeline *p; } pipe;
 /* own: the decoded texture; buf: what draws read, own or a pack's image of
  * w x h texels, which u and v are scaled by sx, sy to reach; filter: the
  * pack's (0 the game's, 1 nearest, 2 linear). */
+/* nlev: the pack's levels when it replaces the texture (0 when not); seen:
+ * PPSSPP's maxSeenV for a 512-tall texture, how much of it is hashed. */
 typedef struct {
     uint64_t key, hash;
     uint32_t checked;
     SDL_GPUBuffer *own, *buf;
-    int w, h, filter;
+    int w, h, filter, nlev, seen;
     float sx, sy;
 } texent;
-/* A pack's image, loaded once, shared by every texture it stands for. */
-typedef struct { char *file; SDL_GPUBuffer *buf; int w, h; } image;
+/* A pack's image, its levels one after another, loaded once, shared by
+ * every texture it stands for; w x h: level 0, padded for a hash range. */
+typedef struct { char *file; SDL_GPUBuffer *buf; int w, h, nlev; } image;
 typedef struct {
     int first, count, t, z;
     uint32_t pipe;
@@ -96,7 +99,9 @@ static int g_npipes;
 static texent g_tex[MAX_TEX];
 static image *g_img;
 static int g_nimg;
-static char *g_pack_dir, *g_dump_dir;          /* bpr_backend_textures */
+static char *g_pack_dir, *g_dump_dir, *g_game;  /* bpr_backend_textures, bpr_backend_game */
+/* Where videos were decoded lately (bpr_video_upload), for 4 frames. */
+static struct { uint32_t addr, size, frame; } g_video[8];
 static int g_ntex;
 /* Vertices and draws waiting for a command buffer, and the vertex buffer
  * they go to. */
@@ -133,6 +138,12 @@ void bpr_backend_textures(const char *pack_dir, const char *dump_dir) {
     g_pack_dir = pack_dir ? SDL_strdup(pack_dir) : NULL;
     g_dump_dir = dump_dir ? SDL_strdup(dump_dir) : NULL;
     if (g_dump_dir) SDL_CreateDirectory(g_dump_dir);
+}
+
+void bpr_backend_game(const char *disc_id) {
+    if (g_dev) return;
+    SDL_free(g_game);
+    g_game = disc_id ? SDL_strdup(disc_id) : NULL;
 }
 
 void bpr_backend_smooth(int on) {
@@ -473,36 +484,99 @@ static uint32_t tex_bytes(const psp_draw_state *st) {
     return rows * rowb > need ? rows * rowb : need;
 }
 
-/* A pack's image as a GPU buffer of 0xAABBGGRR texels, loaded on first use. */
-static const image *pack_image(const char *file) {
+/* One level of a pack's image as 0xAABBGGRR texels, malloc'd: a PNG through
+ * SDL, else DDS, KTX2 or ZIM (image.c). d, n: the file's bytes, or NULL to
+ * read them. */
+static uint32_t *load_level(const char *file, const uint8_t *d, size_t n, int level, int *w, int *h) {
+    uint8_t *own = NULL;
+    if (!d && !(d = own = bpr_pack_read(file, &n))) { SDL_Log("bpr: texture pack: %s: not found", file); return NULL; }
+    uint32_t *px = NULL;
+    if (n >= 4 && !memcmp(d, "\x89PNG", 4)) {
+        SDL_Surface *s = level ? NULL : SDL_LoadPNG_IO(SDL_IOFromConstMem(d, n), true);
+        SDL_Surface *c = s ? SDL_ConvertSurface(s, SDL_PIXELFORMAT_ABGR8888) : NULL;
+        if (s) SDL_DestroySurface(s);
+        if (c && (px = malloc((size_t)c->w * (size_t)c->h * 4)) != NULL) {
+            for (int y = 0; y < c->h; y++)
+                memcpy(px + (size_t)y * c->w, (const uint8_t *)c->pixels + y * c->pitch, (size_t)c->w * 4);
+            *w = c->w;
+            *h = c->h;
+        }
+        if (c) SDL_DestroySurface(c);
+    } else {
+        px = bpr_image_decode(d, n, level, w, h);
+    }
+    if (!px && !level) SDL_Log("bpr: texture pack: %s: not an image this can read", file);
+    free(own);
+    return px;
+}
+
+static int lsize(int v, int l) { return v >> l > 0 ? v >> l : 1; }
+
+/* A key's pack images as one GPU buffer, level 0 first, loaded on first use.
+ * More levels come from the level-0 file itself (DDS, KTX2) or from the
+ * hash_N files, up to the first that is missing or the wrong size. pw x ph:
+ * the texture's size over the size its key hashed (a [hashranges] part):
+ * level 0 is padded to that much of itself with transparent black, which
+ * the texture's wrapping then repeats. */
+static const image *pack_image(const char *const *files, int nfiles, float pw, float ph) {
+    char name[1100];
+    SDL_snprintf(name, sizeof name, "%s %g %g", files[0], pw, ph);
     for (int i = 0; i < g_nimg; i++)
-        if (strcmp(g_img[i].file, file) == 0) return g_img[i].buf ? &g_img[i] : NULL;
-    char *name = SDL_strdup(file);
-    image *im = name ? realloc(g_img, (size_t)(g_nimg + 1) * sizeof *g_img) : NULL;
-    if (!im) { SDL_free(name); return NULL; }
+        if (strcmp(g_img[i].file, name) == 0) return g_img[i].buf ? &g_img[i] : NULL;
+    char *nm = SDL_strdup(name);
+    image *im = nm ? realloc(g_img, (size_t)(g_nimg + 1) * sizeof *g_img) : NULL;
+    if (!im) { SDL_free(nm); return NULL; }
     g_img = im;
     im = &g_img[g_nimg++];
-    *im = (image){ name, NULL, 0, 0 };
-    char path[1024];
-    SDL_snprintf(path, sizeof path, "%s/%s", g_pack_dir, file);
-    SDL_Surface *s = SDL_LoadPNG(path);     /* shortcut: PNG only; DDS and KTX2 images are left out */
-    SDL_Surface *c = s ? SDL_ConvertSurface(s, SDL_PIXELFORMAT_ABGR8888) : NULL;
-    if (s) SDL_DestroySurface(s);
-    if (!c) { SDL_Log("bpr: texture pack: %s: %s", path, SDL_GetError()); return NULL; }
-    const uint32_t size = (uint32_t)(c->w * c->h * 4);
-    uint32_t *px = malloc(size);
-    const SDL_GPUBufferCreateInfo bi = { .usage = SDL_GPU_BUFFERUSAGE_GRAPHICS_STORAGE_READ, .size = size };
+    *im = (image){ nm, NULL, 0, 0, 0 };
+
+    int w0, h0;
+    uint32_t *lv[BPR_PACK_LEVELS] = { NULL };
+    size_t n;
+    uint8_t *d = bpr_pack_read(files[0], &n);                /* read once for all its levels */
+    if (!(lv[0] = load_level(files[0], d, n, 0, &w0, &h0))) { free(d); return NULL; }
+    const int inside = d ? bpr_image_levels(d, n) : 0;      /* PNG: 0 */
+    int nlev = 1;
+    const int pad = pw != 1.0f || ph != 1.0f;
+    for (; !pad && nlev < BPR_PACK_LEVELS; nlev++) {        /* shortcut: a padded image keeps level 0 only */
+        int w = 0, h = 0;
+        lv[nlev] = inside > 1 ? (nlev < inside ? load_level(files[0], d, n, nlev, &w, &h) : NULL)
+                              : (nlev < nfiles ? load_level(files[nlev], NULL, 0, 0, &w, &h) : NULL);
+        if (!lv[nlev]) break;
+        if (w != lsize(w0, nlev) || h != lsize(h0, nlev)) { free(lv[nlev]); lv[nlev] = NULL; break; }
+    }
+    free(d);
+    const int W = pad ? (int)((float)w0 * pw + 0.5f) : w0, H = pad ? (int)((float)h0 * ph + 0.5f) : h0;
+    size_t total = 0;
+    for (int l = 0; l < nlev; l++) total += (size_t)lsize(W, l) * (size_t)lsize(H, l);
+    uint32_t *px = total * 4 <= 0x40000000u ? calloc(total, 4) : NULL;
+    const SDL_GPUBufferCreateInfo bi = { .usage = SDL_GPU_BUFFERUSAGE_GRAPHICS_STORAGE_READ, .size = (uint32_t)(total * 4) };
     im->buf = px ? SDL_CreateGPUBuffer(g_dev, &bi) : NULL;
     if (im->buf) {
-        for (int y = 0; y < c->h; y++) memcpy(px + y * c->w, (const uint8_t *)c->pixels + y * c->pitch, (size_t)c->w * 4);
-        im->w = c->w;
-        im->h = c->h;
-        queue_upload(px, size, im->buf);
+        size_t off = 0;
+        for (int l = 0; l < nlev; l++) {
+            const int lw = lsize(w0, l), lh = lsize(h0, l), stride = lsize(W, l);
+            for (int y = 0; y < lh; y++) memcpy(px + off + (size_t)y * stride, lv[l] + (size_t)y * lw, (size_t)lw * 4);
+            off += (size_t)stride * (size_t)lsize(H, l);
+        }
+        im->w = W;
+        im->h = H;
+        im->nlev = nlev;
+        queue_upload(px, (uint32_t)(total * 4), im->buf);
     } else {
         free(px);
     }
-    SDL_DestroySurface(c);
+    for (int l = 0; l < nlev; l++) free(lv[l]);
     return im->buf ? im : NULL;
+}
+
+/* Whether a video was decoded into the texture's address lately. */
+static int video_texture(uint32_t addr) {
+    addr &= 0x3FFFFFFFu;
+    for (int i = 0; i < (int)SDL_arraysize(g_video); i++)
+        if (g_video[i].size && g_frame - g_video[i].frame < 4 && addr - (g_video[i].addr & 0x3FFFFFFFu) < g_video[i].size)
+            return 1;
+    return 0;
 }
 
 /* A decoded texture saved under the name a pack would give it, unless one is
@@ -551,24 +625,34 @@ static const texent *texture(const psp_draw_state *st, int max_v) {
         i = (uint32_t)key & (MAX_TEX - 1);
     }
     texent *e = &g_tex[i];
+    if (st->tex_h == 512 && (bpr_pack_active() || g_dump_dir)) {   /* PPSSPP's UpdateMaxSeenV: re-keyed when the draws reach further */
+        int seen = e->seen;
+        if (max_v < 0) seen = 512;
+        else if (!seen && max_v > 0) seen = max_v > 272 ? max_v : 272;     /* V all 0: still unknown */
+        else if (max_v > seen) seen = 512;
+        if (seen != e->seen) { e->seen = seen; e->hash = 0; e->checked = g_frame - 1; }    /* this frame too */
+    }
     if (e->buf && e->checked == g_frame) return e;
     const uint32_t n = tex_bytes(st);
     const uint8_t *src = psp_mem_ptr(st->tex_addr, n);
     const uint64_t h = hash_bytes(0x84222325CBF29CE4ull, src ? src : (const uint8_t *)"", src ? n : 0);
     if (e->buf && e->hash == h) { e->checked = g_frame; return e; }
-    e->filter = 0;
+    e->filter = e->nlev = 0;
     e->w = st->tex_w;
     e->h = st->tex_h;
     e->sx = e->sy = 1.0f;
     uint64_t ck = 0;
     uint32_t ph = 0;
-    const int keyed = (bpr_pack_active() || g_dump_dir) && bpr_pack_key(st, max_v, &ck, &ph);
-    int rw = st->tex_w, rh = st->tex_h;
-    const char *file = NULL;            /* "": the pack leaves it alone, and it isn't dumped */
+    /* A video's frames are left alone unless the pack says otherwise. */
+    const int keyed = (bpr_pack_active() || g_dump_dir) && (bpr_pack_video() || !video_texture(st->tex_addr)) &&
+                      bpr_pack_key(st, e->seen, &ck, &ph);
+    int rw = st->tex_w, rh = st->tex_h, nlev = 0;
+    const char *const *files = NULL;    /* "": the pack leaves it alone, and it isn't dumped */
     if (keyed && bpr_pack_active()) {
-        file = bpr_pack_find(ck, ph, &e->filter, &rw, &rh);
-        const image *im = file && *file ? pack_image(file) : NULL;
-        if (im) {                       /* the image spans the rw x rh texels the key covers */
+        files = bpr_pack_find(ck, ph, &e->filter, &rw, &rh, &nlev);
+        const image *im = files && *files[0] ? pack_image(files, nlev, (float)st->tex_w / (float)rw,
+                                                          (float)st->tex_h / (float)rh) : NULL;
+        if (im) {                       /* the image spans the texture, padded past a hash range */
             if (!e->key) g_ntex++;
             e->key = key;
             e->hash = h;
@@ -576,9 +660,10 @@ static const texent *texture(const psp_draw_state *st, int max_v) {
             e->buf = im->buf;
             e->w = im->w;
             e->h = im->h;
-            e->sx = (float)im->w / (float)rw;
-            e->sy = (float)im->h / (float)rh;
-            return e;                   /* shortcut: wrapping repeats the image, not rw x rh of it */
+            e->nlev = im->nlev;
+            e->sx = (float)im->w / (float)st->tex_w;
+            e->sy = (float)im->h / (float)st->tex_h;
+            return e;
         }
     }
     const uint32_t size = (uint32_t)st->tex_w * (uint32_t)st->tex_h * 4;
@@ -596,7 +681,7 @@ static const texent *texture(const psp_draw_state *st, int max_v) {
     if (!px) return NULL;
     for (int y = 0; y < st->tex_h; y++)
         for (int x = 0; x < st->tex_w; x++) px[y * st->tex_w + x] = psp_tex_fetch(st, x, y);
-    if (keyed && g_dump_dir && !(file && !*file)) dump(st, ck, ph, px, rw, rh);
+    if (keyed && g_dump_dir && !(files && !*files[0])) dump(st, ck, ph, px, rw, rh);
     e->hash = h;                        /* only now: a failed decode is tried again */
     e->checked = g_frame;
     queue_upload(px, size, e->own);
@@ -799,7 +884,16 @@ static void gpu_draw(int prim, const psp_vertex *v, int count, const psp_draw_st
     /* GE features this path doesn't draw yet: the software draws the
      * primitive into VRAM, which replaces the target before the next GPU draw. */
     const uint32_t keep = gpu_keep_mask(st);
-    const int mips = st->tex_enable && (st->tex_levels > 0 || st->tex_level_mode == 2 || st->tex_proj);
+    const texent *te = NULL;
+    int max_v = -1;                     /* transformed: the pack hashes all of a 512-tall texture */
+    if (st->tex_enable && !st->clear && !st->xf) {
+        max_v = 0;                      /* PPSSPP keeps through-mode V as a u16 */
+        for (int i = 0; i < count; i++)
+            if (v[i].v > (float)max_v) max_v = v[i].v < 65535.0f ? (int)v[i].v : 65535;
+    }
+    int mips = st->tex_enable && (st->tex_levels > 0 || st->tex_level_mode == 2 || st->tex_proj);
+    if (mips && !st->tex_proj && !st->clear && bpr_pack_active() && (te = texture(st, max_v)) != NULL && te->nlev)
+        mips = 0;                       /* replaced: the pack's levels, not the game's, drawn here */
     if (keep == ~0u || (!st->clear && (st->stest || (st->logic && st->logic_op != 3) || (st->ctest && st->ctest_func != 1) || mips))) {
         g_soft++;
         g_t[g_cur].dirty = 1;
@@ -819,12 +913,7 @@ static void gpu_draw(int prim, const psp_vertex *v, int count, const psp_draw_st
     if (t->dirty) snapshot(t, z);       /* before the software draws this primitive into VRAM */
     if (have_z) g_z[z].zbw = (uint32_t)st->zbw;
     if (g_z[z].dirty) zsnapshot(t, z);
-    const texent *te = NULL;
     if (st->tex_enable && !st->clear) {
-        int max_v = 0;                  /* transformed: the pack hashes all of a 512-tall texture */
-        if (!st->xf)                    /* PPSSPP keeps through-mode V as a u16 */
-            for (int i = 0; i < count; i++)
-                if (v[i].v > (float)max_v) max_v = v[i].v < 65535.0f ? (int)v[i].v : 65535;
         te = texture(st, max_v);
         if (!te) g_untextured++;
     }
@@ -851,6 +940,7 @@ static void gpu_draw(int prim, const psp_vertex *v, int count, const psp_draw_st
             if (st->tex_clamp_u) fl |= F_CLAMPU;
             if (st->tex_clamp_v) fl |= F_CLAMPV;
             if (te->filter) fl |= te->filter == 1 ? F_NEAREST : F_LINEAR;
+            if (g_scale > 1 && !te->nlev && video_texture(st->tex_addr)) fl |= F_VIDEO;   /* drawn larger: bicubic */
         }
         if (st->atest) fl |= F_ATEST;
         if (st->fog && st->xf) fl |= F_FOG;
@@ -899,6 +989,7 @@ static void gpu_draw(int prim, const psp_vertex *v, int count, const psp_draw_st
     d.u.u1[1] = (uint32_t)(te ? te->h : st->tex_h);
     d.u.u3[0] = te ? te->sx : 1.0f;
     d.u.u3[1] = te ? te->sy : 1.0f;
+    d.u.u3[2] = te && te->nlev > 1 ? (float)te->nlev : 1.0f;      /* the shader picks a level */
     d.u.u1[2] = (uint32_t)(st->atest_func & 7) | (uint32_t)(st->atest_ref & 0xFF) << 8 |
                 (uint32_t)(st->atest_mask & 0xFF) << 16;
     d.u.u1[3] = st->blend_sfix;
@@ -1438,7 +1529,7 @@ static int bpr_init(int width, int height) {
         int n = 0;
         char **files = SDL_GlobDirectory(g_pack_dir, "*", 0, &n);
         const char *err = NULL;
-        if (bpr_pack_open(g_pack_dir, (const char *const *)files, files ? n : 0, &err) == 0)
+        if (bpr_pack_open(g_pack_dir, (const char *const *)files, files ? n : 0, g_game, &err) == 0)
             SDL_Log("bpr: texture pack %s", g_pack_dir);
         else
             SDL_Log("bpr: texture pack %s not used: %s", g_pack_dir, err);
@@ -1523,6 +1614,19 @@ static void bpr_vram_access(uint32_t addr, uint32_t size, int write) {
     }
 }
 
+/* A video frame decoded into `size` bytes at `addr` (psprecomp's video
+ * hook): textures there are a video's for the next 4 frames. */
+static void bpr_video(uint32_t addr, uint32_t size) {
+    int k = 0;
+    for (int i = 0; i < (int)SDL_arraysize(g_video); i++) {
+        if (g_video[i].addr == addr) { k = i; break; }
+        if (g_frame - g_video[i].frame > g_frame - g_video[k].frame) k = i;     /* else the oldest */
+    }
+    g_video[k].addr = addr;
+    g_video[k].size = size;
+    g_video[k].frame = g_frame;
+}
+
 void bpr_backend_report(void) {
     if (!g_dev) return;
     fprintf(stderr, "bpr: %d targets, %d pipelines; not drawn: %llu textures; %llu blends approximated; "
@@ -1534,5 +1638,5 @@ void bpr_backend_report(void) {
 }
 
 const psp_render_backend bpr_backend = {
-    "baiser", bpr_init, bpr_shutdown, bpr_set_target, bpr_draw, bpr_finish, bpr_present, bpr_vram_access
+    "baiser", bpr_init, bpr_shutdown, bpr_set_target, bpr_draw, bpr_finish, bpr_present, bpr_vram_access, bpr_video
 };
