@@ -223,7 +223,7 @@ int bpr_line(const psp_vertex *a, const psp_vertex *b, const psp_draw_state *st,
     if (dy < 0 && dy >= -SUB) dy++;
     const double x0 = a->x > b->x ? a->x - 1.0 : a->x, y0 = a->y > b->y ? a->y - 1.0 : a->y;
     double lo = 0, hi = (double)steps;
-    if (!line_span(x0, dx, steps, 480 * SUB, &lo, &hi) || !line_span(y0, dy, steps, 272 * SUB, &lo, &hi)) return 0;
+    if (!line_span(x0, dx, steps, 1024 * SUB, &lo, &hi) || !line_span(y0, dy, steps, 1024 * SUB, &lo, &hi)) return 0;
     const float lin = tex_linear(st, (b->u - a->u) / (float)steps, (b->v - a->v) / (float)steps);
     int n = 0;
     for (int64_t i = (int64_t)lo; (double)i < hi && n + 6 <= BPR_LINE_MAX; i++) {

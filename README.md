@@ -26,7 +26,12 @@ geometry, and hands each assembled primitive to a *backend* (`psprecomp/render.h
 | GPU backend, window, input, audio, presenter (SDL3) | this repository (`baiser`) |
 
 A host calls `bpr_backend.init(480, 272)` and, if it succeeds, `psp_render_use(&bpr_backend)`.
-The backend draws every primitive on the GPU into a render target per VRAM framebuffer. Guest
+The backend draws every primitive on the GPU into a render target per VRAM framebuffer, up to
+512 x 512 pixels: the GE draws wherever its scissor reaches, not only the 480 x 272 a screen
+shows (a 512-wide target, a 512 x 512 texture drawn into). A target covers the VRAM rows it has
+been drawn down to (272 at first), so its picture, copy-backs and the CPU writes it watches stay
+within them, and the rows a primitive first reaches get VRAM's picture before the GPU draws
+there. Guest
 VRAM gets the GPU's picture, reduced to 1x, only when something reads a framebuffer: the game's
 CPU, a block transfer, a texture, or a host screenshot (a host reports its own reads and writes
 with `psp_render_vram_access`, before they happen). Only the box the GPU drew into since is
@@ -35,7 +40,8 @@ one box at a time; a write that covers part of a pixel, or rows begun or ended p
 gets the GPU's picture into VRAM, and so does a change of a framebuffer's stride or format. Depth
 is not copied back. `BPR_SOFTWARE=1` has psprecomp's software rasterizer draw every primitive into VRAM as
 well, so VRAM stays exact, at the cost of drawing everything twice; `BPR_CHECK=1` does that and
-checks every GPU frame against the software one, logging the difference, and `BPR_CHECK_DIR`
+checks every GPU frame against the software one over all the target covers (its stride by
+the rows drawn), logging the difference, and `BPR_CHECK_DIR`
 saves frames that differ (`bpr/bpr.h`).
 
 The GPU side follows the software rasterizer's rules rather than the GPU's own: the GE's 7/16
