@@ -20,11 +20,15 @@ extern "C" {
  * psp_render_use(&bpr_backend). init fails, and the host keeps the software
  * backend, when no GPU takes DXIL or SPIR-V.
  *
- * At the PSP's resolution, the GPU draws every primitive into a render target
- * per VRAM framebuffer, and psprecomp's software rasterizer draws it into
- * guest VRAM as well, so VRAM stays exact for the game's CPU. The SDL3 window
- * (bpr/platform.h) shows the GPU's picture. BPR_CHECK=1 compares the two
- * every frame and logs the difference; BPR_CHECK_DIR=<folder> saves the
+ * The GPU draws every primitive into a render target per VRAM framebuffer,
+ * and the SDL3 window (bpr/platform.h) shows that. Guest VRAM gets the GPU's
+ * picture (at 1x) when something reads a framebuffer (psp_render_vram_access
+ * with write 0: the CPU through psp_read, a block transfer, a host screenshot),
+ * and what the CPU writes there goes back to the GPU. BPR_SOFTWARE=1 has
+ * psprecomp's software rasterizer draw every primitive into VRAM as well, so
+ * VRAM stays exact; it also starts at the first primitive the GPU path leaves
+ * to it. BPR_CHECK=1 turns it on and compares the two pictures every frame,
+ * logging the difference; BPR_CHECK_DIR=<folder> saves the
  * first 20 frames that differ by at least BPR_CHECK_MIN (mean absolute
  * difference, default 1) from frame BPR_CHECK_FROM on, as PPM pairs. */
 extern const psp_render_backend bpr_backend;

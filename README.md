@@ -26,11 +26,14 @@ geometry, and hands each assembled primitive to a *backend* (`psprecomp/render.h
 | GPU backend, window, input, audio, presenter (SDL3) | this repository (`baiser`) |
 
 A host calls `bpr_backend.init(480, 272)` and, if it succeeds, `psp_render_use(&bpr_backend)`.
-The backend draws every primitive twice: on the GPU into a render target per VRAM framebuffer,
-and with psprecomp's software rasterizer into guest VRAM, so VRAM stays exact for whatever the
-game's CPU reads (a host reports its own CPU writes to VRAM with `psp_render_vram_access`, and
-the GPU re-reads them), and every GPU frame can be checked against the software one:
-`BPR_CHECK=1` logs the difference, `BPR_CHECK_DIR` saves frames that differ (`bpr/bpr.h`).
+The backend draws every primitive on the GPU into a render target per VRAM framebuffer. Guest
+VRAM gets the GPU's picture, reduced to 1x, only when something reads a framebuffer: the game's
+CPU, a block transfer, a texture, or a host screenshot (a host reports its own reads and writes
+with `psp_render_vram_access`). What the CPU writes there goes back to the GPU, only the part it
+wrote. `BPR_SOFTWARE=1` has psprecomp's software rasterizer draw every primitive into VRAM as
+well, so VRAM stays exact, at the cost of drawing everything twice; `BPR_CHECK=1` does that and
+checks every GPU frame against the software one, logging the difference, and `BPR_CHECK_DIR`
+saves frames that differ (`bpr/bpr.h`).
 
 The GPU side follows the software rasterizer's rules rather than the GPU's own: the GE's 7/16
 sample point, its sprite and line coverage, culling on 12.4 positions, flat shading from the last
@@ -43,7 +46,9 @@ below 0 gets a second pass, since a colour target can't hold a negative value. T
 blend factors are approximated and counted (`bpr_backend_report`). A primitive with a stencil test,
 a logic op other than copy, a colour test, a write mask that keeps part of a channel, a
 mipmapped texture or a projected one is drawn by the software into VRAM, which then replaces
-the GPU target (counted in the same report). The depth buffer is loaded from VRAM the same way:
+the GPU target (counted in the same report). The first such primitive turns software drawing on
+for the rest of the run, after VRAM gets the GPU's pictures; depth in VRAM is then as it was, so
+until the game clears its depth buffer a depth-tested primitive there may be off. The depth buffer is loaded from VRAM the same way:
 when it is new, after such a primitive wrote depth, and after the CPU wrote there.
 Depth is interpolated by the GPU, so where two primitives have the same 16-bit depth along an
 edge they share and the game tests with a strict function (GREATER, LESS), the GPU can let the
@@ -52,9 +57,8 @@ second one through on a pixel the software keeps for the first: a one-pixel line
 Before `init`, `bpr_backend_options(scale, msaa, full_colour)` sets the picture's size (1 to 8
 times the PSP's, or 0 for enough to cover the display's height), multisample anti-aliasing (2, 4
 or 8 samples, fewer if the GPU can't; if a game's worth of targets doesn't fit in GPU memory, `init`
-lowers MSAA, then the scale, and says so) and full colour (no dithering or 16-bit rounding). The
-software rasterizer keeps drawing guest VRAM at 1x; VRAM the CPU wrote is drawn into the scaled
-target nearest-neighbour. Above 1x a line is one straight quad, a PSP pixel wide across its minor
+lowers MSAA, then the scale, and says so) and full colour (no dithering or 16-bit rounding). VRAM
+stays at 1x; VRAM the CPU wrote is drawn into the scaled target nearest-neighbour. Above 1x a line is one straight quad, a PSP pixel wide across its minor
 axis, rather than PSP-sized steps (`bpr_line_smooth`); points stay one PSP pixel. When scaled, `BPR_CHECK` compares each scale x scale block's mean with
 the software pixel, so edges differ (a mean of about 0.7 in Persona's dungeon at 2x and 4x).
 
