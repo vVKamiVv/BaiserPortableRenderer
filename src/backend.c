@@ -58,9 +58,9 @@ typedef struct {
     int dirty;
     int fresh;                      /* cleared to black by the next pass (a redrawn frame's) */
     /* Without software drawing (g_sw): stale, the GPU drew here since VRAM last had its
-     * picture; wx0..wy1, what the CPU wrote since the last snapshot, which then copies only
-     * that (VRAM elsewhere is stale). */
-    int stale, wx0, wy0, wx1, wy1;
+     * picture, inside dx0..dy1 (what a copy-back writes); wx0..wy1, what the CPU wrote
+     * since the last snapshot, which then copies only that (VRAM elsewhere is stale). */
+    int stale, dx0, dy0, dx1, dy1, wx0, wy0, wx1, wy1;
 } target;
 /* dirty: VRAM holds depth the GPU buffer lacks -- a new buffer, a primitive the
  * software drew, or the CPU writing there -- so VRAM (zbw wide) replaces the
@@ -895,6 +895,7 @@ static uint32_t gpu_keep_mask(const psp_draw_state *st) {
 
 static void software_on(void);
 static void vram_read(uint32_t addr, uint32_t size);
+static void vram_sync(target *t);
 
 static void gpu_draw(int prim, const psp_vertex *v, int count, const psp_draw_state *st) {
     if (g_cur < 0 || count <= 0) return;
@@ -932,10 +933,17 @@ static void gpu_draw(int prim, const psp_vertex *v, int count, const psp_draw_st
 
     /* What may flush comes first, before this primitive's vertices go in. */
     target *t = &g_t[g_cur];
-    t->stale = 1;
     const int have_z = st->zaddr && st->zbw > 0;
     const int z = zbuf_for(have_z ? st->zaddr : 0);
-    if (z < 0) return;
+    if (z < 0) return;                  /* not drawn: VRAM stays current, a sync would write the empty texture */
+    if (!t->stale) { t->dx0 = x0; t->dy0 = y0; t->dx1 = x1 + 1; t->dy1 = y1 + 1; }
+    else {
+        if (x0 < t->dx0) t->dx0 = x0;
+        if (y0 < t->dy0) t->dy0 = y0;
+        if (x1 + 1 > t->dx1) t->dx1 = x1 + 1;
+        if (y1 + 1 > t->dy1) t->dy1 = y1 + 1;
+    }
+    t->stale = 1;
     if (t->dirty) snapshot(t, z);       /* before the software draws this primitive into VRAM */
     if (have_z) g_z[z].zbw = (uint32_t)st->zbw;
     if (g_z[z].dirty) zsnapshot(t, z);
@@ -1597,6 +1605,7 @@ static void bpr_set_target(uint32_t addr, uint32_t stride, int fmt) {
         i = g_nt++;
         g_t[i] = (target){ addr, stride, fmt, tex, ms, snap, 1 };
     } else if (g_t[i].stride != stride || g_t[i].fmt != fmt) {
+        if (g_t[i].stale && !g_sw) vram_sync(&g_t[i]);     /* the GPU's picture, in the old layout, before VRAM replaces it */
         g_t[i].stride = stride;
         g_t[i].fmt = fmt;
         g_t[i].dirty = 1;
@@ -1628,10 +1637,12 @@ static void bpr_present(uint32_t addr, uint32_t stride, int fmt) {
 }
 
 /* The GPU's picture of t into guest VRAM, at the PSP's size (a scale x scale block's mean
- * a pixel), for something about to read it while the software does not draw. What the CPU
- * wrote goes to the GPU first, so it is in the picture. Depth stays as VRAM has it. */
+ * a pixel), for something about to read it while the software does not draw: only the box
+ * the GPU drew into, so VRAM elsewhere keeps what the CPU put there. What the CPU wrote
+ * goes to the GPU first, so it is in the picture. Depth stays as VRAM has it. */
 static void vram_sync(target *t) {
     if (t->dirty) snapshot(t, zbuf_for(0));
+    if (t->dirty) return;               /* not taken (no memory): the download would cover what the CPU wrote */
     flush();
     uint32_t *gpu = download(t->tex);
     if (!gpu) return;                   /* still stale: the next read tries again */
@@ -1639,10 +1650,11 @@ static void vram_sync(target *t) {
     g_syncs++;
     const int sc = g_scale, pw = TW * sc;
     const uint32_t bytes = t->fmt == 3 ? 4u : 2u, n = (uint32_t)(sc * sc);
-    for (int y = 0; y < TH; y++) {
+    const uint32_t xe = (uint32_t)t->dx1 < t->stride ? (uint32_t)t->dx1 : t->stride;
+    for (int y = t->dy0; y < t->dy1; y++) {
         uint8_t *row = psp_mem_ptr(t->addr + (uint32_t)y * t->stride * bytes, t->stride * bytes);
         if (!row) continue;
-        for (uint32_t x = 0; x < t->stride; x++) {
+        for (uint32_t x = (uint32_t)t->dx0; x < xe; x++) {
             uint32_t acc[4] = { 0, 0, 0, 0 };
             for (int j = 0; j < sc; j++)
                 for (int i = 0; i < sc; i++) {
@@ -1687,10 +1699,12 @@ static void software_on(void) {
     SDL_Log("bpr: a primitive needs the software rasterizer; it draws everything from now on");
 }
 
-/* A CPU write to a framebuffer the GPU draws into: the GPU's copy is out of
- * date, and VRAM replaces it before the next GPU draw or present -- all of it while the
- * software draws (VRAM is exact), else what was written. A read first gets the GPU's
- * picture into VRAM (vram_read). */
+/* A CPU write to a framebuffer the GPU draws into, reported before it lands: the GPU's
+ * copy is out of date, and VRAM replaces it before the next GPU draw or present -- all of
+ * it while the software draws (VRAM is exact), else the box written. Writes that don't
+ * make one box together are taken one box at a time, and a write whose box is larger
+ * than it first gets the GPU's picture into VRAM, so a snapshot never takes pixels VRAM
+ * has stale. A read first gets the GPU's picture into VRAM (vram_read). */
 static void bpr_vram_access(uint32_t addr, uint32_t size, int write) {
     if (!write) { vram_read(addr, size); return; }
     addr &= PSP_ADDR_MASK;              /* the CPU writes VRAM through its uncached mirror too */
@@ -1699,18 +1713,31 @@ static void bpr_vram_access(uint32_t addr, uint32_t size, int write) {
         const uint32_t bytes = t->fmt == 3 ? 4u : 2u, rowb = t->stride * bytes, len = rowb * TH;
         if (!(addr < t->addr + len && addr + size > t->addr)) continue;
         if (t->dirty && t->wx1 <= t->wx0) continue;     /* a whole snapshot is due already: keep it whole */
-        t->dirty = 1;
         /* The rows and columns written, within the target. */
         const uint32_t s = addr > t->addr ? addr - t->addr : 0, e = (addr + size < t->addr + len ? addr + size - t->addr : len) - 1;
         int x0 = (int)(s % rowb / bytes), x1 = (int)(e % rowb / bytes) + 1;
         int y0 = (int)(s / rowb), y1 = (int)(e / rowb) + 1;
+        /* The box goes past the write (part of a pixel, or rows begun or ended part way):
+         * VRAM there has to be current first. */
+        const int wider = s % bytes || (e + 1) % bytes || (y1 - y0 > 1 && (s % rowb || (e + 1) % rowb));
         if (y1 - y0 > 1) { x0 = 0; x1 = (int)t->stride; }
-        if (t->wx1 > t->wx0) {          /* with what was written before */
-            if (t->wx0 < x0) x0 = t->wx0;
-            if (t->wx1 > x1) x1 = t->wx1;
-            if (t->wy0 < y0) y0 = t->wy0;
-            if (t->wy1 > y1) y1 = t->wy1;
+        if (wider && t->stale && !g_sw) vram_sync(t);
+        if (t->dirty && t->wx1 > t->wx0) {
+            /* With what was written before, if the two make one box or VRAM is current all over;
+             * else that goes to the GPU first. */
+            const int bx0 = t->wx0 < x0 ? t->wx0 : x0, bx1 = t->wx1 > x1 ? t->wx1 : x1;
+            const int by0 = t->wy0 < y0 ? t->wy0 : y0, by1 = t->wy1 > y1 ? t->wy1 : y1;
+            const int ix = (t->wx1 < x1 ? t->wx1 : x1) - (t->wx0 > x0 ? t->wx0 : x0);
+            const int iy = (t->wy1 < y1 ? t->wy1 : y1) - (t->wy0 > y0 ? t->wy0 : y0);
+            const long both = (long)(t->wx1 - t->wx0) * (t->wy1 - t->wy0) + (long)(x1 - x0) * (y1 - y0) -
+                              (ix > 0 && iy > 0 ? (long)ix * iy : 0);
+            if (!t->stale || g_sw || (long)(bx1 - bx0) * (by1 - by0) == both) { x0 = bx0; x1 = bx1; y0 = by0; y1 = by1; }
+            else {
+                snapshot(t, zbuf_for(0));
+                if (t->dirty) { x0 = bx0; x1 = bx1; y0 = by0; y1 = by1; }   /* not taken: one box after all */
+            }
         }
+        t->dirty = 1;
         t->wx0 = x0; t->wx1 = x1; t->wy0 = y0; t->wy1 = y1;
     }
     for (int i = 0; i < g_nz; i++) {

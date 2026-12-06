@@ -245,9 +245,10 @@ void bpr_window_run(int (*quit)(void)) {
     while (!SDL_GetAtomicInt(&g_closed) && !(quit && quit())) {
         int redraw = 0;
         SDL_Event e;
-        /* Waits at most a millisecond: input and new frames are picked up
-         * promptly without spinning. */
-        for (int got = SDL_WaitEventTimeout(&e, 1); got; got = SDL_PollEvent(&e)) {
+        /* Events are taken without waiting: SDL_WaitEventTimeout with a 1 ms timeout
+         * came back at once on Windows, spinning ~300,000 times a second. The loop
+         * sleeps below instead. */
+        while (SDL_PollEvent(&e)) {
             switch (e.type) {
             case SDL_EVENT_QUIT:
             case SDL_EVENT_WINDOW_CLOSE_REQUESTED:
@@ -286,6 +287,8 @@ void bpr_window_run(int (*quit)(void)) {
             shown_at = SDL_GetTicks();
             present(filter);
             if (pacing) pace();
+        } else {
+            SDL_Delay(1);       /* nothing new to show: about a millisecond, so input and frames stay prompt */
         }
     }
     if (pacing) pace_report();
