@@ -38,11 +38,15 @@ extern const psp_render_backend bpr_backend;
 void bpr_backend_options(int scale, int msaa, int full_colour);
 
 /* Before init: a texture pack in PPSSPP's format to draw with (a folder
- * with textures.ini and PNG images; NULL for none), and a folder to save each
- * new texture into under the name a pack would give it (NULL for none). A
- * pack's images replace the texture as the GPU draws it; the software
- * rasterizer and BPR_CHECK keep the original. */
+ * with textures.ini, or textures.zip, and PNG, DDS, KTX2 or ZIM images; NULL
+ * for none), and a folder to save each new texture into under the name a
+ * pack would give it (NULL for none). A pack's images replace the texture as
+ * the GPU draws it; the software rasterizer and BPR_CHECK keep the original. */
 void bpr_backend_textures(const char *pack_dir, const char *dump_dir);
+
+/* Before init: the game's disc ID ("ULUS10432"), which picks a pack's
+ * per-game file from its [games] section. */
+void bpr_backend_game(const char *disc_id);
 
 /* Before init: frames in between the game's (on), so a display faster than
  * the game's frame rate gets a new picture every refresh. Each frame the game

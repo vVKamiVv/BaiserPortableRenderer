@@ -45,6 +45,9 @@ a logic op other than copy, a colour test, a write mask that keeps part of a cha
 mipmapped texture or a projected one is drawn by the software into VRAM, which then replaces
 the GPU target (counted in the same report). The depth buffer is loaded from VRAM the same way:
 when it is new, after such a primitive wrote depth, and after the CPU wrote there.
+Depth is interpolated by the GPU, so where two primitives have the same 16-bit depth along an
+edge they share and the game tests with a strict function (GREATER, LESS), the GPU can let the
+second one through on a pixel the software keeps for the first: a one-pixel line in rare frames.
 
 Before `init`, `bpr_backend_options(scale, msaa, full_colour)` sets the picture's size (1 to 8
 times the PSP's, or 0 for enough to cover the display's height), multisample anti-aliasing (2, 4
@@ -56,16 +59,25 @@ axis, rather than PSP-sized steps (`bpr_line_smooth`); points stay one PSP pixel
 the software pixel, so edges differ (a mean of about 0.7 in Persona's dungeon at 2x and 4x).
 
 `bpr_backend_textures(pack, dump)`, also before `init`, loads a texture replacement pack in
-PPSSPP's format: a folder with `textures.ini` and images named by hash, keyed the way PPSSPP keys
-them (address, size and palette, then a quick, xxh32 or xxh64 hash of the texture's bytes), so a
-pack made for PPSSPP works unchanged. `[hashes]` with its wildcards and ignore entries,
-`[hashranges]`, `[filtering]` and `[reducehashranges]` are read. `dump` saves each decoded texture
-as a PNG under the name a pack would give it. The rules were learned from PPSSPP's texture
-replacer and written fresh (`src/texpack.c`); xxHash is written from its published spec. Not yet
-supported: DDS, KTX2 and ZIM images (PNG only), `textures.zip`, the `[games]` override, mip
-levels, and telling videos apart. A replaced texture that wraps repeats the whole image. The
-hashes match PPSSPP's and xxHash's reference code on test inputs; a pack made with PPSSPP itself
-has not been tried yet.
+PPSSPP's format: a folder with `textures.ini` (or `textures.zip`, which wins over the folder) and
+images named by hash, keyed the way PPSSPP keys them (address, size and palette, then a quick,
+xxh32 or xxh64 hash of the texture's bytes), so a pack made for PPSSPP works unchanged. Images may
+be PNG, DDS (BC1, BC2, BC3, BC7), KTX2 (Basis ETC1S or UASTC) or ZIM. `[hashes]` with its
+wildcards, ignore entries and mip levels (`hash_1` to `hash_11`, or the levels inside a DDS or
+KTX2 file), `[hashranges]`, `[filtering]`, `[reducehashranges]`, the `[games]` override
+(`bpr_backend_game` gives the disc ID) and the options `video` and `skipLastDXT1Blocks128x64` /
+`128x128` are read. A replaced texture's levels are drawn on the GPU, trilinear, whatever mip
+levels the game set; one hashed over a `[hashranges]` part is padded with transparent black to
+the whole texture. Textures a video was decoded into (below) are left alone unless the
+pack sets `video`. `dump` saves each decoded texture as a PNG under the name a pack would give
+it. The rules were learned from PPSSPP's texture replacer and written fresh (`src/texpack.c`,
+`src/image.c`); xxHash is written from its published spec. The hashes match PPSSPP's and
+xxHash's reference code on test inputs; a pack made with PPSSPP itself has not been tried yet.
+
+A host that decodes videos itself reports each frame with psprecomp's `psp_render_video(addr,
+size)` (the backend's `video` entry). Textures read from there count as a video's for 4 frames:
+a pack leaves them alone unless it sets `video`, and above 1x they are drawn with Catmull-Rom
+bicubic filtering rather than stretched nearest or bilinear.
 
 The platform layer (`include/bpr/platform.h`, `src/platform.c`) replaces psprecomp's Win32
 window. The window lives on the process's main thread, as macOS requires, so the host runs the
@@ -151,9 +163,10 @@ well. To build against another psprecomp checkout, set `BPR_PSPRECOMP_DIR`.
 
 The option `BPR_SDL3` (on by default) builds `baiser`. The first configure fetches SDL3
 (release-3.4.22) from [libsdl-org/SDL](https://github.com/libsdl-org/SDL) and links it
-statically, so it needs internet. `-DBPR_SDL3=OFF` builds `baiser_prims` alone. The tests are
+statically, so it needs internet; so do miniz, bcdec and Basis Universal, which every build
+fetches. `-DBPR_SDL3=OFF` builds `baiser_prims` alone. The tests are
 `test_backend` (primitives to triangles and lines, no GPU), `test_texpack` (texture-pack
-hashes, keys and `textures.ini` lookups), `test_frames` (matrix blending, drawing a primitive
+hashes, keys, `textures.ini` and `textures.zip` lookups, levels, `[games]`, DDS and ZIM images), `test_frames` (matrix blending, drawing a primitive
 again through other matrices, pairing primitives across frames) and, with SDL3, `test_platform`
 (letterbox maths and stick mapping; it opens no window).
 
@@ -167,7 +180,12 @@ On Linux, SDL3 needs the X11, Wayland and audio dev packages listed there.
 
 ## Licence
 
-MIT. See [LICENSE](LICENSE). psprecomp is MIT as well (copyright sp00nznet).
+MIT. See [LICENSE](LICENSE). psprecomp is MIT as well (copyright sp00nznet). Texture-pack
+images are read with [miniz](https://github.com/richgel999/miniz) (MIT),
+[bcdec](https://github.com/iOrange/bcdec) (MIT) and
+[Basis Universal](https://github.com/BinomialLLC/basis_universal)'s transcoder (Apache-2.0)
+with the [zstd](https://github.com/facebook/zstd) decoder it bundles (BSD), fetched at
+pinned versions when CMake configures.
 
 The GE's behaviour and the texture-pack format follow
 [PPSSPP](https://github.com/hrydgard/ppsspp), read as a reference and written fresh: no PPSSPP

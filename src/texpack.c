@@ -5,6 +5,7 @@
 #define _CRT_SECURE_NO_WARNINGS     /* MSVC: sscanf on ini lines this file bounds itself */
 #include "texpack.h"
 #include "psprecomp/mem.h"
+#include "miniz.h"
 
 #include <ctype.h>
 #include <stdio.h>
@@ -114,14 +115,19 @@ uint64_t bpr_xxh64(const void *data, size_t n, uint64_t seed) {
 
 enum { HASH_QUICK, HASH_XXH32, HASH_XXH64 };
 
-typedef struct { uint64_t ck; uint32_t h; char *file; } alias;   /* file "": leave the texture */
-typedef struct { uint64_t ck; uint32_t h; int level, seq; char *file; } named;   /* seq: later wins */
+/* A key's image files, level 0 first; file[0] "": leave the texture. */
+typedef struct { uint64_t ck; uint32_t h; int nlev; char *file[BPR_PACK_LEVELS]; } alias;
+/* src: 0 a root file, 1 textures.ini, 2 the [games] file. seq: later wins. */
+typedef struct { uint64_t ck; uint32_t h; int level, seq, src; char *file; } named;
 typedef struct { uint64_t ck; uint32_t h; int mode; } filt;
 typedef struct { uint32_t addr; int w, h, nw, nh; } hrange;
 typedef struct { int w, h; float v; } rrange;
 
 static struct {
-    int active, hash, ignore_addr, reduce;
+    int active, hash, ignore_addr, reduce, video, skip_dxt1[2];
+    char *dir;
+    mz_zip_archive zip;
+    int in_zip;                 /* textures.zip opened: it wins over the folder */
     alias *a;
     int na;
     filt *f;
@@ -141,6 +147,8 @@ static char *dup(const char *s) {
 static named *g_named;
 static int g_nnamed, g_cnamed;
 
+static int g_src;                               /* where add_named's entries come from */
+
 static void add_named(uint64_t ck, uint32_t h, int level, const char *file) {
     if (g_nnamed == g_cnamed) {
         const int c = g_cnamed ? g_cnamed * 2 : 256;
@@ -153,7 +161,8 @@ static void add_named(uint64_t ck, uint32_t h, int level, const char *file) {
     if (!f) return;
     for (char *c = f; *c; c++)
         if (*c == '\\') *c = '/';
-    g_named[g_nnamed] = (named){ ck, h, level, g_nnamed, f };
+    if (strstr(f, "../") || strcmp(f, "..") == 0 || *f == '/' || strchr(f, ':')) { free(f); return; }   /* inside the pack only */
+    g_named[g_nnamed] = (named){ ck, h, level, g_nnamed, g_src, f };
     g_nnamed++;
 }
 
@@ -178,16 +187,27 @@ static int cmp_named(const void *x, const void *y) {
     return c ? c : a->level != b->level ? (a->level < b->level ? -1 : 1) : (a->seq < b->seq) - (a->seq > b->seq);
 }
 
-/* PPSSPP's alias map: a key's levels from 0 on; a key with no level 0, or an
- * empty level-0 name, leaves its texture alone. Only level 0 is kept: the
- * GPU path draws no mip levels. Sorted, so g.a comes out sorted too. */
+/* PPSSPP's alias map: a key's levels from 0 up to the first gap, each the
+ * latest name given for it; a key the [games] file names takes only that
+ * file's list. A key with no level 0, or an empty level-0 name, leaves its
+ * texture alone. Sorted, so g.a comes out sorted too. */
 static void build_aliases(void) {
     if (g_nnamed) qsort(g_named, (size_t)g_nnamed, sizeof *g_named, cmp_named);
     g.a = g_nnamed ? malloc((size_t)g_nnamed * sizeof *g.a) : NULL;
-    for (int i = 0; g.a && i < g_nnamed; i++) {
-        if (g.na && g.a[g.na - 1].ck == g_named[i].ck && g.a[g.na - 1].h == g_named[i].h) continue;
-        char *file = dup(g_named[i].level == 0 ? g_named[i].file : "");   /* a key's lowest level comes first */
-        if (file) g.a[g.na++] = (alias){ g_named[i].ck, g_named[i].h, file };
+    for (int i = 0, j; g.a && i < g_nnamed; i = j) {
+        int over = 0;
+        for (j = i; j < g_nnamed && !cmp_key(g_named[j].ck, g_named[j].h, g_named[i].ck, g_named[i].h); j++)
+            over |= g_named[j].src == 2;
+        alias a = { g_named[i].ck, g_named[i].h, 0, { NULL } };
+        for (int k = i; k < j; k++) {                       /* by level, the latest first */
+            const named *n = &g_named[k];
+            if ((over && n->src != 2) || n->level != a.nlev || a.nlev == BPR_PACK_LEVELS) continue;
+            if (!*n->file && a.nlev) break;                 /* an empty name ends the list... */
+            if (!(a.file[a.nlev] = dup(n->file))) break;
+            if (!*a.file[a.nlev++]) break;                  /* ...and at level 0 leaves the texture */
+        }
+        if (!a.nlev) a.file[a.nlev++] = dup("");            /* no level 0: left alone */
+        if (a.file[0]) g.a[g.na++] = a;
     }
     for (int i = 0; i < g_nnamed; i++) free(g_named[i].file);
     free(g_named);
@@ -271,17 +291,24 @@ static void parse_filter(const char *k, const char *v) {
     g.f[g.nf++] = (filt){ ck, h, mode };
 }
 
-/* textures.ini: [options], [hashes], [hashranges], [filtering],
- * [reducehashranges]. A per-game override file ([games]) is not read. */
-static int read_ini(FILE *f, const char **error) {
+/* An ini file: [options], [hashes], [hashranges], [filtering],
+ * [reducehashranges], and in textures.ini [games]. src: 1 textures.ini, 2
+ * the [games] file, whose hash type may be left out or empty to keep the main one
+ * and whose names replace textures.ini's for the keys it names. *game gets
+ * the [games] entry for game_id. */
+static int read_ini(const char *buf, size_t n, int src, const char *game_id, char *game, size_t ngame,
+                    const char **error) {
     char line[1024], section[64] = "";
     int have_hash = 0;
-    while (fgets(line, sizeof line, f)) {
-        if (!strchr(line, '\n') && !feof(f)) {      /* longer than the buffer: skipped whole */
-            int c;
-            while ((c = fgetc(f)) != EOF && c != '\n') {}
-            continue;
-        }
+    g_src = src;
+    for (const char *p = buf, *end = buf + n; p < end;) {
+        const char *nl = memchr(p, '\n', (size_t)(end - p));
+        const size_t len = (size_t)((nl ? nl : end) - p);
+        const char *next = nl ? nl + 1 : end;
+        if (len >= sizeof line) { p = next; continue; }     /* longer than the buffer: skipped whole */
+        memcpy(line, p, len);
+        line[len] = 0;
+        p = next;
         char *s = trim(strncmp(line, "\xEF\xBB\xBF", 3) == 0 ? line + 3 : line);    /* a UTF-8 BOM, as Notepad writes */
         if (!*s || *s == ';' || *s == '#') continue;
         if (*s == '[') {
@@ -302,7 +329,8 @@ static int read_ini(FILE *f, const char **error) {
         if (same_nocase(section, "options")) {
             if (same_nocase(k, "hash")) {
                 have_hash = 1;
-                if (same_nocase(v, "quick")) g.hash = HASH_QUICK;
+                if (src == 2 && !*v) {}             /* the [games] file keeps textures.ini's */
+                else if (same_nocase(v, "quick")) g.hash = HASH_QUICK;
                 else if (same_nocase(v, "xxh32")) g.hash = HASH_XXH32;
                 else if (same_nocase(v, "xxh64")) g.hash = HASH_XXH64;
                 else { *error = "textures.ini: unsupported hash type"; return -1; }
@@ -310,7 +338,15 @@ static int read_ini(FILE *f, const char **error) {
                 g.ignore_addr = truth(v);
             } else if (same_nocase(k, "reduceHash")) {
                 g.reduce = truth(v);
+            } else if (same_nocase(k, "video")) {
+                g.video = truth(v);
+            } else if (same_nocase(k, "skipLastDXT1Blocks128x64")) {
+                g.skip_dxt1[0] = atoi(v);
+            } else if (same_nocase(k, "skipLastDXT1Blocks128x128")) {
+                g.skip_dxt1[1] = atoi(v);
             }
+        } else if (same_nocase(section, "games")) {
+            if (src == 1 && game_id && same_nocase(k, game_id)) snprintf(game, ngame, "%s", v);
         } else if (same_nocase(section, "hashes")) {
             uint64_t ck;
             uint32_t h;
@@ -324,37 +360,87 @@ static int read_ini(FILE *f, const char **error) {
             parse_reducerange(k, v);
         }
     }
-    if (!have_hash) { *error = "textures.ini: hash type not specified"; return -1; }
-    if (g.hash == HASH_QUICK) g.ignore_addr = g.reduce = 0;     /* both need a safer hash */
+    if (!have_hash && src != 2) { *error = "textures.ini: hash type not specified"; return -1; }
     return 0;
 }
 
 void bpr_pack_close(void) {
-    for (int i = 0; i < g.na; i++) free(g.a[i].file);
+    for (int i = 0; i < g.na; i++)
+        for (int l = 0; l < g.a[i].nlev; l++) free(g.a[i].file[l]);
     free(g.a);
     free(g.f);
     free(g.r);
     free(g.rr);
+    free(g.dir);
+    if (g.in_zip) mz_zip_reader_end(&g.zip);
+    for (int i = 0; i < g_nnamed; i++) free(g_named[i].file);
+    free(g_named);
+    g_named = NULL;
+    g_nnamed = g_cnamed = 0;
     memset(&g, 0, sizeof g);
 }
 
-int bpr_pack_open(const char *dir, const char *const *root, int nroot, const char **error) {
+void *bpr_pack_read(const char *file, size_t *size) {
+    *size = 0;
+    if (g.in_zip) return mz_zip_reader_extract_file_to_heap(&g.zip, file, size, 0);   /* names: any case */
+    if (!g.dir) return NULL;
+    char path[1024];
+    snprintf(path, sizeof path, "%s/%s", g.dir, file);
+    FILE *f = fopen(path, "rb");
+    if (!f) return NULL;
+    void *d = NULL;
+    long n = fseek(f, 0, SEEK_END) == 0 ? ftell(f) : -1;
+    if (n >= 0 && fseek(f, 0, SEEK_SET) == 0 && (d = malloc((size_t)n + 1)) != NULL) {
+        if (fread(d, 1, (size_t)n, f) == (size_t)n) *size = (size_t)n;
+        else { free(d); d = NULL; }
+    }
+    fclose(f);
+    return d;
+}
+
+/* An ini file of the pack, read and applied; 1 when it isn't there. */
+static int load_ini(const char *file, int src, const char *game_id, char *game, size_t ngame, const char **error) {
+    size_t n;
+    char *buf = bpr_pack_read(file, &n);
+    if (!buf) return 1;
+    const int r = read_ini(buf, n, src, game_id, game, ngame, error);
+    free(buf);
+    return r;
+}
+
+int bpr_pack_open(const char *dir, const char *const *root, int nroot, const char *game_id, const char **error) {
     bpr_pack_close();
     *error = NULL;
-    char path[1024];
-    snprintf(path, sizeof path, "%s/textures.ini", dir);
-    for (int i = 0; i < nroot; i++) add_root_file(root[i]);
-    FILE *f = fopen(path, "r");
-    if (f) {
-        const int r = read_ini(f, error);
-        fclose(f);
-        if (r) { build_aliases(); bpr_pack_close(); return -1; }
+    char path[1024], game[256] = "";
+    snprintf(path, sizeof path, "%s/textures.zip", dir);
+    g.dir = dup(dir);
+    g.in_zip = mz_zip_reader_init_file(&g.zip, path, 0);
+    g_src = 0;
+    if (g.in_zip) {                                     /* the zip's root, not the folder's */
+        const mz_uint n = mz_zip_reader_get_num_files(&g.zip);
+        for (mz_uint i = 0; i < n; i++) {
+            char name[256];
+            if (mz_zip_reader_get_filename(&g.zip, i, name, sizeof name) && !strchr(name, '/'))
+                add_root_file(name);
+        }
+    } else {
+        for (int i = 0; i < nroot; i++) add_root_file(root[i]);
     }
+    int r = load_ini("textures.ini", 1, game_id, game, sizeof game, error);
+    if (r == 1 && g.in_zip) { *error = "textures.zip has no textures.ini"; r = -1; }
+    if (r == 0 && *game && strcmp(game, "true") != 0 && !same_nocase(game, "textures.ini")) {
+        r = load_ini(game, 2, NULL, NULL, 0, error);
+        if (r == 1) { *error = "textures.ini: the [games] file is missing"; r = -1; }
+    }
+    if (r < 0) { bpr_pack_close(); return -1; }
+    if (g.hash == HASH_QUICK) g.ignore_addr = g.reduce = 0;     /* both need a safer hash */
     build_aliases();
-    if (!f && !g.na) { *error = "no textures.ini and no hash-named images"; return -1; }
+    if (r == 1 && !g.na) { *error = "no textures.ini and no hash-named images"; bpr_pack_close(); return -1; }
     g.active = 1;
     return 0;
 }
+
+int bpr_pack_video(void) { return g.video; }
 
 int bpr_pack_active(void) { return g.active; }
 
@@ -363,7 +449,7 @@ int bpr_pack_active(void) { return g.active; }
 static const uint8_t BPP[11] = { 16, 16, 16, 32, 4, 8, 16, 32, 4, 8, 8 };
 
 static int lookup_range(uint32_t addr, int w, int h, int *nw, int *nh) {
-    for (int i = 0; i < g.nr; i++)
+    for (int i = g.nr - 1; i >= 0; i--)                 /* the [games] file's, read last, win */
         if (g.r[i].addr == addr && g.r[i].w == w && g.r[i].h == h) { *nw = g.r[i].nw; *nh = g.r[i].nh; return 1; }
     *nw = w;
     *nh = h;
@@ -371,7 +457,7 @@ static int lookup_range(uint32_t addr, int w, int h, int *nw, int *nh) {
 }
 
 static float reduce_for(int w, int h) {
-    for (int i = 0; i < g.nrr; i++)
+    for (int i = g.nrr - 1; i >= 0; i--)
         if (g.rr[i].w == w && g.rr[i].h == h) return g.rr[i].v;
     return 0.5f;
 }
@@ -416,7 +502,9 @@ int bpr_pack_key(const psp_draw_state *st, int max_v, uint64_t *cachekey, uint32
     *hash = 0;
     if (bufw <= (uint32_t)w) {          /* rows run on: one span */
         const uint32_t px = bufw * (uint32_t)h + ((uint32_t)w - bufw);
-        const uint32_t size = (uint32_t)((float)(bpp * px / 8) * red);
+        uint32_t size = (uint32_t)((float)(bpp * px / 8) * red);
+        const int skip = fmt != PSP_TPSM_DXT1 || w != 128 ? 0 : h == 64 ? g.skip_dxt1[0] : h == 128 ? g.skip_dxt1[1] : 0;
+        if (skip > 0 && (uint32_t)skip * 8 <= size) size -= (uint32_t)skip * 8;     /* skipLastDXT1Blocks */
         const uint8_t *p = psp_mem_ptr(addr, size);
         if (p) *hash = hash_bytes(p, size);
         return 1;
@@ -438,7 +526,7 @@ static const alias *find_alias(uint64_t ck, uint32_t h) {
         { ck, h, 0 }, { lo, 0, 0 }, { ck, 0, 1 }, { lo, h, 0 }, { hi, h, 1 }, { 0, h, 0 } };
     for (int i = 0; i < 6; i++) {
         if (tries[i].with_addr && g.ignore_addr) continue;
-        const alias key = { tries[i].ck, tries[i].h, NULL };
+        const alias key = { tries[i].ck, tries[i].h, 0, { NULL } };
         const alias *a = g.na ? bsearch(&key, g.a, (size_t)g.na, sizeof *g.a, cmp_alias) : NULL;
         if (a) return a;
     }
@@ -451,21 +539,23 @@ static int find_filter(uint64_t ck, uint32_t h) {
         { ck, h, 0 }, { lo, 0, 0 }, { ck, 0, 1 }, { lo, h, 0 }, { hi, h, 1 }, { 0, h, 0 }, { 0, 0, 0 } };
     for (int i = 0; i < 7; i++) {
         if (tries[i].with_addr && g.ignore_addr) continue;
-        for (int k = 0; k < g.nf; k++)
+        for (int k = g.nf - 1; k >= 0; k--)
             if (g.f[k].ck == tries[i].ck && g.f[k].h == tries[i].h) return g.f[k].mode;
     }
     return 0;
 }
 
-const char *bpr_pack_find(uint64_t cachekey, uint32_t hash, int *filter, int *w, int *h) {
+const char *const *bpr_pack_find(uint64_t cachekey, uint32_t hash, int *filter, int *w, int *h, int *nlev) {
     *filter = 0;
+    *nlev = 0;
     if (!g.active) return NULL;
     lookup_range((uint32_t)(cachekey >> 32), *w, *h, w, h);
     if (g.ignore_addr) cachekey &= 0xFFFFFFFFull;
     const alias *a = find_alias(cachekey, hash);
-    if (a && !*a->file) return a->file;         /* left alone: no [filtering] either */
+    if (a) *nlev = a->nlev;
+    if (a && !*a->file[0]) return (const char *const *)a->file;    /* left alone: no [filtering] either */
     *filter = find_filter(cachekey, hash);      /* PPSSPP filters a texture with no image too */
-    return a ? a->file : NULL;
+    return a ? (const char *const *)a->file : NULL;
 }
 
 void bpr_pack_name(uint64_t cachekey, uint32_t hash, char out[25]) {

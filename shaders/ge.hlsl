@@ -41,7 +41,7 @@ VSOut vs_main(VSIn i) {
     uint4 u1;       // texture width, height, alpha test (func | ref << 8 | mask << 16), fixed source colour
     int4  dith[4];  // the dither matrix, row by row
     uint4 u2;       // MINZ, MAXZ, the target's scale
-    float4 u3;      // u and v scale: a pack's image over the texture's texels
+    float4 u3;      // u and v scale: a pack's image over the texture's texels; its levels
 };
 
 #define F_CLEAR     (1u << 0)
@@ -63,28 +63,74 @@ VSOut vs_main(VSIn i) {
 #define F_COPY      (1u << 21)   // guest VRAM drawn over the target as it is, alpha included
 #define F_NEAREST   (1u << 22)   // a texture pack's [filtering] says nearest...
 #define F_LINEAR    (1u << 23)   // ...or linear
+#define F_VIDEO     (1u << 24)   // a video frame drawn larger than the PSP's: Catmull-Rom
 
 int4 unpack(uint c) { return int4(c & 255u, (c >> 8) & 255u, (c >> 16) & 255u, c >> 24); }
 int mul8(int a, int b) { return (a * b + 127) / 255; }
 
-int4 texel(int x, int y) {
-    int w = (int)u1.x, h = (int)u1.y;
-    x = (u0.x & F_CLAMPU) ? clamp(x, 0, w - 1) : ((x % w) + w) % w;     // a pack's image needn't be a power of two
-    y = (u0.x & F_CLAMPV) ? clamp(y, 0, h - 1) : ((y % h) + h) % h;
-    return unpack(T[y * w + x]);
+// A level of the texels: lw x lh, from `off` on (a pack's levels follow level 0).
+struct level { int w, h, off; };
+
+level level_of(int l) {
+    level v;
+    v.w = (int)u1.x;
+    v.h = (int)u1.y;
+    v.off = 0;
+    for (int i = 0; i < l; i++) {
+        v.off += v.w * v.h;
+        v.w = max(v.w >> 1, 1);
+        v.h = max(v.h >> 1, 1);
+    }
+    return v;
 }
 
+int4 texel_in(level lv, int x, int y) {
+    x = (u0.x & F_CLAMPU) ? clamp(x, 0, lv.w - 1) : ((x % lv.w) + lv.w) % lv.w;     // a pack's image needn't be a power of two
+    y = (u0.x & F_CLAMPV) ? clamp(y, 0, lv.h - 1) : ((y % lv.h) + lv.h) % lv.h;
+    return unpack(T[lv.off + y * lv.w + x]);
+}
+
+int4 texel(int x, int y) { return texel_in(level_of(0), x, y); }
+
 // Four texels around (u, v) - 0.5, weighted in 1/16 steps.
-int4 bilinear(float2 uv) {
+int4 bilinear_in(level lv, float2 uv) {
     float2 f = uv - 0.5;
     float2 b = floor(f);
     int x = (int)b.x, y = (int)b.y;
     int wx = (int)((f.x - b.x) * 16.0), wy = (int)((f.y - b.y) * 16.0);
-    int4 t00 = texel(x, y);
+    int4 t00 = texel_in(lv, x, y);
     if (wx == 0 && wy == 0) return t00;
-    int4 top = t00 * (16 - wx) + texel(x + 1, y) * wx;
-    int4 bot = texel(x, y + 1) * (16 - wx) + texel(x + 1, y + 1) * wx;
+    int4 top = t00 * (16 - wx) + texel_in(lv, x + 1, y) * wx;
+    int4 bot = texel_in(lv, x, y + 1) * (16 - wx) + texel_in(lv, x + 1, y + 1) * wx;
     return (top * (16 - wy) + bot * wy) >> 8;
+}
+
+// Catmull-Rom weights for the four texels around t (0..1 past the second).
+float4 catmull_rom(float t) {
+    float t2 = t * t, t3 = t2 * t;
+    return float4(-0.5 * t3 + t2 - 0.5 * t, 1.5 * t3 - 2.5 * t2 + 1.0, -1.5 * t3 + 2.0 * t2 + 0.5 * t, 0.5 * t3 - 0.5 * t2);
+}
+
+// Sixteen texels around (u, v) - 0.5, Catmull-Rom: sharper than bilinear
+// where a video's texels are stretched over several pixels.
+int4 bicubic(float2 uv) {
+    float2 f = uv - 0.5, b = floor(f);
+    float4 wx = catmull_rom(f.x - b.x), wy = catmull_rom(f.y - b.y);
+    level lv = level_of(0);
+    float4 acc = 0;
+    for (int j = 0; j < 4; j++) {
+        float4 row = 0;
+        for (int k = 0; k < 4; k++) row += float4(texel_in(lv, (int)b.x - 1 + k, (int)b.y - 1 + j)) * wx[k];
+        acc += row * wy[j];
+    }
+    return clamp(int4(round(acc)), 0, 255);
+}
+
+// Level l of a pack's image at level 0's (u, v).
+int4 sample_level(int l, float2 uv, bool lin) {
+    level lv = level_of(l);
+    if (l > 0) uv *= float2(lv.w, lv.h) / u1.xy;
+    return lin ? bilinear_in(lv, uv) : texel_in(lv, (int)floor(uv.x), (int)floor(uv.y));
 }
 
 int4 combine(int4 t, int4 c) {
@@ -156,6 +202,10 @@ int4 quantize(int4 c, uint fmt) {
 
 float4 ps_main(VSOut i) : SV_Target0 {
     uint fl = u0.x;
+    // A pack's level from how fast (u, v) runs across the pixel, taken here,
+    // before anything can discard; trilinear, as PPSSPP draws a pack's levels.
+    float2 du = ddx(i.uv * u3.xy), dv = ddy(i.uv * u3.xy);
+    float lod = clamp(0.5 * log2(max(max(dot(du, du), dot(dv, dv)), 1e-12)), 0.0, u3.z - 1.0);
     if (fl & F_COPY) return float4(texel((int)floor(i.uv.x), (int)floor(i.uv.y))) / 255.0;
     int2 pix = int2(i.pos.xy) / max((int)u2.z, 1);      // PSP pixels
     if (fl & F_ZRANGE) {
@@ -174,8 +224,15 @@ float4 ps_main(VSOut i) : SV_Target0 {
             if (abs(uv.y - g.y) < 1.0 / 1024.0) uv.y = g.y;
             int4 t;
             const bool lin = (fl & F_LINEAR) != 0 || ((fl & F_NEAREST) == 0 && i.lin != 0.0);
-            if (lin) t = bilinear(uv);
-            else t = texel((int)floor(uv.x), (int)floor(uv.y));
+            if (fl & F_VIDEO) {
+                t = bicubic(uv);
+            } else if (u3.z > 1.0) {
+                int l0 = (int)floor(lod), l1 = min(l0 + 1, (int)u3.z - 1), f = (int)((lod - l0) * 16.0);
+                t = sample_level(l0, uv, lin);
+                if (f > 0) t = (t * (16 - f) + sample_level(l1, uv, lin) * f) >> 4;
+            } else {
+                t = sample_level(0, uv, lin);
+            }
             c = combine(t, c);
         }
         if ((fl & F_ATEST) && !alpha_pass(c.a)) discard;
