@@ -38,10 +38,14 @@ with `psp_render_vram_access`, before they happen). Only the box the GPU drew in
 written, so VRAM elsewhere keeps what the CPU put there. What the CPU writes goes back to the GPU,
 one box at a time; a write that covers part of a pixel, or rows begun or ended part way, first
 gets the GPU's picture into VRAM, and so does a change of a framebuffer's stride or format. Depth
-is not copied back. `BPR_SOFTWARE=1` has psprecomp's software rasterizer draw every primitive into VRAM as
+goes back the same way: a read of a depth buffer (the CPU, a block transfer, a texture, as a game
+reads its depth through VRAM's mirror at 0x04600000) first gets the GPU's depth into VRAM, in the
+box the GPU wrote since, and so does a CPU write there before VRAM's depth replaces the GPU's
+(not with MSAA, whose samples can't be read back). `BPR_SOFTWARE=1` has psprecomp's software rasterizer draw every primitive into VRAM as
 well, so VRAM stays exact, at the cost of drawing everything twice; `BPR_CHECK=1` does that and
 checks every GPU frame against the software one over all the target covers (its stride by
-the rows drawn), logging the difference, and `BPR_CHECK_DIR`
+the rows drawn), logging the difference, and compares each depth read back with the software's
+(counted in `bpr_backend_report`); `BPR_CHECK_DIR`
 saves frames that differ (`bpr/bpr.h`).
 
 The GPU side follows the software rasterizer's rules rather than the GPU's own: the GE's 7/16
@@ -76,9 +80,10 @@ samples merged: there those primitives are drawn by the software and the blends 
 Slope-mode mip levels, mip levels the GPU path doesn't draw (sizes that don't halve, a palette
 per level) and a projected vertex with q <= 0 are drawn by the software, one primitive at a time: the target's picture goes to
 VRAM, the software draws the primitive there, and the box it can cover goes back to the GPU before
-the next GPU draw (counted in the same report). The GPU draws everything else. Depth in VRAM is
-what the software last left there, so until the game clears its depth buffer a depth-tested
-primitive drawn this way may be off. The depth buffer is loaded from VRAM the same way:
+the next GPU draw (counted in the same report). The GPU draws everything else. The GPU's depth
+goes to VRAM first too, so the software tests against it (with MSAA, VRAM's is what the software
+last left there, so until the game clears its depth buffer a depth-tested primitive drawn this
+way may be off). The depth buffer is loaded from VRAM the same way:
 when it is new, after such a primitive wrote depth, and after the CPU wrote there.
 The depth tested and written is the software's: z interpolated screen-linear and rounded to 16
 bits in the shader. The GPU's own depth interpolation is coarser (about a tenth of a unit off), which
