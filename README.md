@@ -51,10 +51,13 @@ drawn on the GPU as well, its u and v divided by q at each vertex. Depth test an
 destination is applied in the shader with the software's rounding, and a dithered source term
 below 0 gets a second pass, since a colour target can't hold a negative value. A doubled source
 alpha (2 * As, 1 - 2 * As, either side) goes out as the shader's alpha, which the target never
-keeps (its alpha byte is the stencil's), so the GPU's source-alpha factor reads it exactly. The
-blends that remain approximated (the absolute-difference op; two fixed colours where the one blend constant must hold both) are counted
-(`bpr_backend_report`). A primitive with a stencil test, a doubled destination alpha (2 * Ad,
-1 - 2 * Ad), a logic op other than copy, a write mask that keeps part of a channel, slope-mode mip levels,
+keeps (its alpha byte is the stencil's), so the GPU's source-alpha factor reads it exactly. On a
+565 framebuffer, which keeps no alpha, the destination's alpha is 0, as the software reads it. The
+absolute-difference op is drawn as max and counted (`bpr_backend_report`). Still apart from the
+software: on a 16-bit framebuffer a blend isn't cut to 16 bits before the next one reads it, and
+a blend whose source factor reads the destination drops the dither. A primitive with a stencil
+test, a doubled destination alpha (2 * Ad, 1 - 2 * Ad) on a framebuffer with alpha, a logic op
+other than copy, a write mask that keeps part of a channel, slope-mode mip levels,
 mip levels the GPU path doesn't draw (sizes that don't halve, a palette per level) or a projected
 vertex with q <= 0 is drawn by the software, one primitive at a time: the target's picture goes to
 VRAM, the software draws the primitive there, and the box it can cover goes back to the GPU before
