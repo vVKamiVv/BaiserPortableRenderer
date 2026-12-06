@@ -37,6 +37,13 @@ extern const psp_render_backend bpr_backend;
  * scale x scale block's mean with the software pixel. */
 void bpr_backend_options(int scale, int msaa, int full_colour);
 
+/* Before init: a texture pack in PPSSPP's format to draw with (a folder
+ * with textures.ini and PNG images; NULL for none), and a folder to save each
+ * new texture into under the name a pack would give it (NULL for none). A
+ * pack's images replace the texture as the GPU draws it; the software
+ * rasterizer and BPR_CHECK keep the original. */
+void bpr_backend_textures(const char *pack_dir, const char *dump_dir);
+
 /* Prints to stderr what the backend could not draw exactly. */
 void bpr_backend_report(void);
 
