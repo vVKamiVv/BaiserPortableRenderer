@@ -40,12 +40,13 @@
 #define PIECE       ((MAX_VERTS - 6) / 36 * 6)  /* input vertices whose triangles fit a batch: longer primitives are split */
 
 /* shaders/ge.hlsl's cbuffer U, and its flag bits. */
-typedef struct { uint32_t u0[4], u1[4]; int32_t dith[16]; uint32_t u2[4]; float u3[4]; } frag_u;
+typedef struct { uint32_t u0[4], u1[4]; int32_t dith[16]; uint32_t u2[4]; float u3[4]; uint32_t u4[4]; } frag_u;
 enum {
     F_CLEAR = 1u << 0, F_TEX = 1u << 1, F_TFUNC = 2, F_TALPHA = 1u << 5, F_TDOUBLE = 1u << 6,
     F_CLAMPU = 1u << 7, F_CLAMPV = 1u << 8, F_ATEST = 1u << 9, F_FOG = 1u << 10, F_DITHER = 1u << 11,
     F_ZRANGE = 1u << 12, F_PREMUL = 1u << 13, F_SRC = 14, F_QUANT = 1u << 18, F_DNEG = 1u << 19,
-    F_REST = 1u << 20, F_COPY = 1u << 21, F_NEAREST = 1u << 22, F_LINEAR = 1u << 23, F_VIDEO = 1u << 24
+    F_REST = 1u << 20, F_COPY = 1u << 21, F_NEAREST = 1u << 22, F_LINEAR = 1u << 23, F_VIDEO = 1u << 24,
+    F_CTEST = 1u << 25, F_MIPS = 1u << 26
 };
 
 /* tex: the picture, scale x the PSP's size; ms: what is drawn into with MSAA
@@ -61,6 +62,7 @@ typedef struct {
      * picture, inside dx0..dy1 (what a copy-back writes); wx0..wy1, what the CPU wrote
      * since the last snapshot, which then copies only that (VRAM elsewhere is stale). */
     int stale, dx0, dy0, dx1, dy1, wx0, wy0, wx1, wy1;
+    int unresolved;                 /* MSAA: ms has draws tex doesn't yet (resolve) */
 } target;
 /* dirty: VRAM holds depth the GPU buffer lacks -- a new buffer, a primitive the
  * software drew, or the CPU writing there -- so VRAM (zbw wide) replaces the
@@ -70,7 +72,8 @@ typedef struct { uint32_t key; SDL_GPUGraphicsPipeline *p; } pipe;
 /* own: the decoded texture; buf: what draws read, own or a pack's image of
  * w x h texels, which u and v are scaled by sx, sy to reach; filter: the
  * pack's (0 the game's, 1 nearest, 2 linear). */
-/* nlev: the pack's levels when it replaces the texture (0 when not); seen:
+/* nlev: the pack's levels when it replaces the texture, else the game's mip levels
+ * decoded one after another (0: level 0 alone); seen:
  * PPSSPP's maxSeenV for a 512-tall texture, how much of it is hashed. */
 typedef struct {
     uint64_t key, hash;
@@ -80,8 +83,10 @@ typedef struct {
     float sx, sy;
 } texent;
 /* A pack's image, its levels one after another, loaded once, shared by
- * every texture it stands for; w x h: level 0, padded for a hash range. */
-typedef struct { char *file; SDL_GPUBuffer *buf; int w, h, nlev; } image;
+ * every texture it stands for; w x h: level 0, padded for a hash range.
+ * bytes, used: its size and the frame it was last drawn, for the budget;
+ * evicted: let go for the budget, loaded again when next drawn. */
+typedef struct { char *file; SDL_GPUBuffer *buf; int w, h, nlev; size_t bytes; uint32_t used; int evicted; } image;
 typedef struct {
     int first, count, t, z;
     uint32_t pipe;
@@ -106,6 +111,8 @@ static int g_npipes;
 static texent g_tex[MAX_TEX];
 static image *g_img;
 static int g_nimg;
+static size_t g_img_bytes;              /* pack images on the GPU (image_budget) */
+static uint64_t g_img_evicted;
 static char *g_pack_dir, *g_dump_dir, *g_game;  /* bpr_backend_textures, bpr_backend_game */
 /* Where videos were decoded lately (bpr_video_upload), for 4 frames. */
 static struct { uint32_t addr, size, frame; } g_video[8];
@@ -118,6 +125,8 @@ typedef struct {
     draw_rec *d;
     int nd;
     SDL_GPUBuffer *vbuf;
+    SDL_GPUTransferBuffer *tb;          /* the uploads' way in, kept and cycled (upload_all) */
+    uint32_t tbsize;
 } batch;
 static batch g_b;                   /* the game's, sent on its thread */
 static upload g_up[MAX_UPLOADS];
@@ -134,6 +143,7 @@ static int g_check;
  * from the first primitive this path leaves to it. Otherwise VRAM gets the GPU's picture only
  * when something reads it (vram_sync). */
 static int g_sw;
+static int g_one;                       /* the software draws this primitive (software_one) */
 static uint64_t g_inexact, g_untextured, g_soft, g_syncs;
 
 SDL_GPUTexture *bpr_backend_picture(int *scale) {
@@ -203,6 +213,8 @@ typedef struct {
     uint64_t at;                    /* when, SDL_GetTicksNS */
     int ok;                         /* complete, and nothing it names released */
     int whole;                      /* it starts by covering all of t (covers()) */
+    SDL_GPUTexture *base;           /* target base_t before the frame's first primitive (take_base) */
+    int has_base, base_t;
     int moving;                     /* the camera hook saw a move: its state is in cam */
     unsigned char cam[BPR_CAMERA_STATE];
 } frame_rec;
@@ -213,6 +225,7 @@ static double g_period = 1.0 / 60.0;            /* seconds between them, smoothe
 static SDL_Mutex *g_mu;                         /* g_shown, the redraw, releasing what frames name */
 static SDL_Mutex *g_pipe_mu;                    /* the pipeline cache */
 static uint32_t g_cuts, g_part, g_renewed;     /* frames kept, how many repaint only part, buffers renewed */
+static uint32_t g_from_base;                    /* redraws begun from the picture before (redraw) */
 /* Buffers kept frames may still name, and the cut they were replaced at (renew()). Game thread. */
 typedef struct { SDL_GPUBuffer *buf; uint32_t cut; } retired;
 static retired *g_ret;
@@ -264,11 +277,34 @@ static int drawn_into(int t) {
     return 0;
 }
 
+static SDL_GPUTexture *make_texture(SDL_GPUTextureFormat fmt, SDL_GPUTextureUsageFlags usage, SDL_GPUSampleCount n);
+
+/* Smoothing, before the frame's first primitive into target ti: a copy of its picture,
+ * so a frame that paints over only part of what the buffer held (a game that doesn't
+ * clear) can be drawn again from it (redraw). The first target drawn has it. Not with
+ * MSAA: the samples can't be copied, and such a frame is shown as drawn. */
+static void take_base(int ti) {
+    frame_rec *f = &g_rec;
+    if (!g_smooth || g_msaa > 1 || !f->ok || f->has_base || g_t[ti].fresh || drawn_into(ti)) return;
+    if (!f->base) f->base = make_texture(SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM,
+                                         SDL_GPU_TEXTUREUSAGE_COLOR_TARGET | SDL_GPU_TEXTUREUSAGE_SAMPLER, SDL_GPU_SAMPLECOUNT_1);
+    if (!f->base) return;
+    flush();                            /* what was drawn into it before comes first */
+    SDL_GPUCommandBuffer *cmd = SDL_AcquireGPUCommandBuffer(g_dev);
+    if (!cmd) return;
+    SDL_GPUCopyPass *copy = SDL_BeginGPUCopyPass(cmd);
+    const SDL_GPUTextureLocation from = { .texture = g_t[ti].tex }, to = { .texture = f->base };
+    SDL_CopyGPUTextureToTexture(copy, &from, &to, TW * g_scale, TH * g_scale, 1, false);
+    SDL_EndGPUCopyPass(copy);
+    SDL_SubmitGPUCommandBuffer(cmd);
+    f->has_base = 1;
+    f->base_t = ti;
+}
+
 /* Whether frame f starts by covering all of target t with colour: its first
  * primitives there are clears or VRAM snapshots, sprites that together span
- * the 480 columns a picture shows. A redraw starts from black, so a frame that
- * repaints only part of its buffer is shown as the game drew it rather than
- * drawn again. */
+ * the 480 columns a picture shows. A frame that repaints only part of its
+ * buffer is drawn again from the buffer's picture before it (take_base). */
 static int covers(const frame_rec *f, int t) {
     unsigned char col[480] = { 0 };
     for (int i = 0; i < f->np; i++) {
@@ -326,6 +362,7 @@ static int cut(int t) {
     *f = old;
     f->np = f->nv = f->nxf = 0;
     f->ok = 1;
+    f->has_base = 0;
     /* No kept frame names a buffer replaced three cuts ago: the frame being
      * drawn then is older than both shown now. A GPU still reading one is
      * waited for by SDL. */
@@ -394,6 +431,7 @@ static void push(batch *b, const draw_rec *proto, uint32_t rest, int n);
  * target too. z: any depth buffer (not tested); the next draw's keeps them in one pass. */
 static void snapshot(target *t, int z) {
     if (z < 0) return;
+    take_base((int)(t - g_t));
     /* t->snap is uploaded before a flush's draws: one queued snapshot of t at a time. */
     for (int i = 0; i < g_b.nd; i++)
         if (&g_t[g_b.d[i].t] == t) { flush(); break; }
@@ -537,17 +575,28 @@ static int lsize(int v, int l) { return v >> l > 0 ? v >> l : 1; }
  * the texture's size over the size its key hashed (a [hashranges] part):
  * level 0 is padded to that much of itself with transparent black, which
  * the texture's wrapping then repeats. */
+static void image_budget(void);
+
 static const image *pack_image(const char *const *files, int nfiles, float pw, float ph) {
     char name[1100];
     SDL_snprintf(name, sizeof name, "%s %g %g", files[0], pw, ph);
-    for (int i = 0; i < g_nimg; i++)
-        if (strcmp(g_img[i].file, name) == 0) return g_img[i].buf ? &g_img[i] : NULL;
-    char *nm = SDL_strdup(name);
-    image *im = nm ? realloc(g_img, (size_t)(g_nimg + 1) * sizeof *g_img) : NULL;
-    if (!im) { SDL_free(nm); return NULL; }
-    g_img = im;
-    im = &g_img[g_nimg++];
-    *im = (image){ nm, NULL, 0, 0, 0 };
+    image *im = NULL;
+    for (int i = 0; i < g_nimg && !im; i++)
+        if (strcmp(g_img[i].file, name) == 0) im = &g_img[i];
+    if (im && !im->evicted) {           /* loaded, or failed for good */
+        im->used = g_frame;
+        return im->buf ? im : NULL;
+    }
+    if (!im) {
+        char *nm = SDL_strdup(name);
+        im = nm ? realloc(g_img, (size_t)(g_nimg + 1) * sizeof *g_img) : NULL;
+        if (!im) { SDL_free(nm); return NULL; }
+        g_img = im;
+        im = &g_img[g_nimg++];
+        *im = (image){ .file = nm };
+    }
+    im->evicted = 0;
+    im->used = g_frame;
 
     int w0, h0;
     uint32_t *lv[BPR_PACK_LEVELS] = { NULL };
@@ -557,7 +606,7 @@ static const image *pack_image(const char *const *files, int nfiles, float pw, f
     const int inside = d ? bpr_image_levels(d, n) : 0;      /* PNG: 0 */
     int nlev = 1;
     const int pad = pw != 1.0f || ph != 1.0f;
-    for (; !pad && nlev < BPR_PACK_LEVELS; nlev++) {        /* shortcut: a padded image keeps level 0 only */
+    for (; nlev < BPR_PACK_LEVELS; nlev++) {                /* a padded image's levels are padded alike, below */
         int w = 0, h = 0;
         lv[nlev] = inside > 1 ? (nlev < inside ? load_level(files[0], d, n, nlev, &w, &h) : NULL)
                               : (nlev < nfiles ? load_level(files[nlev], NULL, 0, 0, &w, &h) : NULL);
@@ -581,12 +630,49 @@ static const image *pack_image(const char *const *files, int nfiles, float pw, f
         im->w = W;
         im->h = H;
         im->nlev = nlev;
+        im->bytes = total * 4;
+        g_img_bytes += im->bytes;
         queue_upload(px, (uint32_t)(total * 4), im->buf);
     } else {
         free(px);
     }
     for (int l = 0; l < nlev; l++) free(lv[l]);
-    return im->buf ? im : NULL;
+    if (!im->buf) return NULL;
+    image_budget();                     /* never this one: drawn this frame */
+    return im;
+}
+
+/* Pack images over the budget (BPR_PACK_MB, 512 MB by default, 0 for none): the
+ * ones drawn longest ago go, down to three quarters of it, never one drawn this
+ * frame or the last; a texture that stood for one finds it again when next drawn,
+ * loaded anew. A whole HD pack decoded can take gigabytes, a small GPU far less. */
+static void image_budget(void) {
+    static size_t budget = (size_t)-1;
+    if (budget == (size_t)-1) {
+        const char *mb = SDL_getenv("BPR_PACK_MB");
+        budget = (size_t)(mb ? SDL_atoi(mb) : 512) << 20;
+    }
+    if (!budget || g_img_bytes <= budget) return;
+    for (int k = 0; k < MAX_TEX; k++)   /* drawn through a cached texture, which texture() returns without coming here */
+        for (int i = 0; g_tex[k].buf && i < g_nimg; i++)
+            if (g_img[i].buf == g_tex[k].buf && g_frame - g_tex[k].checked < g_frame - g_img[i].used) g_img[i].used = g_tex[k].checked;
+    flush();                            /* queued draws name these buffers */
+    SDL_LockMutex(g_mu);                /* and kept frames */
+    while (g_img_bytes > budget / 4 * 3) {
+        image *old = NULL;
+        for (int i = 0; i < g_nimg; i++)
+            if (g_img[i].buf && g_frame - g_img[i].used > 1 && (!old || g_img[i].used < old->used)) old = &g_img[i];
+        if (!old) break;
+        for (int k = 0; k < MAX_TEX; k++)
+            if (g_tex[k].buf == old->buf) { g_tex[k].hash = 0; g_tex[k].checked = g_frame - 1; }   /* looked up again */
+        SDL_ReleaseGPUBuffer(g_dev, old->buf);
+        old->buf = NULL;
+        old->evicted = 1;
+        g_img_bytes -= old->bytes;
+        g_img_evicted++;
+    }
+    g_shown[0].ok = g_shown[1].ok = g_rec.ok = 0;   /* they may name a buffer gone */
+    SDL_UnlockMutex(g_mu);
 }
 
 /* Whether a video was decoded into the texture's address lately. */
@@ -617,6 +703,58 @@ static void dump(const psp_draw_state *st, uint64_t ck, uint32_t h, const uint32
  * bytes change, checked once a frame. With a texture pack, the pack's image
  * stands in when it names one. max_v: as bpr_pack_key takes it. May flush,
  * so call it before writing a primitive's vertices. */
+/* The texture cache half full (a palette fade adds an entry a frame): the textures
+ * not drawn in the last TEX_AGE frames go, every one if that frees too little. */
+#define TEX_AGE 60
+static void evict(void) {
+    static texent old[MAX_TEX];
+    int recent = 0;
+    for (int k = 0; k < MAX_TEX; k++) recent += g_tex[k].buf && g_frame - g_tex[k].checked < TEX_AGE;
+    const int all = recent > MAX_TEX / 4;
+    flush();                            /* queued draws and uploads name these buffers */
+    SDL_LockMutex(g_mu);                /* and kept frames: not while one is drawn again */
+    memcpy(old, g_tex, sizeof old);
+    memset(g_tex, 0, sizeof g_tex);
+    g_ntex = 0;
+    for (int k = 0; k < MAX_TEX; k++) {
+        const texent *e = &old[k];
+        if (e->buf && !all && g_frame - e->checked < TEX_AGE) {   /* kept: open addressing, so placed again */
+            uint32_t j = (uint32_t)e->key & (MAX_TEX - 1);
+            while (g_tex[j].buf) j = (j + 1) & (MAX_TEX - 1);
+            g_tex[j] = *e;
+            g_ntex++;
+        } else if (e->own) {
+            SDL_ReleaseGPUBuffer(g_dev, e->own);    /* pack images stay */
+        }
+    }
+    g_shown[0].ok = g_shown[1].ok = g_rec.ok = 0;   /* they may name a buffer gone */
+    SDL_UnlockMutex(g_mu);
+}
+
+/* Level l of st's texture as a texture of its own, as the software's tex_at_level. */
+static psp_draw_state level_state(const psp_draw_state *st, int l) {
+    psp_draw_state lv = *st;
+    if (l) {
+        lv.tex_addr = st->tex_mip_addr[l];
+        lv.tex_bw = st->tex_mip_bw[l];
+        lv.tex_w = st->tex_mip_w[l];
+        lv.tex_h = st->tex_mip_h[l];
+    }
+    return lv;
+}
+
+/* The game's mip levels past 0 the GPU draws: each half the one before (the shader's
+ * level_of), no palette per level. -1: levels it can't (the software draws them). */
+static int gpu_levels(const psp_draw_state *st) {
+    if (st->tex_levels <= 0) return 0;
+    if (st->tex_levels > 7 || st->clut_per_level) return -1;
+    for (int l = 1; l <= st->tex_levels; l++) {
+        const int w = st->tex_w >> l > 0 ? st->tex_w >> l : 1, h = st->tex_h >> l > 0 ? st->tex_h >> l : 1;
+        if (st->tex_mip_w[l] != w || st->tex_mip_h[l] != h || st->tex_mip_bw[l] <= 0) return -1;
+    }
+    return st->tex_levels;
+}
+
 static const texent *texture(const psp_draw_state *st, int max_v) {
     if (st->tex_fmt > PSP_TPSM_DXT5 || st->tex_w <= 0 || st->tex_h <= 0 || st->tex_bw <= 0 ||
         st->tex_w > 1024 || st->tex_h > 1024) return NULL;
@@ -626,22 +764,21 @@ static const texent *texture(const psp_draw_state *st, int max_v) {
         (uint32_t)st->tex_swizzle,
         indexed ? (uint32_t)(st->clut_fmt | st->clut_shift << 2 | st->clut_mask << 8 | st->clut_start << 16) : 0u };
     uint64_t key = hash_bytes(0xCBF29CE484222325ull, (const uint8_t *)id, sizeof id);
+    const int levels = gpu_levels(st) > 0 ? st->tex_levels : 0;   /* the game's mip levels past 0, decoded with it */
+    if (levels) {
+        key = hash_bytes(key, (const uint8_t *)st->tex_mip_addr, sizeof st->tex_mip_addr);
+        key = hash_bytes(key, (const uint8_t *)st->tex_mip_bw, sizeof st->tex_mip_bw);
+        key = hash_bytes(key, (const uint8_t *)&levels, sizeof levels);
+    }
     /* The palette is part of the key: one texture drawn with two CLUTs in a
      * frame is two decodes. */
     if (indexed && st->clut) key = hash_bytes(key, st->clut, 1024);
     uint32_t i = (uint32_t)key & (MAX_TEX - 1);
     while (g_tex[i].buf && g_tex[i].key != key) i = (i + 1) & (MAX_TEX - 1);   /* at most half full: ends */
     if (!g_tex[i].buf && g_ntex == MAX_TEX / 2) {
-        /* shortcut: half full (palette fades add an entry a frame) drops every texture; evict by age if that shows */
-        flush();                        /* queued draws and uploads name these buffers */
-        SDL_LockMutex(g_mu);            /* and kept frames: not while one is drawn again */
-        for (int k = 0; k < MAX_TEX; k++)
-            if (g_tex[k].own) SDL_ReleaseGPUBuffer(g_dev, g_tex[k].own);     /* pack images stay */
-        g_shown[0].ok = g_shown[1].ok = g_rec.ok = 0;
-        SDL_UnlockMutex(g_mu);
-        memset(g_tex, 0, sizeof g_tex);
-        g_ntex = 0;
+        evict();
         i = (uint32_t)key & (MAX_TEX - 1);
+        while (g_tex[i].buf && g_tex[i].key != key) i = (i + 1) & (MAX_TEX - 1);
     }
     texent *e = &g_tex[i];
     if (st->tex_h == 512 && (bpr_pack_active() || g_dump_dir)) {   /* PPSSPP's UpdateMaxSeenV: re-keyed when the draws reach further */
@@ -654,7 +791,13 @@ static const texent *texture(const psp_draw_state *st, int max_v) {
     if (e->buf && e->checked == g_frame) return e;
     const uint32_t n = tex_bytes(st);
     const uint8_t *src = psp_mem_ptr(st->tex_addr, n);
-    const uint64_t h = hash_bytes(0x84222325CBF29CE4ull, src ? src : (const uint8_t *)"", src ? n : 0);
+    uint64_t h = hash_bytes(0x84222325CBF29CE4ull, src ? src : (const uint8_t *)"", src ? n : 0);
+    for (int l = 1; l <= levels; l++) {
+        const psp_draw_state lv = level_state(st, l);
+        const uint32_t ln = tex_bytes(&lv);
+        const uint8_t *ls = psp_mem_ptr(lv.tex_addr, ln);
+        h = hash_bytes(h, ls ? ls : (const uint8_t *)"", ls ? ln : 0);
+    }
     if (e->buf && e->hash == h) { e->checked = g_frame; return e; }
     e->filter = e->nlev = 0;
     e->w = st->tex_w;
@@ -685,7 +828,8 @@ static const texent *texture(const psp_draw_state *st, int max_v) {
             return e;
         }
     }
-    const uint32_t size = (uint32_t)st->tex_w * (uint32_t)st->tex_h * 4;
+    uint32_t size = 0;
+    for (int l = 0; l <= levels; l++) size += (uint32_t)level_state(st, l).tex_w * (uint32_t)level_state(st, l).tex_h * 4;
     if (!e->own) {
         const SDL_GPUBufferCreateInfo bi = { .usage = SDL_GPU_BUFFERUSAGE_GRAPHICS_STORAGE_READ, .size = size };
         e->own = SDL_CreateGPUBuffer(g_dev, &bi);
@@ -698,8 +842,13 @@ static const texent *texture(const psp_draw_state *st, int max_v) {
     e->buf = e->own;
     uint32_t *px = malloc(size);
     if (!px) return NULL;
-    for (int y = 0; y < st->tex_h; y++)
-        for (int x = 0; x < st->tex_w; x++) px[y * st->tex_w + x] = psp_tex_fetch(st, x, y);
+    uint32_t *o = px;
+    for (int l = 0; l <= levels; l++) {     /* the levels one after another, as the shader's level_of */
+        const psp_draw_state lv = level_state(st, l);
+        for (int y = 0; y < lv.tex_h; y++)
+            for (int x = 0; x < lv.tex_w; x++) *o++ = psp_tex_fetch(&lv, x, y);
+    }
+    e->nlev = levels ? levels + 1 : 0;
     if (keyed && g_dump_dir && !(files && !*files[0])) dump(st, ck, ph, px, rw, rh);
     e->hash = h;                        /* only now: a failed decode is tried again */
     e->checked = g_frame;
@@ -893,7 +1042,7 @@ static uint32_t gpu_keep_mask(const psp_draw_state *st) {
     return keep;
 }
 
-static void software_on(void);
+static void software_one(const psp_vertex *v, int count, const psp_draw_state *st, int x0, int y0, int x1, int y1);
 static void vram_read(uint32_t addr, uint32_t size);
 static void vram_sync(target *t);
 
@@ -916,19 +1065,21 @@ static void gpu_draw(int prim, const psp_vertex *v, int count, const psp_draw_st
     }
     /* A texture read from a framebuffer the GPU drew: VRAM gets its picture first, before texture() decodes it. */
     if (st->tex_enable && !st->clear) vram_read(st->tex_addr, (uint32_t)st->tex_bw * (uint32_t)st->tex_h * 4u);
-    int mips = st->tex_enable && (st->tex_levels > 0 || st->tex_level_mode == 2 || st->tex_proj);
-    if (mips && !st->tex_proj && !st->clear && bpr_pack_active() && (te = texture(st, max_v)) != NULL && te->nlev)
-        mips = 0;                       /* replaced: the pack's levels, not the game's, drawn here */
-    if (keep == ~0u || (!st->clear && (st->stest || (st->logic && st->logic_op != 3) || (st->ctest && st->ctest_func != 1) || mips))) {
-        software_on();                  /* bpr_draw then draws it, into VRAM made current */
-        g_soft++;
-        g_t[g_cur].dirty = 1;
-        if (st->zaddr && st->zbw > 0 && (st->clear ? st->clear_depth : st->zwrite)) {   /* its depth too */
-            const int z = zbuf_for(st->zaddr);
-            if (z >= 0) { g_z[z].dirty = 1; g_z[z].zbw = (uint32_t)st->zbw; }
+    int soft = keep == ~0u;             /* a write mask keeping part of a channel */
+    if (!st->clear) {
+        soft |= st->stest || (st->logic && st->logic_op != 3);
+        if (st->tex_enable) {
+            soft |= st->tex_level_mode == 2 || gpu_levels(st) < 0;  /* slope mode: a level per pixel */
+            for (int i = 0; st->tex_proj && i < count; i++) soft |= !(v[i].q > 0.0f);   /* q > 0: prims.c's w / q */
         }
+    }
+    if (soft) {
+        software_one(v, count, st, x0, y0, x1, y1);    /* bpr_draw then draws it, into VRAM made current */
         return;
     }
+    /* Before this primitive and its snapshots go in; a frame that begins with a clear over
+     * all of it needs none. */
+    if (!(st->clear && prim == PSP_PRIM_SPRITES && x0 == 0 && y0 == 0 && x1 == 479 && y1 == 271)) take_base(g_cur);
     if (g_b.nv + room + 12 > MAX_VERTS || g_b.nd + 4 > MAX_DRAWS) flush();    /* + colour and depth snapshots */
 
     /* What may flush comes first, before this primitive's vertices go in. */
@@ -976,8 +1127,15 @@ static void gpu_draw(int prim, const psp_vertex *v, int count, const psp_draw_st
             if (te->filter) fl |= te->filter == 1 ? F_NEAREST : F_LINEAR;
             if (g_scale > 1 && !te->nlev && video_texture(st->tex_addr)) fl |= F_VIDEO;   /* drawn larger: bicubic */
         }
+        if (tex && te->buf == te->own && te->nlev) fl |= F_MIPS;   /* the game's levels */
         if (st->atest) fl |= F_ATEST;
         if (st->fog && st->xf) fl |= F_FOG;
+        if (st->ctest && st->ctest_func != 1) {
+            fl |= F_CTEST;
+            d.u.u4[0] = (uint32_t)st->ctest_func;
+            d.u.u4[1] = st->ctest_ref;
+            d.u.u4[2] = st->ctest_mask;
+        }
         if (blend) {
             static const SDL_GPUBlendOp OP[5] = { SDL_GPU_BLENDOP_ADD, SDL_GPU_BLENDOP_SUBTRACT,
                                                   SDL_GPU_BLENDOP_REVERSE_SUBTRACT, SDL_GPU_BLENDOP_MIN,
@@ -1048,14 +1206,20 @@ static void gpu_draw(int prim, const psp_vertex *v, int count, const psp_draw_st
 }
 
 /* b's vertices, then `nup` uploads, into their buffers. */
-static void upload_all(SDL_GPUCommandBuffer *cmd, const batch *b, const upload *up, int nup) {
+static void upload_all(SDL_GPUCommandBuffer *cmd, batch *b, const upload *up, int nup) {
     const uint32_t vbytes = (uint32_t)b->nv * sizeof(bpr_vert);
     uint32_t total = vbytes;
     for (int i = 0; i < nup; i++) total += up[i].size;
     if (!total) return;
-    const SDL_GPUTransferBufferCreateInfo ti = { .usage = SDL_GPU_TRANSFERBUFFERUSAGE_UPLOAD, .size = total };
-    SDL_GPUTransferBuffer *tb = SDL_CreateGPUTransferBuffer(g_dev, &ti);
-    uint8_t *p = tb ? SDL_MapGPUTransferBuffer(g_dev, tb, false) : NULL;
+    if (total > b->tbsize) {            /* grown, not made afresh each flush; SDL frees the old one once the GPU is done */
+        if (b->tb) SDL_ReleaseGPUTransferBuffer(g_dev, b->tb);
+        b->tbsize = total > (1u << 20) ? total + total / 2 : 1u << 20;
+        const SDL_GPUTransferBufferCreateInfo ti = { .usage = SDL_GPU_TRANSFERBUFFERUSAGE_UPLOAD, .size = b->tbsize };
+        b->tb = SDL_CreateGPUTransferBuffer(g_dev, &ti);
+        if (!b->tb) b->tbsize = 0;
+    }
+    SDL_GPUTransferBuffer *tb = b->tb;
+    uint8_t *p = tb ? SDL_MapGPUTransferBuffer(g_dev, tb, true) : NULL;    /* cycled: one the GPU still reads stays */
     if (p) {
         memcpy(p, b->v, vbytes);
         uint32_t off = vbytes;
@@ -1078,20 +1242,22 @@ static void upload_all(SDL_GPUCommandBuffer *cmd, const batch *b, const upload *
     } else {
         SDL_Log("bpr: no transfer buffer: %s", SDL_GetError());
     }
-    if (tb) SDL_ReleaseGPUTransferBuffer(g_dev, tb);
 }
 
 /* b's draws in order, one render pass per run of draws into the same target
  * and depth buffer; a draw's t and z index tg and zb. */
-static void draw_all(SDL_GPUCommandBuffer *cmd, const batch *b, target *tg, zbuf *zb) {
+static void draw_all(SDL_GPUCommandBuffer *cmd, const batch *b, target *tg, zbuf *zb, int resolve_late) {
     for (int i = 0; i < b->nd; ) {
         const int t = b->d[i].t, z = b->d[i].z;
-        /* With MSAA every pass resolves into the picture and keeps the samples for the next. */
+        /* With MSAA a pass keeps the samples for the next; it resolves them into the
+         * picture too, unless resolve_late: then that waits for a read (resolve). */
+        const int res = tg[t].ms && !resolve_late;
         const SDL_GPUColorTargetInfo ci = {
             .texture = tg[t].ms ? tg[t].ms : tg[t].tex,
             .load_op = tg[t].fresh ? SDL_GPU_LOADOP_CLEAR : SDL_GPU_LOADOP_LOAD, .clear_color = { 0, 0, 0, 0 },
-            .store_op = tg[t].ms ? SDL_GPU_STOREOP_RESOLVE_AND_STORE : SDL_GPU_STOREOP_STORE,
-            .resolve_texture = tg[t].ms ? tg[t].tex : NULL };
+            .store_op = res ? SDL_GPU_STOREOP_RESOLVE_AND_STORE : SDL_GPU_STOREOP_STORE,
+            .resolve_texture = res ? tg[t].tex : NULL };
+        if (tg[t].ms && resolve_late) tg[t].unresolved = 1;
         const SDL_GPUDepthStencilTargetInfo di = {
             .texture = zb[z].tex, .clear_depth = 0.0f,
             .load_op = zb[z].fresh ? SDL_GPU_LOADOP_CLEAR : SDL_GPU_LOADOP_LOAD, .store_op = SDL_GPU_STOREOP_STORE,
@@ -1102,6 +1268,7 @@ static void draw_all(SDL_GPUCommandBuffer *cmd, const batch *b, target *tg, zbuf
         const SDL_GPUBufferBinding vb = { b->vbuf, 0 };
         SDL_BindGPUVertexBuffers(pass, 0, &vb, 1);
         uint32_t bound = ~0u;
+        const draw_rec *last = NULL;    /* the pass's last draw: what it set stays set */
         for (; i < b->nd && b->d[i].t == t && b->d[i].z == z; i++) {
             const draw_rec *d = &b->d[i];
             if (d->pipe != bound) {
@@ -1110,12 +1277,15 @@ static void draw_all(SDL_GPUCommandBuffer *cmd, const batch *b, target *tg, zbuf
                 SDL_BindGPUGraphicsPipeline(pass, p);
                 bound = d->pipe;
             }
-            SDL_SetGPUScissor(pass, &d->sc);
-            SDL_SetGPUBlendConstants(pass, d->bc);
-            SDL_PushGPUFragmentUniformData(cmd, 0, &d->u, sizeof d->u);
-            SDL_GPUBuffer *tex = d->tex ? d->tex : g_dummy;
-            SDL_BindGPUFragmentStorageBuffers(pass, 0, &tex, 1);
+            if (!last || memcmp(&d->sc, &last->sc, sizeof d->sc)) SDL_SetGPUScissor(pass, &d->sc);
+            if (!last || memcmp(&d->bc, &last->bc, sizeof d->bc)) SDL_SetGPUBlendConstants(pass, d->bc);
+            if (!last || memcmp(&d->u, &last->u, sizeof d->u)) SDL_PushGPUFragmentUniformData(cmd, 0, &d->u, sizeof d->u);
+            if (!last || d->tex != last->tex) {
+                SDL_GPUBuffer *tex = d->tex ? d->tex : g_dummy;
+                SDL_BindGPUFragmentStorageBuffers(pass, 0, &tex, 1);
+            }
             SDL_DrawGPUPrimitives(pass, (Uint32)d->count, 1, (Uint32)d->first, 0);
+            last = d;
         }
         SDL_EndGPURenderPass(pass);
     }
@@ -1127,13 +1297,26 @@ static void flush(void) {
     SDL_GPUCommandBuffer *cmd = SDL_AcquireGPUCommandBuffer(g_dev);
     if (cmd) {
         upload_all(cmd, &g_b, g_up, g_nup);
-        draw_all(cmd, &g_b, g_t, g_z);
+        draw_all(cmd, &g_b, g_t, g_z, 1);
         SDL_SubmitGPUCommandBuffer(cmd);
     } else {
         SDL_Log("bpr: no command buffer: %s", SDL_GetError());
     }
     for (int i = 0; i < g_nup; i++) free(g_up[i].data);
     g_nup = g_b.nv = g_b.nd = 0;
+}
+
+/* With MSAA, t's picture from its samples, once, for something about to read it. */
+static void resolve(target *t) {
+    if (!t->unresolved) return;
+    flush();
+    SDL_GPUCommandBuffer *cmd = SDL_AcquireGPUCommandBuffer(g_dev);
+    if (!cmd) return;
+    const SDL_GPUColorTargetInfo ci = { .texture = t->ms, .load_op = SDL_GPU_LOADOP_LOAD,
+                                        .store_op = SDL_GPU_STOREOP_RESOLVE_AND_STORE, .resolve_texture = t->tex };
+    SDL_EndGPURenderPass(SDL_BeginGPURenderPass(cmd, &ci, 1, NULL));
+    SDL_SubmitGPUCommandBuffer(cmd);
+    t->unresolved = 0;
 }
 
 /* ---- a kept frame drawn again ---------------------------------------------- */
@@ -1144,12 +1327,21 @@ static zbuf g_rz;
 static psp_vertex *g_rv;            /* a primitive's vertices moved */
 static int g_crv;
 
+static SDL_GPUTexture *g_rbase;        /* the picture a redraw starts from, copied in by its first flush */
+
 static void flush_redraw(void) {
-    if (!g_rb.nd) return;
+    if (!g_rb.nd && !g_rbase) return;
     SDL_GPUCommandBuffer *cmd = SDL_AcquireGPUCommandBuffer(g_dev);
     if (cmd) {
+        if (g_rbase) {
+            SDL_GPUCopyPass *copy = SDL_BeginGPUCopyPass(cmd);
+            const SDL_GPUTextureLocation from = { .texture = g_rbase }, to = { .texture = g_rt.tex };
+            SDL_CopyGPUTextureToTexture(copy, &from, &to, TW * g_scale, TH * g_scale, 1, false);
+            SDL_EndGPUCopyPass(copy);
+            g_rbase = NULL;
+        }
         upload_all(cmd, &g_rb, NULL, 0);
-        draw_all(cmd, &g_rb, &g_rt, &g_rz);
+        draw_all(cmd, &g_rb, &g_rt, &g_rz, 0);
         SDL_SubmitGPUCommandBuffer(cmd);
     }
     g_rb.nv = g_rb.nd = 0;
@@ -1171,7 +1363,9 @@ static int g_cam_hits, g_cam_prims;     /* the last redraw: transformed primitiv
  * t of the way (b one frame late). 2D is drawn as in b during a camera move.
  * Returns 0 when there is nothing to draw. Call with g_mu held. */
 static int redraw(const frame_rec *b, const frame_rec *a, int mode, float t) {
-    if (!b->ok || !b->whole || !b->np) return 0;
+    if (!b->ok || !b->np) return 0;
+    const int from_base = !b->whole;    /* drawn over the picture before, which then comes first */
+    if (from_base && !(b->has_base && b->base_t == b->t)) return 0;
     /* Made on first use, each one again until it exists: draw_all needs all of them. */
     if (!g_rt.tex)
         g_rt.tex = make_texture(SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM,
@@ -1192,8 +1386,10 @@ static int redraw(const frame_rec *b, const frame_rec *a, int mode, float t) {
         lerp = a && a->ok && a->np;
     }
     const float al = t < 0 ? 0.0f : t > 1 ? 1.0f : t;
-    g_rt.fresh = 1;
+    g_rt.fresh = !from_base;
     g_rz.fresh = 1;
+    g_rbase = from_base ? b->base : NULL;
+    g_from_base += from_base;
     g_rb.nv = g_rb.nd = 0;
     g_cam_hits = g_cam_prims = 0;
     for (int i = 0; i < b->np; i++) {
@@ -1419,6 +1615,20 @@ static int g_redraw_check;
  * BPR_CHECK_FROM on, 40 frames as the game drew them (fNNNNNN_game.ppm) and
  * as drawn half a frame later (_half: the camera moved on, or half way from
  * the frame before). */
+/* A redraw for the checks, read back: into a texture of its own, so the window, which
+ * shows g_rt's, never shows one. Under g_mu. */
+static uint32_t *redraw_read(const frame_rec *b, const frame_rec *a, int mode, float t) {
+    static SDL_GPUTexture *own;
+    if (!own) own = make_texture(SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM,
+                                 SDL_GPU_TEXTUREUSAGE_COLOR_TARGET | SDL_GPU_TEXTUREUSAGE_SAMPLER, SDL_GPU_SAMPLECOUNT_1);
+    if (!own) return NULL;
+    SDL_GPUTexture *shown = g_rt.tex;
+    g_rt.tex = own;
+    uint32_t *px = redraw(b, a, mode, t) ? download(own) : NULL;
+    g_rt.tex = shown;
+    return px;
+}
+
 static void redraw_check(const target *t, int ahead) {
     static double sum_same, worst_same, sum_ahead;
     static uint32_t n_same, n_ahead, dumps;
@@ -1426,8 +1636,7 @@ static void redraw_check(const target *t, int ahead) {
     if (!game) return;
     /* g_mu until read back: the window's redraws go to the same g_rt and g_cam_hits. */
     SDL_LockMutex(g_mu);
-    const int ok = redraw(&g_shown[1], NULL, ahead ? MOVED : AS_SHOWN, ahead ? 1.0f : 0.0f);
-    uint32_t *again = ok ? download(g_rt.tex) : NULL;
+    uint32_t *again = redraw_read(&g_shown[1], NULL, ahead ? MOVED : AS_SHOWN, ahead ? 1.0f : 0.0f);
     const int hits = g_cam_hits, prims = g_cam_prims;
     SDL_UnlockMutex(g_mu);
     if (again) {
@@ -1455,7 +1664,7 @@ static void redraw_check(const target *t, int ahead) {
         snprintf(path, sizeof path, "%s/f%06u_game.ppm", dir, g_frame);
         write_ppm(path, game, 480 * g_scale, TH * g_scale, pw);
         SDL_LockMutex(g_mu);
-        uint32_t *half = redraw(&g_shown[1], &g_shown[0], MOVED, 0.5f) ? download(g_rt.tex) : NULL;
+        uint32_t *half = redraw_read(&g_shown[1], &g_shown[0], MOVED, 0.5f);
         SDL_UnlockMutex(g_mu);
         if (half) {
             snprintf(path, sizeof path, "%s/f%06u_half%s.ppm", dir, g_frame, g_shown[1].moving ? "_cam" : "");
@@ -1616,7 +1825,8 @@ static void bpr_set_target(uint32_t addr, uint32_t stride, int fmt) {
 
 static void bpr_draw(int prim, const psp_vertex *v, int count, const psp_draw_state *st) {
     gpu_draw(prim, v, count, st);       /* first: it may snapshot VRAM as it was before this primitive */
-    if (g_sw || g_cur < 0) psp_render_software.draw(prim, v, count, st);    /* < 0: no GPU target, VRAM is shown */
+    if (g_sw || g_cur < 0 || g_one) psp_render_software.draw(prim, v, count, st);    /* < 0: no GPU target, VRAM is shown */
+    g_one = 0;
 }
 
 static void bpr_finish(void) { psp_render_software.finish(); }
@@ -1627,6 +1837,7 @@ static void bpr_present(uint32_t addr, uint32_t stride, int fmt) {
     target *t = i >= 0 && g_t[i].stride == stride && g_t[i].fmt == fmt ? &g_t[i] : NULL;
     if (t && t->dirty) snapshot(t, zbuf_for(0));    /* the CPU wrote it: a movie frame, say */
     flush();
+    if (t) resolve(t);                  /* the window, check and kept frames read the picture */
     if (t && g_check) check(t);
     SDL_SetAtomicPointer(&g_picture, t ? t->tex : NULL);    /* first: until t is kept, the window shows it as is */
     if (g_smooth) {
@@ -1644,6 +1855,7 @@ static void vram_sync(target *t) {
     if (t->dirty) snapshot(t, zbuf_for(0));
     if (t->dirty) return;               /* not taken (no memory): the download would cover what the CPU wrote */
     flush();
+    resolve(t);
     uint32_t *gpu = download(t->tex);
     if (!gpu) return;                   /* still stale: the next read tries again */
     t->stale = 0;
@@ -1688,15 +1900,58 @@ static void vram_read(uint32_t addr, uint32_t size) {
     }
 }
 
-/* The first primitive this path leaves to the software: VRAM gets every target's picture,
- * and the software draws everything from then on. Depth in VRAM is what it was, so a
- * depth-tested primitive may be off until the game next clears its depth buffer. */
-static void software_on(void) {
-    if (g_sw) return;
-    for (int i = 0; i < g_nt; i++)
-        if (g_t[i].stale) vram_sync(&g_t[i]);
-    g_sw = 1;
-    SDL_Log("bpr: a primitive needs the software rasterizer; it draws everything from now on");
+/* VRAM in x0..x1, y0..y1 (PSP pixels, ends excluded) is newer than t's picture: it
+ * goes to the GPU before t's next GPU draw, with what was written before if the two
+ * make one box or VRAM is current all over, else that goes to the GPU first. */
+static void written(target *t, int x0, int x1, int y0, int y1) {
+    if (t->dirty && t->wx1 <= t->wx0) return;   /* a whole snapshot is due already: keep it whole */
+    if (t->dirty) {
+        const int bx0 = t->wx0 < x0 ? t->wx0 : x0, bx1 = t->wx1 > x1 ? t->wx1 : x1;
+        const int by0 = t->wy0 < y0 ? t->wy0 : y0, by1 = t->wy1 > y1 ? t->wy1 : y1;
+        const int ix = (t->wx1 < x1 ? t->wx1 : x1) - (t->wx0 > x0 ? t->wx0 : x0);
+        const int iy = (t->wy1 < y1 ? t->wy1 : y1) - (t->wy0 > y0 ? t->wy0 : y0);
+        const long both = (long)(t->wx1 - t->wx0) * (t->wy1 - t->wy0) + (long)(x1 - x0) * (y1 - y0) -
+                          (ix > 0 && iy > 0 ? (long)ix * iy : 0);
+        if (!t->stale || g_sw || (long)(bx1 - bx0) * (by1 - by0) == both) { x0 = bx0; x1 = bx1; y0 = by0; y1 = by1; }
+        else {
+            snapshot(t, zbuf_for(0));
+            if (t->dirty) { x0 = bx0; x1 = bx1; y0 = by0; y1 = by1; }   /* not taken: one box after all */
+        }
+    }
+    t->dirty = 1;
+    t->wx0 = x0; t->wx1 = x1; t->wy0 = y0; t->wy1 = y1;
+}
+
+/* A primitive this path leaves to the software (stencil, a logic op, a write mask
+ * keeping part of a channel, slope mode or mip levels it can't, q <= 0): the target's
+ * picture goes to VRAM, the software draws the primitive into it (bpr_draw), and the
+ * box it can cover goes back to the GPU before the next GPU draw, at the PSP's size
+ * there. The GPU draws everything else on. Depth in VRAM is what the software last
+ * left, so a depth-tested primitive may be off until the game next clears its depth. */
+static void software_one(const psp_vertex *v, int count, const psp_draw_state *st, int x0, int y0, int x1, int y1) {
+    target *t = &g_t[g_cur];
+    g_soft++;
+    g_one = 1;
+    g_rec.ok = 0;                       /* not kept: a redraw would leave this primitive out */
+    if (t->stale && !g_sw) vram_sync(t);
+    int bx0 = x1 + 1, by0 = y1 + 1, bx1 = x0 - 1, by1 = y0 - 1;   /* the vertices' box, a pixel wider */
+    for (int i = 0; i < count; i++) {
+        if (v[i].behind) { bx0 = x0; by0 = y0; bx1 = x1; by1 = y1; break; }
+        const int px = v[i].x >> 4, py = v[i].y >> 4;
+        if (px - 1 < bx0) bx0 = px - 1;
+        if (py - 1 < by0) by0 = py - 1;
+        if (px + 1 > bx1) bx1 = px + 1;
+        if (py + 1 > by1) by1 = py + 1;
+    }
+    bx0 = bx0 < x0 ? x0 : bx0; by0 = by0 < y0 ? y0 : by0;
+    bx1 = bx1 > x1 ? x1 : bx1; by1 = by1 > y1 ? y1 : by1;
+    if (bx1 >= bx0 && by1 >= by0) written(t, bx0, bx1 + 1, by0, by1 + 1);
+    /* Its depth too, only where VRAM's is current (the software draws all, or a clear): else
+     * VRAM's would replace the GPU's this frame, and the GPU's merely lacks this primitive. */
+    if ((g_sw || st->clear) && st->zaddr && st->zbw > 0 && (st->clear ? st->clear_depth : st->zwrite)) {
+        const int z = zbuf_for(st->zaddr);
+        if (z >= 0) { g_z[z].dirty = 1; g_z[z].zbw = (uint32_t)st->zbw; }
+    }
 }
 
 /* A CPU write to a framebuffer the GPU draws into, reported before it lands: the GPU's
@@ -1712,7 +1967,6 @@ static void bpr_vram_access(uint32_t addr, uint32_t size, int write) {
         target *t = &g_t[i];
         const uint32_t bytes = t->fmt == 3 ? 4u : 2u, rowb = t->stride * bytes, len = rowb * TH;
         if (!(addr < t->addr + len && addr + size > t->addr)) continue;
-        if (t->dirty && t->wx1 <= t->wx0) continue;     /* a whole snapshot is due already: keep it whole */
         /* The rows and columns written, within the target. */
         const uint32_t s = addr > t->addr ? addr - t->addr : 0, e = (addr + size < t->addr + len ? addr + size - t->addr : len) - 1;
         int x0 = (int)(s % rowb / bytes), x1 = (int)(e % rowb / bytes) + 1;
@@ -1722,23 +1976,7 @@ static void bpr_vram_access(uint32_t addr, uint32_t size, int write) {
         const int wider = s % bytes || (e + 1) % bytes || (y1 - y0 > 1 && (s % rowb || (e + 1) % rowb));
         if (y1 - y0 > 1) { x0 = 0; x1 = (int)t->stride; }
         if (wider && t->stale && !g_sw) vram_sync(t);
-        if (t->dirty && t->wx1 > t->wx0) {
-            /* With what was written before, if the two make one box or VRAM is current all over;
-             * else that goes to the GPU first. */
-            const int bx0 = t->wx0 < x0 ? t->wx0 : x0, bx1 = t->wx1 > x1 ? t->wx1 : x1;
-            const int by0 = t->wy0 < y0 ? t->wy0 : y0, by1 = t->wy1 > y1 ? t->wy1 : y1;
-            const int ix = (t->wx1 < x1 ? t->wx1 : x1) - (t->wx0 > x0 ? t->wx0 : x0);
-            const int iy = (t->wy1 < y1 ? t->wy1 : y1) - (t->wy0 > y0 ? t->wy0 : y0);
-            const long both = (long)(t->wx1 - t->wx0) * (t->wy1 - t->wy0) + (long)(x1 - x0) * (y1 - y0) -
-                              (ix > 0 && iy > 0 ? (long)ix * iy : 0);
-            if (!t->stale || g_sw || (long)(bx1 - bx0) * (by1 - by0) == both) { x0 = bx0; x1 = bx1; y0 = by0; y1 = by1; }
-            else {
-                snapshot(t, zbuf_for(0));
-                if (t->dirty) { x0 = bx0; x1 = bx1; y0 = by0; y1 = by1; }   /* not taken: one box after all */
-            }
-        }
-        t->dirty = 1;
-        t->wx0 = x0; t->wx1 = x1; t->wy0 = y0; t->wy1 = y1;
+        written(t, x0, x1, y0, y1);
     }
     for (int i = 0; i < g_nz; i++) {
         const uint32_t len = g_z[i].zbw * TH * 2;
@@ -1762,13 +2000,13 @@ static void bpr_video(uint32_t addr, uint32_t size) {
 void bpr_backend_report(void) {
     if (!g_dev) return;
     fprintf(stderr, "bpr: %d targets, %d pipelines; not drawn: %llu textures; %llu blends approximated; "
-            "%llu primitives drawn in software (stencil, logic op, colour test, a partial write mask, mip levels or texture projection); "
-            "%llu pictures copied back to VRAM\n",
+            "%llu primitives drawn in software (stencil, logic op, a partial write mask, slope-mode or uneven mip levels, q <= 0); "
+            "%llu pictures copied back to VRAM; %llu pack images let go for the budget\n",
             g_nt, g_npipes, (unsigned long long)g_untextured, (unsigned long long)g_inexact, (unsigned long long)g_soft,
-            (unsigned long long)g_syncs);
+            (unsigned long long)g_syncs, (unsigned long long)g_img_evicted);
     if (g_smooth)
-        fprintf(stderr, "bpr: frames in between: %u frames kept, %u of them repaint only part (shown as drawn); "
-                "%u buffers renewed\n", g_cuts, g_part, g_renewed);
+        fprintf(stderr, "bpr: frames in between: %u frames kept, %u of them repaint only part, "
+                "%u drawn again from the picture before; %u buffers renewed\n", g_cuts, g_part, g_from_base, g_renewed);
 }
 
 const psp_render_backend bpr_backend = {

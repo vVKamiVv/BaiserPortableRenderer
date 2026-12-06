@@ -15,12 +15,15 @@ static int64_t edge(const psp_vertex *p, const psp_vertex *q, int64_t x, int64_t
     return ((int64_t)q->x - p->x) * (y - p->y) - ((int64_t)q->y - p->y) * (x - p->x);
 }
 
-/* TFLT's minify or magnify filter from texels per pixel, TEXLEVEL's bias
- * included. Draws that need a mip level or a per-pixel choice (slope mode)
- * don't reach here: the backend draws them in software. */
+/* What the software samples with, from texels per pixel, TEXLEVEL's bias included:
+ * TFLT's minify or magnify filter (bit 0), the mip level (bits 1-3) and the 1/16
+ * toward the next (bits 4-7), as its tex_sel. Slope mode's per-pixel choice doesn't
+ * reach here: the backend draws it in software. */
 static float tex_linear(const psp_draw_state *st, float dudx, float dvdy) {
     if (!st->tex_enable) return 0.0f;
-    return psp_tex_select(st, dudx, dvdy, 1.0f, NULL, NULL) ? 1.0f : 0.0f;
+    int level, frac;
+    const int lin = psp_tex_select(st, dudx, dvdy, 1.0f, &level, &frac);
+    return (float)(lin | level << 1 | frac << 4);
 }
 
 /* A vertex at pixel position (sx, sy), depth z (0..65535). w > 0 makes the
@@ -57,8 +60,11 @@ static int tri(const psp_vertex *a, const psp_vertex *b, const psp_vertex *c, co
     for (int i = 0; i < 3; i++) {
         const psp_vertex *q = p[i];
         const float w = st->xf && q->w > 0 ? q->w : 1.0f;
-        put(&out[i], (float)(q->x + 1) / SUB, (float)(q->y + 1) / SUB, q->z, w,
-            st->gouraud ? q->rgba : c->rgba, q->u, q->v, q->fog, lin, tw, th);
+        /* Projected (q > 0, the backend checks): u/q and v/q with w/q, so the GPU's
+         * perspective-correct u and v come out as the software's sum of u over sum of q. */
+        const float pq = st->tex_proj ? q->q : 1.0f;
+        put(&out[i], (float)(q->x + 1) / SUB, (float)(q->y + 1) / SUB, q->z, w / pq,
+            st->gouraud ? q->rgba : c->rgba, q->u / pq, q->v / pq, q->fog, lin, tw, th);
     }
     return 3;
 }
@@ -69,6 +75,12 @@ static int tri(const psp_vertex *a, const psp_vertex *b, const psp_vertex *c, co
  * one corner to the other; colour, depth and fog are the second vertex's. */
 static int sprite(const psp_vertex *a, const psp_vertex *b, const psp_draw_state *st, int tw, int th, bpr_vert *out) {
     if (a->behind || b->behind) return 0;
+    psp_vertex pa, pb;
+    if (st->tex_proj) {                 /* projected per corner, then linear across, as the software */
+        pa = *a; pb = *b;
+        pa.u /= pa.q; pa.v /= pa.q; pb.u /= pb.q; pb.v /= pb.q;
+        a = &pa; b = &pb;
+    }
     const int X0 = a->x < b->x ? a->x : b->x, X1 = a->x > b->x ? a->x : b->x;
     const int Y0 = a->y < b->y ? a->y : b->y, Y1 = a->y > b->y ? a->y : b->y;
     if (X0 == X1 || Y0 == Y1) return 0;
@@ -117,6 +129,7 @@ static int clipped(int prim, const psp_vertex *v, int n, const psp_draw_state *s
                 o[m].u = a->u + (b->u - a->u) * t;
                 o[m].v = a->v + (b->v - a->v) * t;
                 o[m].fog = a->fog + (b->fog - a->fog) * t;
+                o[m].q = a->q + (b->q - a->q) * t;
                 o[m].rgba = lerp_rgba(a->rgba, b->rgba, t);
                 o[m].behind = !psp_project(st->xf, o[m].clip, &o[m]);
                 ok &= !o[m].behind;
@@ -198,8 +211,9 @@ static int floor16(int v) { return v >= 0 ? v / SUB : -((SUB - 1 - v) / SUB); }
  * subpixel back. Flat shading takes b's colour. */
 int bpr_line(const psp_vertex *a, const psp_vertex *b, const psp_draw_state *st, int tw, int th, bpr_vert *out) {
     if (a->behind || (b && b->behind)) return 0;
+    const float qa = st->tex_proj ? a->q : 1.0f;
     if (!b)
-        return pixel(floor16(a->x), floor16(a->y), a->z, a->rgba, a->u, a->v, a->fog, tex_linear(st, 0, 0),
+        return pixel(floor16(a->x), floor16(a->y), a->z, a->rgba, a->u / qa, a->v / qa, a->fog, tex_linear(st, 0, 0),
                      tw, th, out);
     int64_t dx = (int64_t)b->x - a->x, dy = (int64_t)b->y - a->y;
     const int64_t adx = dx < 0 ? -dx : dx, ady = dy < 0 ? -dy : dy;
@@ -214,6 +228,7 @@ int bpr_line(const psp_vertex *a, const psp_vertex *b, const psp_draw_state *st,
     int n = 0;
     for (int64_t i = (int64_t)lo; (double)i < hi && n + 6 <= BPR_LINE_MAX; i++) {
         const float t = (float)i / (float)steps;
+        const float dq = st->tex_proj ? lerp_uv(a->q, b->q, a, b, t) : 1.0f;
         uint32_t col = b->rgba;
         if (st->gouraud) {
             col = 0;
@@ -223,7 +238,7 @@ int bpr_line(const psp_vertex *a, const psp_vertex *b, const psp_draw_state *st,
         }
         n += pixel((int)floor((x0 + (double)dx * (double)i / (double)steps) / SUB),
                    (int)floor((y0 + (double)dy * (double)i / (double)steps) / SUB), a->z + (b->z - a->z) * t,
-                   col, lerp_uv(a->u, b->u, a, b, t), lerp_uv(a->v, b->v, a, b, t),
+                   col, lerp_uv(a->u, b->u, a, b, t) / dq, lerp_uv(a->v, b->v, a, b, t) / dq,
                    a->fog + (b->fog - a->fog) * t, lin, tw, th, out + n);
     }
     return n;
@@ -263,12 +278,13 @@ int bpr_line_smooth(const psp_vertex *a, const psp_vertex *b, const psp_draw_sta
     const float ox = major_x ? 0.0f : 1.0f, oy = major_x ? 1.0f : 0.0f;
     const float lin = tex_linear(st, (b->u - a->u) / (float)steps, (b->v - a->v) / (float)steps);
     const uint32_t ca = st->gouraud ? a->rgba : b->rgba;
-    const float wa = a->w > 0 ? a->w : 1.0f, wb = b->w > 0 ? b->w : 1.0f;    /* attributes perspective-correct */
+    const float qa = st->tex_proj ? a->q : 1.0f, qb = st->tex_proj ? b->q : 1.0f;   /* as tri() */
+    const float wa = (a->w > 0 ? a->w : 1.0f) / qa, wb = (b->w > 0 ? b->w : 1.0f) / qb;    /* attributes perspective-correct */
     bpr_vert s0, s1, e0, e1;
-    put(&s0, x0, y0, a->z, wa, ca, a->u, a->v, a->fog, lin, tw, th);
-    put(&s1, x0 + ox, y0 + oy, a->z, wa, ca, a->u, a->v, a->fog, lin, tw, th);
-    put(&e0, x1, y1, b->z, wb, b->rgba, b->u, b->v, b->fog, lin, tw, th);
-    put(&e1, x1 + ox, y1 + oy, b->z, wb, b->rgba, b->u, b->v, b->fog, lin, tw, th);
+    put(&s0, x0, y0, a->z, wa, ca, a->u / qa, a->v / qa, a->fog, lin, tw, th);
+    put(&s1, x0 + ox, y0 + oy, a->z, wa, ca, a->u / qa, a->v / qa, a->fog, lin, tw, th);
+    put(&e0, x1, y1, b->z, wb, b->rgba, b->u / qb, b->v / qb, b->fog, lin, tw, th);
+    put(&e1, x1 + ox, y1 + oy, b->z, wb, b->rgba, b->u / qb, b->v / qb, b->fog, lin, tw, th);
     out[0] = s0; out[1] = e0; out[2] = s1;
     out[3] = e0; out[4] = e1; out[5] = s1;
     return 6;
