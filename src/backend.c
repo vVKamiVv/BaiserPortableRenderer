@@ -55,7 +55,10 @@ typedef struct {
     int dirty;
     int fresh;                      /* cleared to black by the next pass (a redrawn frame's) */
 } target;
-typedef struct { uint32_t addr; SDL_GPUTexture *tex; int fresh; } zbuf;
+/* dirty: VRAM holds depth the GPU buffer lacks -- a new buffer, a primitive the
+ * software drew, or the CPU writing there -- so VRAM (zbw wide) replaces the
+ * buffer before its next GPU draw; snap holds that copy. */
+typedef struct { uint32_t addr; SDL_GPUTexture *tex; int fresh, dirty; uint32_t zbw; SDL_GPUBuffer *snap; } zbuf;
 typedef struct { uint32_t key; SDL_GPUGraphicsPipeline *p; } pipe;
 /* own: the decoded texture; buf: what draws read, own or a pack's image of
  * w x h texels, which u and v are scaled by sx, sy to reach; filter: the
@@ -81,7 +84,7 @@ typedef struct {
 typedef struct { void *data; uint32_t size; SDL_GPUBuffer *buf; } upload;
 
 static SDL_GPUDevice *g_dev;
-static SDL_GPUShader *g_vs, *g_ps;
+static SDL_GPUShader *g_vs, *g_ps, *g_pz;     /* g_pz: VRAM depth over a depth buffer */
 static SDL_GPUTextureFormat g_zfmt;
 static SDL_GPUBuffer *g_dummy;
 static target g_t[MAX_TARGETS];
@@ -352,7 +355,7 @@ static int zbuf_for(uint32_t addr) {
     if (g_nz == MAX_ZBUFS) return 0;
     SDL_GPUTexture *t = make_texture(g_zfmt, SDL_GPU_TEXTUREUSAGE_DEPTH_STENCIL_TARGET, g_samples);
     if (!t) return g_nz ? 0 : -1;
-    g_z[g_nz] = (zbuf){ addr, t, 1 };
+    g_z[g_nz] = (zbuf){ addr, t, 1, addr != 0, 0, NULL };     /* starts as VRAM has it */
     return g_nz++;
 }
 
@@ -404,6 +407,44 @@ static void snapshot(target *t, int z) {
     d.u.u0[0] = F_COPY | F_CLAMPU | F_CLAMPV;
     d.u.u1[0] = TW;
     d.u.u1[1] = TH;
+    record(&d, 0, PSP_PRIM_SPRITES, c, 2, &st);
+    push(&g_b, &d, 0, bpr_triangles(PSP_PRIM_SPRITES, c, 2, &st, TW, TH, g_b.v + g_b.nv, &skipped));
+}
+
+/* The guest's depth buffer over the GPU's, as snapshot() does colour: a
+ * full-target sprite through ps_depth, depth test ALWAYS, no colour written. */
+static void zsnapshot(target *t, int z) {
+    zbuf *zb = &g_z[z];
+    for (int i = 0; i < g_b.nd; i++)
+        if (g_b.d[i].z == z) { flush(); break; }
+    if (g_b.nv + 6 > MAX_VERTS || g_b.nd + 1 > MAX_DRAWS) flush();
+    if (!zb->snap) {                    /* made on first use */
+        const SDL_GPUBufferCreateInfo bi = { .usage = SDL_GPU_BUFFERUSAGE_GRAPHICS_STORAGE_READ, .size = TW * TH * 4 };
+        if (!(zb->snap = SDL_CreateGPUBuffer(g_dev, &bi))) return;
+    }
+    uint32_t *px = malloc((size_t)TW * TH * 4);
+    if (!px) return;
+    for (uint32_t y = 0; y < TH; y++) {
+        const uint8_t *row = psp_mem_ptr(zb->addr + y * zb->zbw * 2, zb->zbw * 2);
+        for (uint32_t x = 0; x < TW; x++)
+            px[y * TW + x] = row && x < zb->zbw ? (uint32_t)row[x * 2] | (uint32_t)row[x * 2 + 1] << 8 : 0;
+    }
+    zb->dirty = 0;
+    zb->snap = renew(zb->snap, TW * TH * 4);
+    queue_upload(px, TW * TH * 4, zb->snap);
+    psp_vertex c[2];
+    memset(c, 0, sizeof c);
+    c[1].x = TW * 16;
+    c[1].y = TH * 16;
+    c[1].u = TW;
+    c[1].v = TH;
+    psp_draw_state st;
+    memset(&st, 0, sizeof st);
+    int skipped = 0;
+    draw_rec d = { .t = (int)(t - g_t), .z = z, .tex = zb->snap, .sc = { 0, 0, TW * g_scale, TH * g_scale },
+                   .bc = { 1, 1, 1, 1 },
+                   .pipe = 1u << 22 | 1u << 16 | (uint32_t)SDL_GPU_COMPAREOP_ALWAYS << 17 | 1u << 21 };
+    d.u.u1[0] = TW;
     record(&d, 0, PSP_PRIM_SPRITES, c, 2, &st);
     push(&g_b, &d, 0, bpr_triangles(PSP_PRIM_SPRITES, c, 2, &st, TW, TH, g_b.v + g_b.nv, &skipped));
 }
@@ -605,7 +646,7 @@ static SDL_GPUGraphicsPipeline *make_pipeline(uint32_t key) {
     };
     const SDL_GPUGraphicsPipelineCreateInfo pi = {
         .vertex_shader = g_vs,
-        .fragment_shader = g_ps,
+        .fragment_shader = (key >> 22) & 1 ? g_pz : g_ps,
         .vertex_input_state = { .vertex_buffer_descriptions = &vb, .num_vertex_buffers = 1,
                                 .vertex_attributes = va, .num_vertex_attributes = 3 },
         .primitive_type = SDL_GPU_PRIMITIVETYPE_TRIANGLELIST,
@@ -758,12 +799,17 @@ static void gpu_draw(int prim, const psp_vertex *v, int count, const psp_draw_st
     /* GE features this path doesn't draw yet: the software draws the
      * primitive into VRAM, which replaces the target before the next GPU draw. */
     const uint32_t keep = gpu_keep_mask(st);
-    if (keep == ~0u || (!st->clear && (st->stest || (st->logic && st->logic_op != 3) || (st->ctest && st->ctest_func != 1)))) {
+    const int mips = st->tex_enable && (st->tex_levels > 0 || st->tex_level_mode == 2 || st->tex_proj);
+    if (keep == ~0u || (!st->clear && (st->stest || (st->logic && st->logic_op != 3) || (st->ctest && st->ctest_func != 1) || mips))) {
         g_soft++;
         g_t[g_cur].dirty = 1;
+        if (st->zaddr && st->zbw > 0 && (st->clear ? st->clear_depth : st->zwrite)) {   /* its depth too */
+            const int z = zbuf_for(st->zaddr);
+            if (z >= 0) { g_z[z].dirty = 1; g_z[z].zbw = (uint32_t)st->zbw; }
+        }
         return;
     }
-    if (g_b.nv + room + 6 > MAX_VERTS || g_b.nd + 3 > MAX_DRAWS) flush();     /* + a snapshot */
+    if (g_b.nv + room + 12 > MAX_VERTS || g_b.nd + 4 > MAX_DRAWS) flush();    /* + colour and depth snapshots */
 
     /* What may flush comes first, before this primitive's vertices go in. */
     target *t = &g_t[g_cur];
@@ -771,6 +817,8 @@ static void gpu_draw(int prim, const psp_vertex *v, int count, const psp_draw_st
     const int z = zbuf_for(have_z ? st->zaddr : 0);
     if (z < 0) return;
     if (t->dirty) snapshot(t, z);       /* before the software draws this primitive into VRAM */
+    if (have_z) g_z[z].zbw = (uint32_t)st->zbw;
+    if (g_z[z].dirty) zsnapshot(t, z);
     const texent *te = NULL;
     if (st->tex_enable && !st->clear) {
         int max_v = 0;                  /* transformed: the pack hashes all of a 512-tall texture */
@@ -1337,6 +1385,11 @@ static int bpr_init(int width, int height) {
         .num_storage_buffers = 1, .num_uniform_buffers = 1 };
     g_vs = SDL_CreateGPUShader(g_dev, &vs);
     g_ps = SDL_CreateGPUShader(g_dev, &ps);
+    SDL_GPUShaderCreateInfo pz = ps;
+    pz.code_size = dxil ? sizeof ge_pz_dxil : sizeof ge_pz_spirv;
+    pz.code = dxil ? ge_pz_dxil : ge_pz_spirv;
+    pz.entrypoint = "ps_depth";
+    g_pz = SDL_CreateGPUShader(g_dev, &pz);
     g_zfmt = SDL_GPUTextureSupportsFormat(g_dev, SDL_GPU_TEXTUREFORMAT_D16_UNORM, SDL_GPU_TEXTURETYPE_2D,
                                           SDL_GPU_TEXTUREUSAGE_DEPTH_STENCIL_TARGET)
                  ? SDL_GPU_TEXTUREFORMAT_D16_UNORM : SDL_GPU_TEXTUREFORMAT_D32_FLOAT;
@@ -1355,7 +1408,7 @@ static int bpr_init(int width, int height) {
         g_rb.v = malloc(MAX_VERTS * sizeof(bpr_vert));
         g_rb.d = malloc(MAX_DRAWS * sizeof(draw_rec));
     }
-    if (!g_vs || !g_ps || !g_b.vbuf || !g_dummy || !g_b.v || !g_b.d || !g_mu || !g_pipe_mu ||
+    if (!g_vs || !g_ps || !g_pz || !g_b.vbuf || !g_dummy || !g_b.v || !g_b.d || !g_mu || !g_pipe_mu ||
         (g_smooth && (!g_rb.vbuf || !g_rb.v || !g_rb.d))) {
         SDL_Log("bpr: init: %s", SDL_GetError());
         g_dev = NULL;   /* shortcut: what was made leaks; init fails at most once a run */
@@ -1464,12 +1517,16 @@ static void bpr_vram_access(uint32_t addr, uint32_t size, int write) {
         const uint32_t len = g_t[i].stride * TH * (g_t[i].fmt == 3 ? 4u : 2u);
         if (addr < g_t[i].addr + len && addr + size > g_t[i].addr) g_t[i].dirty = 1;
     }
+    for (int i = 0; i < g_nz; i++) {
+        const uint32_t len = g_z[i].zbw * TH * 2;
+        if (g_z[i].addr && addr < g_z[i].addr + len && addr + size > g_z[i].addr) g_z[i].dirty = 1;
+    }
 }
 
 void bpr_backend_report(void) {
     if (!g_dev) return;
     fprintf(stderr, "bpr: %d targets, %d pipelines; not drawn: %llu textures; %llu blends approximated; "
-            "%llu primitives drawn in software (stencil, logic op, colour test or a partial write mask)\n",
+            "%llu primitives drawn in software (stencil, logic op, colour test, a partial write mask, mip levels or texture projection)\n",
             g_nt, g_npipes, (unsigned long long)g_untextured, (unsigned long long)g_inexact, (unsigned long long)g_soft);
     if (g_smooth)
         fprintf(stderr, "bpr: frames in between: %u frames kept, %u of them repaint only part (shown as drawn); "

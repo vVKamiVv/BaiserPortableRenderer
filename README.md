@@ -41,8 +41,10 @@ and CLUT contents. Depth test and blending are fixed function; a source factor t
 destination is applied in the shader with the software's rounding, and a dithered source term
 below 0 gets a second pass, since a colour target can't hold a negative value. The doubled-alpha
 blend factors are approximated and counted (`bpr_backend_report`). A primitive with a stencil test,
-a logic op other than copy, a colour test or a write mask that keeps part of a channel is drawn
-by the software into VRAM, which then replaces the GPU target (counted in the same report).
+a logic op other than copy, a colour test, a write mask that keeps part of a channel, a
+mipmapped texture or a projected one is drawn by the software into VRAM, which then replaces
+the GPU target (counted in the same report). The depth buffer is loaded from VRAM the same way:
+when it is new, after such a primitive wrote depth, and after the CPU wrote there.
 
 Before `init`, `bpr_backend_options(scale, msaa, full_colour)` sets the picture's size (1 to 8
 times the PSP's, or 0 for enough to cover the display's height), multisample anti-aliasing (2, 4
@@ -128,10 +130,11 @@ camera hook moved it) half a frame later.
 4. Smooth frame rates: in-between frames from interpolated camera and object matrices, or from
    a host's camera hook, for games whose logic runs at 30 or 60 fps (in place, opt-in:
    `bpr_backend_smooth`).
-5. The rest of the GE, for games that use it (in progress): stencil, colour test, logic ops, write
-   masks, skinning and block transfers are in psprecomp's software rasterizer, and drawn here
-   through it; patches, mip levels and texture projection are next. Each is added to the
-   software rasterizer first (its `docs/RENDERER.md`, "Not yet built"), then here.
+5. The rest of the GE, for games that use it (done): stencil, colour test, logic ops, write
+   masks, skinning, block transfers, mip levels, texture projection and environment mapping are
+   in psprecomp's software rasterizer, and drawn here through it (environment mapping on the GPU
+   too); Bezier and spline patches reach the backend as triangles, lines or points. Each was added to the
+   software rasterizer first (its `docs/RENDERER.md`, "Later GE features"), then here.
 
 ## Building
 

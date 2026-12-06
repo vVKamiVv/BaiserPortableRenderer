@@ -195,3 +195,12 @@ float4 ps_main(VSOut i) : SV_Target0 {
     if (fl & F_QUANT) c = quantize(c, u0.w);
     return float4(c) / 255.0;
 }
+
+// The guest's depth buffer over the GPU's, after a primitive the software drew
+// (it wrote depth into VRAM only): T holds one 16-bit depth per PSP pixel of a
+// u1.x-wide target. Colour is left alone (the pipeline writes no channels).
+float4 ps_depth(VSOut i, out float depth : SV_Depth) : SV_Target0 {
+    int2 p = int2(floor(i.uv));
+    depth = float(T[p.y * (int)u1.x + p.x] & 0xFFFFu) / 65535.0;
+    return float4(0, 0, 0, 0);
+}
