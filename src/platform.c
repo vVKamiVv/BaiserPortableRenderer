@@ -121,10 +121,11 @@ static void present(int filter) {
         SDL_SubmitGPUCommandBuffer(cmd);        /* minimised: nothing to draw into */
         return;
     }
-    /* The GPU backend's picture when it drew the shown framebuffer, else
-     * guest VRAM uploaded. */
+    /* The GPU backend's picture when it drew the shown framebuffer (with
+     * frames in between, the newest one drawn again for now), else guest
+     * VRAM uploaded. */
     int scale = 1;
-    SDL_GPUTexture *src = bpr_backend_picture(&scale);
+    SDL_GPUTexture *src = bpr_backend_frame(&scale);
     const int have = src || psp_display_read(px) == 0;
     if (!src && have) {
         src = g_tex;
@@ -245,9 +246,10 @@ void bpr_window_run(int (*quit)(void)) {
         /* A picture is presented when the game has shown a new one (a vblank
          * has passed), not at every display refresh, so a variable-refresh
          * display runs at the game's rate. Window changes and a slow game
-         * (every 100 ms) still redraw. */
+         * (every 100 ms) still redraw. With frames in between, every refresh
+         * gets one (vsync paces the loop). */
         const uint64_t v = psp_display_vblanks();
-        if (v != shown || redraw || SDL_GetTicks() - shown_at >= 100) {
+        if (bpr_backend_smoothing() || v != shown || redraw || SDL_GetTicks() - shown_at >= 100) {
             shown = v;
             shown_at = SDL_GetTicks();
             present(filter);

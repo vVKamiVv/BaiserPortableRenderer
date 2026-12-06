@@ -11,6 +11,8 @@ uint64_t psp_display_vblanks(void) { return 0; }
 /* The backend's, in the same library. */
 #include "internal.h"
 SDL_GPUTexture *bpr_backend_picture(int *scale) { (void)scale; return NULL; }
+SDL_GPUTexture *bpr_backend_frame(int *scale) { (void)scale; return NULL; }
+int bpr_backend_smoothing(void) { return 0; }
 void psp_ctrl_set(uint32_t buttons, uint8_t ax, uint8_t ay) { (void)buttons; (void)ax; (void)ay; }
 
 static int failures;

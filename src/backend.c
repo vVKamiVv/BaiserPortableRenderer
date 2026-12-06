@@ -14,6 +14,7 @@
 #include "internal.h"
 #include "prims.h"
 #include "texpack.h"
+#include "frames.h"
 #include "psprecomp/mem.h"
 
 #include <SDL3/SDL.h>
@@ -51,6 +52,7 @@ typedef struct {
     SDL_GPUTexture *tex, *ms;
     SDL_GPUBuffer *snap;
     int dirty;
+    int fresh;                      /* cleared to black by the next pass (a redrawn frame's) */
 } target;
 typedef struct { uint32_t addr; SDL_GPUTexture *tex; int fresh; } zbuf;
 typedef struct { uint32_t key; SDL_GPUGraphicsPipeline *p; } pipe;
@@ -80,7 +82,7 @@ typedef struct { void *data; uint32_t size; SDL_GPUBuffer *buf; } upload;
 static SDL_GPUDevice *g_dev;
 static SDL_GPUShader *g_vs, *g_ps;
 static SDL_GPUTextureFormat g_zfmt;
-static SDL_GPUBuffer *g_vbuf, *g_dummy;
+static SDL_GPUBuffer *g_dummy;
 static target g_t[MAX_TARGETS];
 static int g_nt, g_cur = -1;
 static zbuf g_z[MAX_ZBUFS];
@@ -92,15 +94,24 @@ static image *g_img;
 static int g_nimg;
 static char *g_pack_dir, *g_dump_dir;          /* bpr_backend_textures */
 static int g_ntex;
-static bpr_vert *g_v;
-static int g_nv;
-static draw_rec *g_d;
-static int g_nd;
+/* Vertices and draws waiting for a command buffer, and the vertex buffer
+ * they go to. */
+typedef struct {
+    bpr_vert *v;
+    int nv;
+    draw_rec *d;
+    int nd;
+    SDL_GPUBuffer *vbuf;
+} batch;
+static batch g_b;                   /* the game's, sent on its thread */
 static upload g_up[MAX_UPLOADS];
 static int g_nup;
 static uint32_t g_frame;
 static void *g_picture;                /* SDL_SetAtomicPointer / SDL_GetAtomicPointer */
 static int g_scale = 1, g_msaa = 1, g_full;     /* bpr_backend_options */
+static int g_smooth;                            /* bpr_backend_smooth */
+static bpr_camera_capture g_cam_capture;        /* bpr_backend_camera */
+static bpr_camera_move g_cam_move;
 static SDL_GPUSampleCount g_samples = SDL_GPU_SAMPLECOUNT_1;
 static int g_check;
 static uint64_t g_skipped, g_inexact, g_untextured;
@@ -120,6 +131,18 @@ void bpr_backend_textures(const char *pack_dir, const char *dump_dir) {
     if (g_dump_dir) SDL_CreateDirectory(g_dump_dir);
 }
 
+void bpr_backend_smooth(int on) {
+    if (!g_dev) g_smooth = on != 0;
+}
+
+int bpr_backend_smoothing(void) { return g_smooth; }
+
+void bpr_backend_camera(bpr_camera_capture capture, bpr_camera_move move) {
+    if (g_dev) return;
+    g_cam_capture = capture;
+    g_cam_move = move;
+}
+
 void bpr_backend_options(int scale, int msaa, int full_colour) {
     if (g_dev) return;                  /* targets are made at init's size */
     g_scale = scale < 0 ? 1 : scale > 8 ? 8 : scale;     /* 0: the display's, at init */
@@ -128,6 +151,124 @@ void bpr_backend_options(int scale, int msaa, int full_colour) {
 }
 
 static void flush(void);
+
+/* ---- frames kept to draw again (bpr_backend_smooth) ------------------------ */
+
+/* One primitive as gpu_draw got it: its vertices at v[first], its transform
+ * xf[xf] (-1 in through mode), and the draw made for it. */
+typedef struct {
+    int prim, count, first, xf;
+    uint32_t rest;
+    draw_rec d;
+    psp_draw_state st;              /* clut and xf cleared: emit reads the rest */
+} rec_prim;
+/* A frame's primitives, from one present to the next that shows new ones. */
+typedef struct {
+    rec_prim *p;
+    int np, cp;
+    psp_vertex *v;
+    int nv, cv;
+    psp_xform *xf;
+    int nxf, cxf;
+    uint64_t *key;                  /* per primitive: its name (bpr_prim_key) */
+    int *pair;                      /* and the same primitive in the frame before, or -1 */
+    int ckey, cpair;
+    int t;                          /* the target shown */
+    uint64_t at;                    /* when, SDL_GetTicksNS */
+    int ok;                         /* complete, and nothing it names released */
+    int moving;                     /* the camera hook saw a move: its state is in cam */
+    unsigned char cam[BPR_CAMERA_STATE];
+} frame_rec;
+
+static frame_rec g_rec = { .ok = 1 };           /* being drawn, on the game's thread */
+static frame_rec g_shown[2];                    /* the last two shown, [1] the newer: under g_mu */
+static double g_period = 1.0 / 60.0;            /* seconds between them, smoothed: under g_mu */
+static SDL_Mutex *g_mu;                         /* g_shown, the redraw, releasing what frames name */
+static SDL_Mutex *g_pipe_mu;                    /* the pipeline cache */
+
+/* p with room for `need` elements of `size` (capacity *cap), or NULL. */
+static void *grow(void *p, int *cap, int need, size_t size) {
+    if (need <= *cap) return p;
+    int c = *cap ? *cap : 256;
+    while (c < need) c *= 2;
+    void *n = realloc(p, (size_t)c * size);
+    if (n) *cap = c;
+    return n;
+}
+
+/* A primitive and the draw made for it, kept in the frame being drawn. */
+static void record(const draw_rec *d, uint32_t rest, int prim, const psp_vertex *v, int count, const psp_draw_state *st) {
+    frame_rec *f = &g_rec;
+    if (!g_smooth || !f->ok) return;
+    rec_prim *p = grow(f->p, &f->cp, f->np + 1, sizeof *f->p);
+    if (p) f->p = p;
+    psp_vertex *pv = p ? grow(f->v, &f->cv, f->nv + count, sizeof *f->v) : NULL;
+    if (pv) f->v = pv;
+    if (!pv) { f->ok = 0; return; }
+    int xi = -1;
+    if (st->xf) {
+        if (f->nxf && !memcmp(&f->xf[f->nxf - 1], st->xf, sizeof *st->xf)) {
+            xi = f->nxf - 1;            /* most primitives share the last one's */
+        } else {
+            psp_xform *px = grow(f->xf, &f->cxf, f->nxf + 1, sizeof *f->xf);
+            if (!px) { f->ok = 0; return; }
+            f->xf = px;
+            f->xf[f->nxf] = *st->xf;
+            xi = f->nxf++;
+        }
+    }
+    rec_prim *r = &f->p[f->np++];
+    *r = (rec_prim){ prim, count, f->nv, xi, rest, *d, *st };
+    r->st.clut = NULL;
+    r->st.xf = NULL;
+    memcpy(f->v + f->nv, v, (size_t)count * sizeof *v);
+    f->nv += count;
+}
+
+/* Whether anything was drawn into target t since the last frame was kept. */
+static int drawn_into(int t) {
+    for (int i = 0; i < g_rec.np; i++)
+        if (g_rec.p[i].d.t == t) return 1;
+    return 0;
+}
+
+/* The game showed target t: the frame drawn since becomes the newest kept
+ * one, paired with the one before, and the older one's memory takes the next.
+ * A present with nothing new drawn into t (a game showing a buffer again)
+ * keeps the frames as they are; an incomplete frame is kept (as not ok) so
+ * recording starts again even if it stopped before reaching t. */
+static int cut(int t) {
+    frame_rec *f = &g_rec;
+    if (t < 0 || (f->ok && !drawn_into(t))) return 0;
+    f->t = t;
+    f->at = SDL_GetTicksNS();
+    f->moving = 0;
+    if (f->ok) {
+        uint64_t *k = grow(f->key, &f->ckey, f->np, sizeof *f->key);
+        if (k) f->key = k;
+        int *pr = k ? grow(f->pair, &f->cpair, f->np, sizeof *f->pair) : NULL;
+        if (pr) f->pair = pr;
+        if (!pr) f->ok = 0;
+    }
+    if (f->ok) {
+        for (int i = 0; i < f->np; i++) f->key[i] = bpr_prim_key(f->p[i].st.vaddr, f->p[i].prim, f->p[i].count);
+        const frame_rec *a = &g_shown[1];   /* only this thread writes g_shown */
+        if (a->ok) bpr_pair(a->key, a->np, f->key, f->np, f->pair);
+        else for (int i = 0; i < f->np; i++) f->pair[i] = -1;
+        f->moving = g_cam_capture && g_cam_capture(f->cam);
+    }
+    SDL_LockMutex(g_mu);
+    const double dt = (double)(f->at - g_shown[1].at) / 1e9;
+    if (g_shown[1].at && dt > 0.004 && dt < 0.1) g_period += (dt - g_period) * 0.1;
+    const frame_rec old = g_shown[0];
+    g_shown[0] = g_shown[1];
+    g_shown[1] = *f;
+    SDL_UnlockMutex(g_mu);
+    *f = old;
+    f->np = f->nv = f->nxf = 0;
+    f->ok = 1;
+    return 1;
+}
 
 /* ---- render targets ------------------------------------------------------ */
 
@@ -159,7 +300,7 @@ static void queue_upload(void *data, uint32_t size, SDL_GPUBuffer *buf) {
     g_up[g_nup++] = (upload){ data, size, buf };
 }
 
-static void push(const draw_rec *proto, uint32_t rest, int n);
+static void push(batch *b, const draw_rec *proto, uint32_t rest, int n);
 
 /* Guest VRAM as it is now, drawn over the whole target (scaled, nearest):
  * before the GPU draws into a buffer for the first time, and after the CPU
@@ -168,9 +309,9 @@ static void push(const draw_rec *proto, uint32_t rest, int n);
 static void snapshot(target *t, int z) {
     if (z < 0) return;
     /* t->snap is uploaded before a flush's draws: one queued snapshot of t at a time. */
-    for (int i = 0; i < g_nd; i++)
-        if (&g_t[g_d[i].t] == t) { flush(); break; }
-    if (g_nv + 6 > MAX_VERTS || g_nd + 1 > MAX_DRAWS) flush();
+    for (int i = 0; i < g_b.nd; i++)
+        if (&g_t[g_b.d[i].t] == t) { flush(); break; }
+    if (g_b.nv + 6 > MAX_VERTS || g_b.nd + 1 > MAX_DRAWS) flush();
     uint32_t *px = malloc((size_t)TW * TH * 4);
     if (!px) return;
     const uint32_t bytes = t->fmt == 3 ? 4u : 2u;
@@ -201,7 +342,8 @@ static void snapshot(target *t, int z) {
     d.u.u0[0] = F_COPY | F_CLAMPU | F_CLAMPV;
     d.u.u1[0] = TW;
     d.u.u1[1] = TH;
-    push(&d, 0, bpr_triangles(PSP_PRIM_SPRITES, c, 2, &st, TW, TH, g_v + g_nv, &skipped));
+    record(&d, 0, PSP_PRIM_SPRITES, c, 2, &st);
+    push(&g_b, &d, 0, bpr_triangles(PSP_PRIM_SPRITES, c, 2, &st, TW, TH, g_b.v + g_b.nv, &skipped));
 }
 
 /* ---- textures ------------------------------------------------------------ */
@@ -296,8 +438,11 @@ static const texent *texture(const psp_draw_state *st, int max_v) {
     if (!g_tex[i].buf && g_ntex == MAX_TEX / 2) {
         /* shortcut: half full (palette fades add an entry a frame) drops every texture; evict by age if that shows */
         flush();                        /* queued draws and uploads name these buffers */
+        SDL_LockMutex(g_mu);            /* and kept frames: not while one is drawn again */
         for (int k = 0; k < MAX_TEX; k++)
             if (g_tex[k].own) SDL_ReleaseGPUBuffer(g_dev, g_tex[k].own);     /* pack images stay */
+        g_shown[0].ok = g_shown[1].ok = g_rec.ok = 0;
+        SDL_UnlockMutex(g_mu);
         memset(g_tex, 0, sizeof g_tex);
         g_ntex = 0;
         i = (uint32_t)key & (MAX_TEX - 1);
@@ -358,9 +503,20 @@ static const texent *texture(const psp_draw_state *st, int max_v) {
 /* Key: blend on (bit 0), source factor (1-4), destination factor (5-8), op
  * (9-11), colour write mask (12-15), depth test (16), compare (17-20), depth
  * write (21). SDL's enums fit those widths. */
+static SDL_GPUGraphicsPipeline *make_pipeline(uint32_t key);
+
+/* Both threads draw: the game's, and the window's redrawn frames. */
 static SDL_GPUGraphicsPipeline *pipeline(uint32_t key) {
-    for (int i = 0; i < g_npipes; i++)
-        if (g_pipes[i].key == key) return g_pipes[i].p;
+    SDL_LockMutex(g_pipe_mu);
+    SDL_GPUGraphicsPipeline *p = NULL;
+    for (int i = 0; i < g_npipes && !p; i++)
+        if (g_pipes[i].key == key) p = g_pipes[i].p;
+    if (!p) p = make_pipeline(key);
+    SDL_UnlockMutex(g_pipe_mu);
+    return p;
+}
+
+static SDL_GPUGraphicsPipeline *make_pipeline(uint32_t key) {
     if (g_npipes == MAX_PIPES) return NULL;
     const SDL_GPUVertexBufferDescription vb = { .slot = 0, .pitch = sizeof(bpr_vert),
                                                 .input_rate = SDL_GPU_VERTEXINPUTRATE_VERTEX };
@@ -443,31 +599,49 @@ static const SDL_GPUCompareOp ZFUNC[8] = {
 
 /* ---- drawing ------------------------------------------------------------- */
 
-/* The n vertices just written at g_v + g_nv, as a draw with proto's state: joined
- * to the last draw when that has the same, or followed by a second pass with
- * pipeline `rest` (not 0). */
-static void push(const draw_rec *proto, uint32_t rest, int n) {
+/* The n vertices just written at b->v + b->nv, as a draw with proto's state:
+ * joined to the last draw when that has the same, or followed by a second
+ * pass with pipeline `rest` (not 0). */
+static void push(batch *b, const draw_rec *proto, uint32_t rest, int n) {
     if (!n) return;
     draw_rec d = *proto;
-    d.first = g_nv;
+    d.first = b->nv;
     d.count = n;
-    g_nv += n;
+    b->nv += n;
     if (rest) {
         draw_rec r = d;
         r.u.u0[0] |= F_REST;
         r.pipe = rest;
-        g_d[g_nd++] = d;
-        g_d[g_nd++] = r;
+        b->d[b->nd++] = d;
+        b->d[b->nd++] = r;
         return;
     }
-    draw_rec *p = g_nd ? &g_d[g_nd - 1] : NULL;
+    draw_rec *p = b->nd ? &b->d[b->nd - 1] : NULL;
     if (p && p->first + p->count == d.first && p->t == d.t && p->z == d.z && p->pipe == d.pipe &&
         p->tex == d.tex && !memcmp(&p->u, &d.u, sizeof d.u) && !memcmp(&p->sc, &d.sc, sizeof d.sc) &&
         !memcmp(&p->bc, &d.bc, sizeof d.bc)) {
         p->count += n;                  /* same state: one draw */
         return;
     }
-    g_d[g_nd++] = d;
+    b->d[b->nd++] = d;
+}
+
+/* One primitive into b as triangles, with the draw made for it: the end of
+ * gpu_draw, and what a frame drawn again does. `full` sends b when it fills. */
+static void emit(batch *b, void (*full)(void), const draw_rec *d, uint32_t rest, int prim, const psp_vertex *v,
+                 int count, const psp_draw_state *st) {
+    const int lines = prim == PSP_PRIM_POINTS || prim == PSP_PRIM_LINES || prim == PSP_PRIM_LINE_STRIP;
+    if (!lines) {
+        if (b->nv + BPR_TRIS_MAX(count) > MAX_VERTS || b->nd + 2 > MAX_DRAWS) full();
+        int skipped = 0;
+        push(b, d, rest, bpr_triangles(prim, v, count, st, TW, TH, b->v + b->nv, &skipped));
+        return;
+    }
+    const int pts = prim == PSP_PRIM_POINTS;
+    for (int i = 0; pts ? i < count : i + 1 < count; i += prim == PSP_PRIM_LINES ? 2 : 1) {
+        if (b->nv + BPR_LINE_MAX > MAX_VERTS || b->nd + 2 > MAX_DRAWS) full();
+        push(b, d, rest, bpr_line(&v[i], pts ? NULL : &v[i + 1], st, TW, TH, b->v + b->nv));
+    }
 }
 
 static void gpu_draw(int prim, const psp_vertex *v, int count, const psp_draw_state *st) {
@@ -478,7 +652,7 @@ static void gpu_draw(int prim, const psp_vertex *v, int count, const psp_draw_st
     const int x0 = st->sc_x0 < 0 ? 0 : st->sc_x0, y0 = st->sc_y0 < 0 ? 0 : st->sc_y0;
     const int x1 = st->sc_x1 > 479 ? 479 : st->sc_x1, y1 = st->sc_y1 > 271 ? 271 : st->sc_y1;
     if (x1 < x0 || y1 < y0) return;
-    if (g_nv + room + 6 > MAX_VERTS || g_nd + 3 > MAX_DRAWS) flush();     /* + a snapshot */
+    if (g_b.nv + room + 6 > MAX_VERTS || g_b.nd + 3 > MAX_DRAWS) flush();     /* + a snapshot */
 
     /* What may flush comes first, before this primitive's vertices go in. */
     target *t = &g_t[g_cur];
@@ -584,73 +758,67 @@ static void gpu_draw(int prim, const psp_vertex *v, int count, const psp_draw_st
                (uint32_t)(st->blend_op == 0 ? SDL_GPU_BLENDOP_REVERSE_SUBTRACT : SDL_GPU_BLENDOP_ADD) << 9 |
                7u << 12 | zk;
     }
-    if (!lines) {
-        int skipped = 0;
-        push(&d, rest, bpr_triangles(prim, v, count, st, TW, TH, g_v + g_nv, &skipped));
-        return;
-    }
-    const int pts = prim == PSP_PRIM_POINTS;
-    for (int i = 0; pts ? i < count : i + 1 < count; i += prim == PSP_PRIM_LINES ? 2 : 1) {
-        if (g_nv + BPR_LINE_MAX > MAX_VERTS || g_nd + 2 > MAX_DRAWS) flush();
-        push(&d, rest, bpr_line(&v[i], pts ? NULL : &v[i + 1], st, TW, TH, g_v + g_nv));
-    }
+    record(&d, rest, prim, v, count, st);
+    emit(&g_b, flush, &d, rest, prim, v, count, st);
 }
 
-/* Uploads, then the draws in order, one render pass per run of draws into
- * the same target and depth buffer. */
-static void flush(void) {
-    if (!g_nd && !g_nup) return;
-    SDL_GPUCommandBuffer *cmd = SDL_AcquireGPUCommandBuffer(g_dev);
-    if (!cmd) { SDL_Log("bpr: no command buffer: %s", SDL_GetError()); goto done; }
-    const uint32_t vbytes = (uint32_t)g_nv * sizeof(bpr_vert);
+/* b's vertices, then `nup` uploads, into their buffers. */
+static void upload_all(SDL_GPUCommandBuffer *cmd, const batch *b, const upload *up, int nup) {
+    const uint32_t vbytes = (uint32_t)b->nv * sizeof(bpr_vert);
     uint32_t total = vbytes;
-    for (int i = 0; i < g_nup; i++) total += g_up[i].size;
-    if (total) {
-        const SDL_GPUTransferBufferCreateInfo ti = { .usage = SDL_GPU_TRANSFERBUFFERUSAGE_UPLOAD, .size = total };
-        SDL_GPUTransferBuffer *tb = SDL_CreateGPUTransferBuffer(g_dev, &ti);
-        uint8_t *p = tb ? SDL_MapGPUTransferBuffer(g_dev, tb, false) : NULL;
-        if (p) {
-            memcpy(p, g_v, vbytes);
-            uint32_t off = vbytes;
-            for (int i = 0; i < g_nup; i++) { memcpy(p + off, g_up[i].data, g_up[i].size); off += g_up[i].size; }
-            SDL_UnmapGPUTransferBuffer(g_dev, tb);
-            SDL_GPUCopyPass *copy = SDL_BeginGPUCopyPass(cmd);
-            if (vbytes) {
-                const SDL_GPUTransferBufferLocation from = { tb, 0 };
-                const SDL_GPUBufferRegion to = { g_vbuf, 0, vbytes };
-                SDL_UploadToGPUBuffer(copy, &from, &to, true);
-            }
-            off = vbytes;
-            for (int i = 0; i < g_nup; i++) {
-                const SDL_GPUTransferBufferLocation from = { tb, off };
-                const SDL_GPUBufferRegion to = { g_up[i].buf, 0, g_up[i].size };
-                SDL_UploadToGPUBuffer(copy, &from, &to, true);
-                off += g_up[i].size;
-            }
-            SDL_EndGPUCopyPass(copy);
-        } else {
-            SDL_Log("bpr: no transfer buffer: %s", SDL_GetError());
+    for (int i = 0; i < nup; i++) total += up[i].size;
+    if (!total) return;
+    const SDL_GPUTransferBufferCreateInfo ti = { .usage = SDL_GPU_TRANSFERBUFFERUSAGE_UPLOAD, .size = total };
+    SDL_GPUTransferBuffer *tb = SDL_CreateGPUTransferBuffer(g_dev, &ti);
+    uint8_t *p = tb ? SDL_MapGPUTransferBuffer(g_dev, tb, false) : NULL;
+    if (p) {
+        memcpy(p, b->v, vbytes);
+        uint32_t off = vbytes;
+        for (int i = 0; i < nup; i++) { memcpy(p + off, up[i].data, up[i].size); off += up[i].size; }
+        SDL_UnmapGPUTransferBuffer(g_dev, tb);
+        SDL_GPUCopyPass *copy = SDL_BeginGPUCopyPass(cmd);
+        if (vbytes) {
+            const SDL_GPUTransferBufferLocation from = { tb, 0 };
+            const SDL_GPUBufferRegion to = { b->vbuf, 0, vbytes };
+            SDL_UploadToGPUBuffer(copy, &from, &to, true);
         }
-        if (tb) SDL_ReleaseGPUTransferBuffer(g_dev, tb);
+        off = vbytes;
+        for (int i = 0; i < nup; i++) {
+            const SDL_GPUTransferBufferLocation from = { tb, off };
+            const SDL_GPUBufferRegion to = { up[i].buf, 0, up[i].size };
+            SDL_UploadToGPUBuffer(copy, &from, &to, true);
+            off += up[i].size;
+        }
+        SDL_EndGPUCopyPass(copy);
+    } else {
+        SDL_Log("bpr: no transfer buffer: %s", SDL_GetError());
     }
-    for (int i = 0; i < g_nd; ) {
-        const int t = g_d[i].t, z = g_d[i].z;
+    if (tb) SDL_ReleaseGPUTransferBuffer(g_dev, tb);
+}
+
+/* b's draws in order, one render pass per run of draws into the same target
+ * and depth buffer; a draw's t and z index tg and zb. */
+static void draw_all(SDL_GPUCommandBuffer *cmd, const batch *b, target *tg, zbuf *zb) {
+    for (int i = 0; i < b->nd; ) {
+        const int t = b->d[i].t, z = b->d[i].z;
         /* With MSAA every pass resolves into the picture and keeps the samples for the next. */
         const SDL_GPUColorTargetInfo ci = {
-            .texture = g_t[t].ms ? g_t[t].ms : g_t[t].tex, .load_op = SDL_GPU_LOADOP_LOAD,
-            .store_op = g_t[t].ms ? SDL_GPU_STOREOP_RESOLVE_AND_STORE : SDL_GPU_STOREOP_STORE,
-            .resolve_texture = g_t[t].ms ? g_t[t].tex : NULL };
+            .texture = tg[t].ms ? tg[t].ms : tg[t].tex,
+            .load_op = tg[t].fresh ? SDL_GPU_LOADOP_CLEAR : SDL_GPU_LOADOP_LOAD, .clear_color = { 0, 0, 0, 0 },
+            .store_op = tg[t].ms ? SDL_GPU_STOREOP_RESOLVE_AND_STORE : SDL_GPU_STOREOP_STORE,
+            .resolve_texture = tg[t].ms ? tg[t].tex : NULL };
         const SDL_GPUDepthStencilTargetInfo di = {
-            .texture = g_z[z].tex, .clear_depth = 0.0f,
-            .load_op = g_z[z].fresh ? SDL_GPU_LOADOP_CLEAR : SDL_GPU_LOADOP_LOAD, .store_op = SDL_GPU_STOREOP_STORE,
+            .texture = zb[z].tex, .clear_depth = 0.0f,
+            .load_op = zb[z].fresh ? SDL_GPU_LOADOP_CLEAR : SDL_GPU_LOADOP_LOAD, .store_op = SDL_GPU_STOREOP_STORE,
             .stencil_load_op = SDL_GPU_LOADOP_DONT_CARE, .stencil_store_op = SDL_GPU_STOREOP_DONT_CARE };
-        g_z[z].fresh = 0;
+        tg[t].fresh = 0;
+        zb[z].fresh = 0;
         SDL_GPURenderPass *pass = SDL_BeginGPURenderPass(cmd, &ci, 1, &di);
-        const SDL_GPUBufferBinding vb = { g_vbuf, 0 };
+        const SDL_GPUBufferBinding vb = { b->vbuf, 0 };
         SDL_BindGPUVertexBuffers(pass, 0, &vb, 1);
         uint32_t bound = ~0u;
-        for (; i < g_nd && g_d[i].t == t && g_d[i].z == z; i++) {
-            const draw_rec *d = &g_d[i];
+        for (; i < b->nd && b->d[i].t == t && b->d[i].z == z; i++) {
+            const draw_rec *d = &b->d[i];
             if (d->pipe != bound) {
                 SDL_GPUGraphicsPipeline *p = pipeline(d->pipe);
                 if (!p) continue;
@@ -666,10 +834,159 @@ static void flush(void) {
         }
         SDL_EndGPURenderPass(pass);
     }
-    SDL_SubmitGPUCommandBuffer(cmd);
-done:
+}
+
+/* Uploads, then the game's draws. */
+static void flush(void) {
+    if (!g_b.nd && !g_nup) return;
+    SDL_GPUCommandBuffer *cmd = SDL_AcquireGPUCommandBuffer(g_dev);
+    if (cmd) {
+        upload_all(cmd, &g_b, g_up, g_nup);
+        draw_all(cmd, &g_b, g_t, g_z);
+        SDL_SubmitGPUCommandBuffer(cmd);
+    } else {
+        SDL_Log("bpr: no command buffer: %s", SDL_GetError());
+    }
     for (int i = 0; i < g_nup; i++) free(g_up[i].data);
-    g_nup = g_nv = g_nd = 0;
+    g_nup = g_b.nv = g_b.nd = 0;
+}
+
+/* ---- a kept frame drawn again ---------------------------------------------- */
+
+static batch g_rb;                  /* the redrawn frame's draws: one thread at a time, under g_mu */
+static target g_rt;                 /* what it is drawn into */
+static zbuf g_rz;
+static psp_vertex *g_rv;            /* a primitive's vertices moved */
+static int g_crv;
+
+static void flush_redraw(void) {
+    if (!g_rb.nd) return;
+    SDL_GPUCommandBuffer *cmd = SDL_AcquireGPUCommandBuffer(g_dev);
+    if (cmd) {
+        upload_all(cmd, &g_rb, NULL, 0);
+        draw_all(cmd, &g_rb, &g_rt, &g_rz);
+        SDL_SubmitGPUCommandBuffer(cmd);
+    }
+    g_rb.nv = g_rb.nd = 0;
+}
+
+/* Moves at most this far between two frames are drawn in between; more is a cut. */
+#define CUT_MOVE 2000.0f
+#define CUT_TURN 0.75f
+
+enum { AS_SHOWN, MOVED };
+
+static int g_cam_hits, g_cam_prims;     /* the last redraw: transformed primitives the camera hook moved, of all */
+
+/* Frame b drawn again into g_rt. AS_SHOWN: as it was, every transformed
+ * primitive transformed again through its own matrices, so the picture must
+ * come out the same. MOVED, t game frames after b was shown: if the camera
+ * hook saw a move, the 3D world through the camera it gives for t (no
+ * delay); otherwise each primitive between its place in frame a and in b,
+ * t of the way (b one frame late). 2D is drawn as in b during a camera move.
+ * Returns 0 when there is nothing to draw. Call with g_mu held. */
+static int redraw(const frame_rec *b, const frame_rec *a, int mode, float t) {
+    if (!b->ok || !b->np) return 0;
+    /* Made on first use, each one again until it exists: draw_all needs all of them. */
+    if (!g_rt.tex)
+        g_rt.tex = make_texture(SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM,
+                                SDL_GPU_TEXTUREUSAGE_COLOR_TARGET | SDL_GPU_TEXTUREUSAGE_SAMPLER, SDL_GPU_SAMPLECOUNT_1);
+    if (!g_rt.ms && g_msaa > 1)
+        g_rt.ms = make_texture(SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM, SDL_GPU_TEXTUREUSAGE_COLOR_TARGET, g_samples);
+    if (!g_rz.tex) g_rz.tex = make_texture(g_zfmt, SDL_GPU_TEXTUREUSAGE_DEPTH_STENCIL_TARGET, g_samples);
+    if (!g_rt.tex || !g_rz.tex || (g_msaa > 1 && !g_rt.ms)) return 0;
+    float from[12], to[12], D[12];
+    int cam = 0, lerp = 0;
+    if (mode == MOVED && b->moving) {
+        float inv[12];
+        if (g_cam_move && g_cam_move(b->cam, t, from, to) && bpr_mat_inv(from, inv)) {
+            bpr_mat_mul(to, inv, D);    /* D: from the view the game drew with to the moved one */
+            cam = 1;
+        }
+    } else if (mode == MOVED) {
+        lerp = a && a->ok && a->np;
+    }
+    const float al = t < 0 ? 0.0f : t > 1 ? 1.0f : t;
+    g_rt.fresh = 1;
+    g_rz.fresh = 1;
+    g_rb.nv = g_rb.nd = 0;
+    g_cam_hits = g_cam_prims = 0;
+    for (int i = 0; i < b->np; i++) {
+        const rec_prim *r = &b->p[i];
+        if (r->d.t != b->t) continue;
+        draw_rec d = r->d;
+        d.t = d.z = 0;
+        psp_draw_state st = r->st;
+        const psp_vertex *v = b->v + r->first;
+        psp_vertex *nv = grow(g_rv, &g_crv, r->count, sizeof *g_rv);
+        if (!nv) return 0;
+        g_rv = nv;
+        const rec_prim *ra = lerp && b->pair[i] >= 0 ? &a->p[b->pair[i]] : NULL;
+        psp_xform xf;
+        if (r->xf >= 0) {
+            xf = b->xf[r->xf];
+            float mv, tn;
+            if (cam) {
+                bpr_mat_distance(xf.view, from, &mv, &tn);
+                g_cam_prims++;
+                if (mv < 1.0f && tn < 1e-3f) {      /* drawn with the camera that moves */
+                    g_cam_hits++;
+                    float m[12];
+                    bpr_mat_mul(D, xf.view, m);
+                    memcpy(xf.view, m, sizeof m);
+                }
+            } else if (ra && ra->xf >= 0) {
+                const psp_xform *xa = &a->xf[ra->xf];
+                float mw, tw;
+                bpr_mat_distance(xa->view, xf.view, &mv, &tn);
+                bpr_mat_distance(xa->world, xf.world, &mw, &tw);
+                if (mv < CUT_MOVE && tn < CUT_TURN && mw < CUT_MOVE && tw < CUT_TURN) {
+                    float m[12];
+                    bpr_mat_blend(xa->world, xf.world, al, m);
+                    memcpy(xf.world, m, sizeof m);
+                    bpr_mat_blend(xa->view, xf.view, al, m);
+                    memcpy(xf.view, m, sizeof m);
+                    for (int k = 0; k < 16; k++) xf.proj[k] = xa->proj[k] + (xf.proj[k] - xa->proj[k]) * al;
+                }
+            }
+            bpr_retransform(&xf, v, r->count, st.fog, nv);
+            st.xf = &xf;
+            v = nv;
+        } else if (ra && ra->xf < 0 && ra->count == r->count && ra->d.tex == r->d.tex) {
+            /* 2D: each vertex between its places, unless one jumped (another sprite in the same buffer). */
+            const psp_vertex *va = a->v + ra->first;
+            int jump = 0;
+            for (int k = 0; k < r->count && !jump; k++)
+                jump = abs(va[k].x - v[k].x) > 64 * 16 || abs(va[k].y - v[k].y) > 64 * 16;
+            if (!jump) {
+                for (int k = 0; k < r->count; k++) {
+                    nv[k] = v[k];
+                    nv[k].x = va[k].x + (int)SDL_lroundf((float)(v[k].x - va[k].x) * al);
+                    nv[k].y = va[k].y + (int)SDL_lroundf((float)(v[k].y - va[k].y) * al);
+                }
+                v = nv;
+            }
+        }
+        emit(&g_rb, flush_redraw, &d, r->rest, r->prim, v, r->count, &st);
+    }
+    flush_redraw();
+    return 1;
+}
+
+SDL_GPUTexture *bpr_backend_frame(int *scale) {
+    SDL_GPUTexture *shown = bpr_backend_picture(scale);
+    if (!g_smooth || !g_mu || !shown) return shown;     /* none: the game shows VRAM the GPU did not draw */
+    SDL_LockMutex(g_mu);
+    const frame_rec *b = &g_shown[1], *a = &g_shown[0];
+    const float t = (float)((double)(SDL_GetTicksNS() - b->at) / 1e9 / g_period);
+    /* Only while the game shows the kept frame's buffer. A camera move just
+     * ended: b as it is, rather than going back to a. */
+    const int ok = g_t[b->t].tex != shown ? 0
+                 : a->moving && !b->moving ? redraw(b, NULL, AS_SHOWN, 0) : redraw(b, a, MOVED, t);
+    SDL_UnlockMutex(g_mu);
+    if (!ok) return shown;
+    if (scale) *scale = g_scale;
+    return g_rt.tex;
 }
 
 /* ---- the check against the software picture ------------------------------ */
@@ -705,26 +1022,45 @@ static uint32_t as_stored(uint32_t c, int fmt) {
  * BPR_CHECK_DIR=<folder> saves the first 20 frames that differ (mean above
  * BPR_CHECK_MIN, default 1; from frame BPR_CHECK_FROM on) as PPM pairs, and
  * when scaled the GPU's picture at full size. */
+/* A picture (TW x TH times the scale) read back, waiting for the GPU; free() it. */
+static uint32_t *download(SDL_GPUTexture *tex) {
+    const int pw = TW * g_scale, ph = TH * g_scale;
+    const SDL_GPUTransferBufferCreateInfo ti = { .usage = SDL_GPU_TRANSFERBUFFERUSAGE_DOWNLOAD,
+                                                 .size = (Uint32)(pw * ph * 4) };
+    SDL_GPUTransferBuffer *tb = SDL_CreateGPUTransferBuffer(g_dev, &ti);
+    SDL_GPUCommandBuffer *cmd = tb ? SDL_AcquireGPUCommandBuffer(g_dev) : NULL;
+    uint32_t *px = cmd ? malloc((size_t)pw * ph * 4) : NULL;
+    if (px) {
+        SDL_GPUCopyPass *copy = SDL_BeginGPUCopyPass(cmd);
+        const SDL_GPUTextureRegion from = { .texture = tex, .w = (Uint32)pw, .h = (Uint32)ph, .d = 1 };
+        const SDL_GPUTextureTransferInfo to = { .transfer_buffer = tb, .pixels_per_row = (Uint32)pw,
+                                                .rows_per_layer = (Uint32)ph };
+        SDL_DownloadFromGPUTexture(copy, &from, &to);
+        SDL_EndGPUCopyPass(copy);
+        SDL_GPUFence *fence = SDL_SubmitGPUCommandBufferAndAcquireFence(cmd);
+        if (fence) { SDL_WaitForGPUFences(g_dev, true, &fence, 1); SDL_ReleaseGPUFence(g_dev, fence); }
+        const uint32_t *m = SDL_MapGPUTransferBuffer(g_dev, tb, false);
+        if (m) {
+            memcpy(px, m, (size_t)pw * ph * 4);
+            SDL_UnmapGPUTransferBuffer(g_dev, tb);
+        } else {
+            free(px);
+            px = NULL;
+        }
+    } else if (cmd) {
+        SDL_CancelGPUCommandBuffer(cmd);
+    }
+    if (tb) SDL_ReleaseGPUTransferBuffer(g_dev, tb);
+    return px;
+}
+
 static void check(const target *t) {
     static double sum, worst;
     static uint32_t frames, worst_frame, dumps;
     static uint32_t sw[480 * 272], gq[480 * 272];
     const int sc = g_scale, pw = TW * sc;
-    const SDL_GPUTransferBufferCreateInfo ti = { .usage = SDL_GPU_TRANSFERBUFFERUSAGE_DOWNLOAD,
-                                                 .size = (Uint32)(pw * TH * sc * 4) };
-    SDL_GPUTransferBuffer *tb = SDL_CreateGPUTransferBuffer(g_dev, &ti);
-    SDL_GPUCommandBuffer *cmd = tb ? SDL_AcquireGPUCommandBuffer(g_dev) : NULL;
-    if (!cmd) { if (tb) SDL_ReleaseGPUTransferBuffer(g_dev, tb); return; }
-    SDL_GPUCopyPass *copy = SDL_BeginGPUCopyPass(cmd);
-    const SDL_GPUTextureRegion from = { .texture = t->tex, .w = (Uint32)pw, .h = (Uint32)(TH * sc), .d = 1 };
-    const SDL_GPUTextureTransferInfo to = { .transfer_buffer = tb, .pixels_per_row = (Uint32)pw,
-                                            .rows_per_layer = (Uint32)(TH * sc) };
-    SDL_DownloadFromGPUTexture(copy, &from, &to);
-    SDL_EndGPUCopyPass(copy);
-    SDL_GPUFence *fence = SDL_SubmitGPUCommandBufferAndAcquireFence(cmd);
-    if (fence) { SDL_WaitForGPUFences(g_dev, true, &fence, 1); SDL_ReleaseGPUFence(g_dev, fence); }
-    const uint32_t *gpu = SDL_MapGPUTransferBuffer(g_dev, tb, false);
-    if (!gpu) { SDL_ReleaseGPUTransferBuffer(g_dev, tb); return; }
+    uint32_t *gpu = download(t->tex);
+    if (!gpu) return;
     uint64_t ad = 0, off = 0;
     const uint32_t bytes = t->fmt == 3 ? 4u : 2u;
     for (int y = 0; y < 272; y++) {
@@ -771,12 +1107,79 @@ static void check(const target *t) {
         }
         dumps++;
     }
-    SDL_UnmapGPUTransferBuffer(g_dev, tb);
-    SDL_ReleaseGPUTransferBuffer(g_dev, tb);
+    free(gpu);
     if (frames % 120 == 0 || mad > 4.0)
         fprintf(stderr, "bpr check: frame %u mad %.3f (%.2f%% of pixels off by >8); %u frames mean %.3f, "
                 "worst %.3f at %u\n", g_frame, mad, 100.0 * (double)off / (480.0 * 272.0), frames,
                 sum / frames, worst, worst_frame);
+}
+
+/* Mean absolute difference per channel of two pictures' 480 x 272 (times the scale) corners. */
+static double picture_mad(const uint32_t *a, const uint32_t *b) {
+    const int pw = TW * g_scale, w = 480 * g_scale, h = TH * g_scale;
+    uint64_t ad = 0;
+    for (int y = 0; y < h; y++)
+        for (int x = 0; x < w; x++)
+            for (int c = 0; c < 24; c += 8)
+                ad += (uint64_t)abs((int)((a[y * pw + x] >> c) & 0xFF) - (int)((b[y * pw + x] >> c) & 0xFF));
+    return (double)ad / ((double)w * h * 3.0);
+}
+
+static int g_redraw_check;
+
+/* BPR_REDRAW_CHECK=1: every shown frame drawn again as it was must match the
+ * game's picture (mean 0). `ahead`: a frame the camera hook moved on, drawn
+ * for t = 1, against the game's next one, which it should be close to (the
+ * 3D world; 2D stays as it was). BPR_REDRAW_DIR=<folder> saves, from frame
+ * BPR_CHECK_FROM on, 40 frames as the game drew them (fNNNNNN_game.ppm) and
+ * as drawn half a frame later (_half: the camera moved on, or half way from
+ * the frame before). */
+static void redraw_check(const target *t, int ahead) {
+    static double sum_same, worst_same, sum_ahead;
+    static uint32_t n_same, n_ahead, dumps;
+    uint32_t *game = download(t->tex);
+    if (!game) return;
+    /* g_mu until read back: the window's redraws go to the same g_rt and g_cam_hits. */
+    SDL_LockMutex(g_mu);
+    const int ok = redraw(&g_shown[1], NULL, ahead ? MOVED : AS_SHOWN, ahead ? 1.0f : 0.0f);
+    uint32_t *again = ok ? download(g_rt.tex) : NULL;
+    const int hits = g_cam_hits, prims = g_cam_prims;
+    SDL_UnlockMutex(g_mu);
+    if (again) {
+        const double mad = picture_mad(game, again);
+        if (ahead) {
+            sum_ahead += mad;
+            n_ahead++;
+            fprintf(stderr, "bpr redraw: frame %u: the camera moved on a frame (%d of %d primitives), "
+                    "against the game's next: mad %.3f\n", g_frame, hits, prims, mad);
+        } else {
+            sum_same += mad;
+            n_same++;
+            if (mad > worst_same) worst_same = mad;
+            if (mad > 0 || n_same % 120 == 0)
+                fprintf(stderr, "bpr redraw: frame %u drawn again: mad %.4f; %u frames mean %.4f, worst %.4f; "
+                        "camera moved on %u frames, mean %.3f\n", g_frame, mad, n_same, sum_same / n_same,
+                        worst_same, n_ahead, n_ahead ? sum_ahead / n_ahead : 0.0);
+        }
+    }
+    free(again);
+    const char *dir = SDL_getenv("BPR_REDRAW_DIR"), *first = SDL_getenv("BPR_CHECK_FROM");
+    if (!ahead && dir && g_frame >= (first ? (uint32_t)SDL_atoi(first) : 0u) && dumps < 40) {
+        char path[512];
+        const int pw = TW * g_scale;
+        snprintf(path, sizeof path, "%s/f%06u_game.ppm", dir, g_frame);
+        write_ppm(path, game, 480 * g_scale, TH * g_scale, pw);
+        SDL_LockMutex(g_mu);
+        uint32_t *half = redraw(&g_shown[1], &g_shown[0], MOVED, 0.5f) ? download(g_rt.tex) : NULL;
+        SDL_UnlockMutex(g_mu);
+        if (half) {
+            snprintf(path, sizeof path, "%s/f%06u_half%s.ppm", dir, g_frame, g_shown[1].moving ? "_cam" : "");
+            write_ppm(path, half, 480 * g_scale, TH * g_scale, pw);
+        }
+        free(half);
+        dumps++;
+    }
+    free(game);
 }
 
 /* ---- the backend --------------------------------------------------------- */
@@ -808,11 +1211,21 @@ static int bpr_init(int width, int height) {
                  ? SDL_GPU_TEXTUREFORMAT_D16_UNORM : SDL_GPU_TEXTUREFORMAT_D32_FLOAT;
     const SDL_GPUBufferCreateInfo vb = { .usage = SDL_GPU_BUFFERUSAGE_VERTEX, .size = MAX_VERTS * sizeof(bpr_vert) };
     const SDL_GPUBufferCreateInfo db = { .usage = SDL_GPU_BUFFERUSAGE_GRAPHICS_STORAGE_READ, .size = 16 };
-    g_vbuf = SDL_CreateGPUBuffer(g_dev, &vb);
+    g_b.vbuf = SDL_CreateGPUBuffer(g_dev, &vb);
     g_dummy = SDL_CreateGPUBuffer(g_dev, &db);
-    g_v = malloc(MAX_VERTS * sizeof(bpr_vert));
-    g_d = malloc(MAX_DRAWS * sizeof(draw_rec));
-    if (!g_vs || !g_ps || !g_vbuf || !g_dummy || !g_v || !g_d) {
+    g_b.v = malloc(MAX_VERTS * sizeof(bpr_vert));
+    g_b.d = malloc(MAX_DRAWS * sizeof(draw_rec));
+    g_mu = SDL_CreateMutex();
+    g_pipe_mu = SDL_CreateMutex();
+    g_redraw_check = SDL_getenv("BPR_REDRAW_CHECK") != NULL;
+    if (g_redraw_check) g_smooth = 1;
+    if (g_smooth) {
+        g_rb.vbuf = SDL_CreateGPUBuffer(g_dev, &vb);
+        g_rb.v = malloc(MAX_VERTS * sizeof(bpr_vert));
+        g_rb.d = malloc(MAX_DRAWS * sizeof(draw_rec));
+    }
+    if (!g_vs || !g_ps || !g_b.vbuf || !g_dummy || !g_b.v || !g_b.d || !g_mu || !g_pipe_mu ||
+        (g_smooth && (!g_rb.vbuf || !g_rb.v || !g_rb.d))) {
         SDL_Log("bpr: init: %s", SDL_GetError());
         g_dev = NULL;   /* shortcut: what was made leaks; init fails at most once a run */
         return -1;
@@ -838,8 +1251,9 @@ static int bpr_init(int width, int height) {
         SDL_free(files);
     }
     g_check = SDL_getenv("BPR_CHECK") != NULL;
-    SDL_Log("bpr: GPU backend on %s, %dx, MSAA %dx%s%s", SDL_GetGPUDeviceDriver(g_dev), g_scale, g_msaa,
-            g_full ? ", full colour" : "", g_check ? ", checked against software" : "");
+    SDL_Log("bpr: GPU backend on %s, %dx, MSAA %dx%s%s%s", SDL_GetGPUDeviceDriver(g_dev), g_scale, g_msaa,
+            g_full ? ", full colour" : "", g_smooth ? ", frames in between" : "",
+            g_check ? ", checked against software" : "");
     return psp_render_software.init(width, height);
 }
 
@@ -884,7 +1298,11 @@ static void bpr_present(uint32_t addr, uint32_t stride, int fmt) {
     if (t && t->dirty) snapshot(t, zbuf_for(0));    /* the CPU wrote it: a movie frame, say */
     flush();
     if (t && g_check) check(t);
-    SDL_SetAtomicPointer(&g_picture, t ? t->tex : NULL);
+    SDL_SetAtomicPointer(&g_picture, t ? t->tex : NULL);    /* first: until t is kept, the window shows it as is */
+    if (g_smooth) {
+        if (t && g_redraw_check && g_shown[1].moving && drawn_into(i)) redraw_check(t, 1);    /* before t is kept */
+        if (cut(t ? i : -1) && g_redraw_check) redraw_check(t, 0);
+    }
     g_frame++;
 }
 

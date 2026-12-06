@@ -17,4 +17,11 @@ int bpr_platform_display_height(void);
  * GPU did not draw it (the window then shows guest VRAM). Any thread may ask. */
 SDL_GPUTexture *bpr_backend_picture(int *scale);
 
+/* With bpr_backend_smooth, the picture for now: the newest frame drawn again
+ * for the time since the game showed it. Otherwise bpr_backend_picture. */
+SDL_GPUTexture *bpr_backend_frame(int *scale);
+
+/* Whether bpr_backend_smooth is on: the window then presents every refresh. */
+int bpr_backend_smoothing(void);
+
 #endif
