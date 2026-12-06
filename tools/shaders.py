@@ -19,7 +19,7 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 SRC = os.path.join(ROOT, "shaders", "ge.hlsl")
 OUT = os.path.join(ROOT, "src", "shaders")
 STAGES = [("vs", "vs_main", "vs_6_0", "vert"), ("ps", "ps_main", "ps_6_0", "frag"),
-          ("pz", "ps_depth", "ps_6_0", "frag")]
+          ("pz", "ps_depth", "ps_6_0", "frag"), ("pm", "ps_msaa", "ps_6_0", "frag")]
 
 
 def find(tool, given):

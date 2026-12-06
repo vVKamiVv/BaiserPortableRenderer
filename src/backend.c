@@ -46,7 +46,7 @@ enum {
     F_CLAMPU = 1u << 7, F_CLAMPV = 1u << 8, F_ATEST = 1u << 9, F_FOG = 1u << 10, F_DITHER = 1u << 11,
     F_ZRANGE = 1u << 12, F_PREMUL = 1u << 13, F_SRC = 14, F_QUANT = 1u << 18, F_DNEG = 1u << 19,
     F_REST = 1u << 20, F_COPY = 1u << 21, F_NEAREST = 1u << 22, F_LINEAR = 1u << 23, F_VIDEO = 1u << 24,
-    F_CTEST = 1u << 25, F_MIPS = 1u << 26
+    F_CTEST = 1u << 25, F_MIPS = 1u << 26, F_ADOUBLE = 1u << 27
 };
 
 /* tex: the picture, scale x the PSP's size; ms: what is drawn into with MSAA
@@ -99,7 +99,7 @@ typedef struct {
 typedef struct { void *data; uint32_t size; SDL_GPUBuffer *buf; } upload;
 
 static SDL_GPUDevice *g_dev;
-static SDL_GPUShader *g_vs, *g_ps, *g_pz;     /* g_pz: VRAM depth over a depth buffer */
+static SDL_GPUShader *g_vs, *g_ps, *g_pz, *g_pm;   /* g_pz: VRAM depth over a depth buffer; g_pm: g_ps for MSAA */
 static SDL_GPUTextureFormat g_zfmt;
 static SDL_GPUBuffer *g_dummy;
 static target g_t[MAX_TARGETS];
@@ -899,7 +899,7 @@ static SDL_GPUGraphicsPipeline *make_pipeline(uint32_t key) {
     };
     const SDL_GPUGraphicsPipelineCreateInfo pi = {
         .vertex_shader = g_vs,
-        .fragment_shader = (key >> 22) & 1 ? g_pz : g_ps,
+        .fragment_shader = (key >> 22) & 1 ? g_pz : g_samples > 1 ? g_pm : g_ps,
         .vertex_input_state = { .vertex_buffer_descriptions = &vb, .num_vertex_buffers = 1,
                                 .vertex_attributes = va, .num_vertex_attributes = 3 },
         .primitive_type = SDL_GPU_PRIMITIVETYPE_TRIANGLELIST,
@@ -936,8 +936,9 @@ static int fixed_factor(uint32_t fix, SDL_GPUBlendFactor *f, SDL_FColor *bc, int
 
 /* A GE blend factor (ALPHA's A or B field) as a GPU one. Codes 0 and 1 name
  * the other colour: the destination for a source factor, the source for a
- * destination factor. The doubled alphas (6-9) have no GPU factor: the
- * plain one stands in, and the caller counts it. */
+ * destination factor. The doubled source alphas (6, 7) read the shader's
+ * alpha, which F_ADOUBLE doubles; the doubled destination alphas (8, 9) are
+ * drawn in software (gpu_draw). */
 static SDL_GPUBlendFactor ge_factor(int code, int is_src) {
     switch (code) {
     case 0:  return is_src ? SDL_GPU_BLENDFACTOR_DST_COLOR : SDL_GPU_BLENDFACTOR_SRC_COLOR;
@@ -1068,6 +1069,9 @@ static void gpu_draw(int prim, const psp_vertex *v, int count, const psp_draw_st
     int soft = keep == ~0u;             /* a write mask keeping part of a channel */
     if (!st->clear) {
         soft |= st->stest || (st->logic && st->logic_op != 3);
+        /* 2 * Ad or 1 - 2 * Ad: no GPU factor, and the target's alpha can't be doubled in place. */
+        soft |= st->blend && st->blend_op <= 2 && (st->blend_src == 8 || st->blend_src == 9 ||
+                                                   st->blend_dst == 8 || st->blend_dst == 9);
         if (st->tex_enable) {
             soft |= st->tex_level_mode == 2 || gpu_levels(st) < 0;  /* slope mode: a level per pixel */
             for (int i = 0; st->tex_proj && i < count; i++) soft |= !(v[i].q > 0.0f);   /* q > 0: prims.c's w / q */
@@ -1141,7 +1145,7 @@ static void gpu_draw(int prim, const psp_vertex *v, int count, const psp_draw_st
                                                   SDL_GPU_BLENDOP_REVERSE_SUBTRACT, SDL_GPU_BLENDOP_MIN,
                                                   SDL_GPU_BLENDOP_MAX };
             const int s = st->blend_src, dc = st->blend_dst, op = st->blend_op;
-            int exact = op < 5 && !(dc >= 6 && dc <= 9);
+            int exact = op < 5;
             SDL_GPUBlendFactor sf, df;
             int bc_set = 0;
             /* A source factor that needs no destination is applied in the
@@ -1155,10 +1159,12 @@ static void gpu_draw(int prim, const psp_vertex *v, int count, const psp_draw_st
                 exact &= fixed_factor(st->blend_sfix, &sf, &d.bc, &bc_set);
             } else {
                 sf = ge_factor(s, 1);
-                exact &= !(s >= 6 && s <= 9);
             }
             if (dc >= 10) exact &= fixed_factor(st->blend_dfix, &df, &d.bc, &bc_set);
             else df = ge_factor(dc, 0);
+            /* A doubled source alpha as the GPU's source alpha: only one factor reads it (a source
+             * factor made in the shader reads none, and min and max read neither). */
+            if (dc == 6 || dc == 7 || (!(fl & F_PREMUL) && (s == 6 || s == 7))) fl |= F_ADOUBLE;
             if (!exact) g_inexact++;
             key |= 1u | (uint32_t)sf << 1 | (uint32_t)df << 5 | (uint32_t)OP[op < 5 ? op : 4] << 9;
         }
@@ -1724,6 +1730,11 @@ static int bpr_init(int width, int height) {
     pz.code = dxil ? ge_pz_dxil : ge_pz_spirv;
     pz.entrypoint = "ps_depth";
     g_pz = SDL_CreateGPUShader(g_dev, &pz);
+    SDL_GPUShaderCreateInfo pm = ps;
+    pm.code_size = dxil ? sizeof ge_pm_dxil : sizeof ge_pm_spirv;
+    pm.code = dxil ? ge_pm_dxil : ge_pm_spirv;
+    pm.entrypoint = "ps_msaa";
+    g_pm = SDL_CreateGPUShader(g_dev, &pm);
     g_zfmt = SDL_GPUTextureSupportsFormat(g_dev, SDL_GPU_TEXTUREFORMAT_D16_UNORM, SDL_GPU_TEXTURETYPE_2D,
                                           SDL_GPU_TEXTUREUSAGE_DEPTH_STENCIL_TARGET)
                  ? SDL_GPU_TEXTUREFORMAT_D16_UNORM : SDL_GPU_TEXTUREFORMAT_D32_FLOAT;
@@ -1742,7 +1753,7 @@ static int bpr_init(int width, int height) {
         g_rb.v = malloc(MAX_VERTS * sizeof(bpr_vert));
         g_rb.d = malloc(MAX_DRAWS * sizeof(draw_rec));
     }
-    if (!g_vs || !g_ps || !g_pz || !g_b.vbuf || !g_dummy || !g_b.v || !g_b.d || !g_mu || !g_pipe_mu ||
+    if (!g_vs || !g_ps || !g_pz || !g_pm || !g_b.vbuf || !g_dummy || !g_b.v || !g_b.d || !g_mu || !g_pipe_mu ||
         (g_smooth && (!g_rb.vbuf || !g_rb.v || !g_rb.d))) {
         SDL_Log("bpr: init: %s", SDL_GetError());
         g_dev = NULL;   /* shortcut: what was made leaks; init fails at most once a run */
@@ -2000,7 +2011,7 @@ static void bpr_video(uint32_t addr, uint32_t size) {
 void bpr_backend_report(void) {
     if (!g_dev) return;
     fprintf(stderr, "bpr: %d targets, %d pipelines; not drawn: %llu textures; %llu blends approximated; "
-            "%llu primitives drawn in software (stencil, logic op, a partial write mask, slope-mode or uneven mip levels, q <= 0); "
+            "%llu primitives drawn in software (stencil, logic op, a partial write mask, doubled destination alpha, slope-mode or uneven mip levels, q <= 0); "
             "%llu pictures copied back to VRAM; %llu pack images let go for the budget\n",
             g_nt, g_npipes, (unsigned long long)g_untextured, (unsigned long long)g_inexact, (unsigned long long)g_soft,
             (unsigned long long)g_syncs, (unsigned long long)g_img_evicted);
