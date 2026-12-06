@@ -23,8 +23,9 @@ extern "C" {
  * The GPU draws every primitive into a render target per VRAM framebuffer,
  * and the SDL3 window (bpr/platform.h) shows that. Guest VRAM gets the GPU's
  * picture (at 1x) when something reads a framebuffer (psp_render_vram_access
- * with write 0: the CPU through psp_read, a block transfer, a host screenshot),
- * and what the CPU writes there goes back to the GPU. BPR_SOFTWARE=1 has
+ * with write 0: the CPU through psp_read, a block transfer, a host screenshot;
+ * reported before it happens), within the box the GPU drew into since, and what
+ * the CPU writes there goes back to the GPU. Depth is not copied back. BPR_SOFTWARE=1 has
  * psprecomp's software rasterizer draw every primitive into VRAM as well, so
  * VRAM stays exact; it also starts at the first primitive the GPU path leaves
  * to it. BPR_CHECK=1 turns it on and compares the two pictures every frame,

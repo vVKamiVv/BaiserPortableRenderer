@@ -29,8 +29,11 @@ A host calls `bpr_backend.init(480, 272)` and, if it succeeds, `psp_render_use(&
 The backend draws every primitive on the GPU into a render target per VRAM framebuffer. Guest
 VRAM gets the GPU's picture, reduced to 1x, only when something reads a framebuffer: the game's
 CPU, a block transfer, a texture, or a host screenshot (a host reports its own reads and writes
-with `psp_render_vram_access`). What the CPU writes there goes back to the GPU, only the part it
-wrote. `BPR_SOFTWARE=1` has psprecomp's software rasterizer draw every primitive into VRAM as
+with `psp_render_vram_access`, before they happen). Only the box the GPU drew into since is
+written, so VRAM elsewhere keeps what the CPU put there. What the CPU writes goes back to the GPU,
+one box at a time; a write that covers part of a pixel, or rows begun or ended part way, first
+gets the GPU's picture into VRAM, and so does a change of a framebuffer's stride or format. Depth
+is not copied back. `BPR_SOFTWARE=1` has psprecomp's software rasterizer draw every primitive into VRAM as
 well, so VRAM stays exact, at the cost of drawing everything twice; `BPR_CHECK=1` does that and
 checks every GPU frame against the software one, logging the difference, and `BPR_CHECK_DIR`
 saves frames that differ (`bpr/bpr.h`).
