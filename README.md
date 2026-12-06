@@ -46,6 +46,18 @@ software rasterizer keeps drawing guest VRAM at 1x; VRAM the CPU wrote is drawn 
 target nearest-neighbour. When scaled, `BPR_CHECK` compares each scale x scale block's mean with
 the software pixel, so edges differ (a mean of about 0.7 in Persona's dungeon at 2x and 4x).
 
+`bpr_backend_textures(pack, dump)`, also before `init`, loads a texture replacement pack in
+PPSSPP's format: a folder with `textures.ini` and images named by hash, keyed the way PPSSPP keys
+them (address, size and palette, then a quick, xxh32 or xxh64 hash of the texture's bytes), so a
+pack made for PPSSPP works unchanged. `[hashes]` with its wildcards and ignore entries,
+`[hashranges]`, `[filtering]` and `[reducehashranges]` are read. `dump` saves each decoded texture
+as a PNG under the name a pack would give it. The rules were learned from PPSSPP's texture
+replacer and written fresh (`src/texpack.c`); xxHash is written from its published spec. Not yet
+supported: DDS, KTX2 and ZIM images (PNG only), `textures.zip`, the `[games]` override, mip
+levels, and telling videos apart. A replaced texture that wraps repeats the whole image. The
+hashes match PPSSPP's and xxHash's reference code on test inputs; a pack made with PPSSPP itself
+has not been tried yet.
+
 The platform layer (`include/bpr/platform.h`, `src/platform.c`) replaces psprecomp's Win32
 window. The window lives on the process's main thread, as macOS requires, so the host runs the
 game on a thread of its own: `bpr_window_open` opens the window on the main thread, the host
@@ -70,8 +82,8 @@ callback.
 2. GPU drawing at native resolution through SDL3's GPU API (done): GE texture functions,
    blending, alpha test, fog, dithering, depth, culling, CLUT textures, a texture cache, VRAM
    framebuffers as render targets. Checked against the software rasterizer frame by frame.
-3. Beyond the PSP: higher internal resolution, anti-aliasing and full colour output (done);
-   PPSSPP-format texture packs, anisotropic filtering.
+3. Beyond the PSP: higher internal resolution, anti-aliasing, full colour output and
+   PPSSPP-format texture packs (done); anisotropic filtering.
 4. Smooth frame rates: in-between frames from interpolated camera and object matrices, for
    games whose logic runs at 30 or 60 fps.
 5. The rest of the GE, for games that use it: stencil (the framebuffer alpha), colour test,
@@ -95,7 +107,8 @@ well. To build against another psprecomp checkout, set `BPR_PSPRECOMP_DIR`.
 The option `BPR_SDL3` (on by default) builds `baiser`. The first configure fetches SDL3
 (release-3.4.22) from [libsdl-org/SDL](https://github.com/libsdl-org/SDL) and links it
 statically, so it needs internet. `-DBPR_SDL3=OFF` builds `baiser_prims` alone. The tests are
-`test_backend` (primitives to triangles and lines, no GPU) and, with SDL3, `test_platform`
+`test_backend` (primitives to triangles and lines, no GPU), `test_texpack` (texture-pack
+hashes, keys and `textures.ini` lookups) and, with SDL3, `test_platform`
 (letterbox maths and stick mapping; it opens no window).
 
 The compiled shaders are checked in (`src/shaders/`). After changing `shaders/ge.hlsl`,

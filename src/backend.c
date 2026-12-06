@@ -13,6 +13,7 @@
 #include "bpr/bpr.h"
 #include "internal.h"
 #include "prims.h"
+#include "texpack.h"
 #include "psprecomp/mem.h"
 
 #include <SDL3/SDL.h>
@@ -34,12 +35,12 @@
 #define MAX_UPLOADS 64
 
 /* shaders/ge.hlsl's cbuffer U, and its flag bits. */
-typedef struct { uint32_t u0[4], u1[4]; int32_t dith[16]; uint32_t u2[4]; } frag_u;
+typedef struct { uint32_t u0[4], u1[4]; int32_t dith[16]; uint32_t u2[4]; float u3[4]; } frag_u;
 enum {
     F_CLEAR = 1u << 0, F_TEX = 1u << 1, F_TFUNC = 2, F_TALPHA = 1u << 5, F_TDOUBLE = 1u << 6,
     F_CLAMPU = 1u << 7, F_CLAMPV = 1u << 8, F_ATEST = 1u << 9, F_FOG = 1u << 10, F_DITHER = 1u << 11,
     F_ZRANGE = 1u << 12, F_PREMUL = 1u << 13, F_SRC = 14, F_QUANT = 1u << 18, F_DNEG = 1u << 19,
-    F_REST = 1u << 20, F_COPY = 1u << 21
+    F_REST = 1u << 20, F_COPY = 1u << 21, F_NEAREST = 1u << 22, F_LINEAR = 1u << 23
 };
 
 /* tex: the picture, scale x the PSP's size; ms: what is drawn into with MSAA
@@ -53,7 +54,18 @@ typedef struct {
 } target;
 typedef struct { uint32_t addr; SDL_GPUTexture *tex; int fresh; } zbuf;
 typedef struct { uint32_t key; SDL_GPUGraphicsPipeline *p; } pipe;
-typedef struct { uint64_t key, hash; uint32_t checked; SDL_GPUBuffer *buf; } texent;
+/* own: the decoded texture; buf: what draws read, own or a pack's image of
+ * w x h texels, which u and v are scaled by sx, sy to reach; filter: the
+ * pack's (0 the game's, 1 nearest, 2 linear). */
+typedef struct {
+    uint64_t key, hash;
+    uint32_t checked;
+    SDL_GPUBuffer *own, *buf;
+    int w, h, filter;
+    float sx, sy;
+} texent;
+/* A pack's image, loaded once, shared by every texture it stands for. */
+typedef struct { char *file; SDL_GPUBuffer *buf; int w, h; } image;
 typedef struct {
     int first, count, t, z;
     uint32_t pipe;
@@ -76,6 +88,9 @@ static int g_nz;
 static pipe g_pipes[MAX_PIPES];
 static int g_npipes;
 static texent g_tex[MAX_TEX];
+static image *g_img;
+static int g_nimg;
+static char *g_pack_dir, *g_dump_dir;          /* bpr_backend_textures */
 static int g_ntex;
 static bpr_vert *g_v;
 static int g_nv;
@@ -94,6 +109,15 @@ SDL_GPUTexture *bpr_backend_picture(int *scale) {
     SDL_GPUTexture *t = (SDL_GPUTexture *)SDL_GetAtomicPointer(&g_picture);
     if (t && scale) *scale = g_scale;   /* after the load: init sets g_scale before the first picture */
     return t;
+}
+
+void bpr_backend_textures(const char *pack_dir, const char *dump_dir) {
+    if (g_dev) return;
+    SDL_free(g_pack_dir);
+    SDL_free(g_dump_dir);
+    g_pack_dir = pack_dir ? SDL_strdup(pack_dir) : NULL;
+    g_dump_dir = dump_dir ? SDL_strdup(dump_dir) : NULL;
+    if (g_dump_dir) SDL_CreateDirectory(g_dump_dir);
 }
 
 void bpr_backend_options(int scale, int msaa, int full_colour) {
@@ -204,11 +228,58 @@ static uint32_t tex_bytes(const psp_draw_state *st) {
     return rows * rowb > need ? rows * rowb : need;
 }
 
+/* A pack's image as a GPU buffer of 0xAABBGGRR texels, loaded on first use. */
+static const image *pack_image(const char *file) {
+    for (int i = 0; i < g_nimg; i++)
+        if (strcmp(g_img[i].file, file) == 0) return g_img[i].buf ? &g_img[i] : NULL;
+    char *name = SDL_strdup(file);
+    image *im = name ? realloc(g_img, (size_t)(g_nimg + 1) * sizeof *g_img) : NULL;
+    if (!im) { SDL_free(name); return NULL; }
+    g_img = im;
+    im = &g_img[g_nimg++];
+    *im = (image){ name, NULL, 0, 0 };
+    char path[1024];
+    SDL_snprintf(path, sizeof path, "%s/%s", g_pack_dir, file);
+    SDL_Surface *s = SDL_LoadPNG(path);     /* shortcut: PNG only; DDS and KTX2 images are left out */
+    SDL_Surface *c = s ? SDL_ConvertSurface(s, SDL_PIXELFORMAT_ABGR8888) : NULL;
+    if (s) SDL_DestroySurface(s);
+    if (!c) { SDL_Log("bpr: texture pack: %s: %s", path, SDL_GetError()); return NULL; }
+    const uint32_t size = (uint32_t)(c->w * c->h * 4);
+    uint32_t *px = malloc(size);
+    const SDL_GPUBufferCreateInfo bi = { .usage = SDL_GPU_BUFFERUSAGE_GRAPHICS_STORAGE_READ, .size = size };
+    im->buf = px ? SDL_CreateGPUBuffer(g_dev, &bi) : NULL;
+    if (im->buf) {
+        for (int y = 0; y < c->h; y++) memcpy(px + y * c->w, (const uint8_t *)c->pixels + y * c->pitch, (size_t)c->w * 4);
+        im->w = c->w;
+        im->h = c->h;
+        queue_upload(px, size, im->buf);
+    } else {
+        free(px);
+    }
+    SDL_DestroySurface(c);
+    return im->buf ? im : NULL;
+}
+
+/* A decoded texture saved under the name a pack would give it, unless one is
+ * there already: for making packs. */
+static void dump(const psp_draw_state *st, uint64_t ck, uint32_t h, const uint32_t *px, int w, int hh) {
+    char name[25], path[1024];
+    bpr_pack_name(ck, h, name);
+    SDL_snprintf(path, sizeof path, "%s/%s.png", g_dump_dir, name);
+    if (SDL_GetPathInfo(path, NULL)) return;
+    SDL_Surface *s = SDL_CreateSurfaceFrom(w, hh, SDL_PIXELFORMAT_ABGR8888, (void *)px, st->tex_w * 4);
+    if (s) {
+        if (!SDL_SavePNG(s, path)) SDL_Log("bpr: texture dump: %s: %s", path, SDL_GetError());
+        SDL_DestroySurface(s);
+    }
+}
+
 /* The texture decoded through psp_tex_fetch, the shared decoder, into a GPU
  * buffer, one per address, format, size and palette; decoded again when its
- * bytes change, checked once a frame. May flush, so call it before writing a
- * primitive's vertices. */
-static SDL_GPUBuffer *texture(const psp_draw_state *st) {
+ * bytes change, checked once a frame. With a texture pack, the pack's image
+ * stands in when it names one. max_v: as bpr_pack_key takes it. May flush,
+ * so call it before writing a primitive's vertices. */
+static const texent *texture(const psp_draw_state *st, int max_v) {
     if (st->tex_fmt > PSP_TPSM_DXT5 || st->tex_w <= 0 || st->tex_h <= 0 || st->tex_bw <= 0 ||
         st->tex_w > 1024 || st->tex_h > 1024) return NULL;
     const int indexed = st->tex_fmt >= PSP_TPSM_T4 && st->tex_fmt <= PSP_TPSM_T32;
@@ -226,33 +297,60 @@ static SDL_GPUBuffer *texture(const psp_draw_state *st) {
         /* shortcut: half full (palette fades add an entry a frame) drops every texture; evict by age if that shows */
         flush();                        /* queued draws and uploads name these buffers */
         for (int k = 0; k < MAX_TEX; k++)
-            if (g_tex[k].buf) SDL_ReleaseGPUBuffer(g_dev, g_tex[k].buf);
+            if (g_tex[k].own) SDL_ReleaseGPUBuffer(g_dev, g_tex[k].own);     /* pack images stay */
         memset(g_tex, 0, sizeof g_tex);
         g_ntex = 0;
         i = (uint32_t)key & (MAX_TEX - 1);
     }
     texent *e = &g_tex[i];
-    if (e->buf && e->checked == g_frame) return e->buf;
+    if (e->buf && e->checked == g_frame) return e;
     const uint32_t n = tex_bytes(st);
     const uint8_t *src = psp_mem_ptr(st->tex_addr, n);
     const uint64_t h = hash_bytes(0x84222325CBF29CE4ull, src ? src : (const uint8_t *)"", src ? n : 0);
-    if (e->buf && e->hash == h) { e->checked = g_frame; return e->buf; }
-    const uint32_t size = (uint32_t)st->tex_w * (uint32_t)st->tex_h * 4;
-    if (!e->buf) {
-        const SDL_GPUBufferCreateInfo bi = { .usage = SDL_GPU_BUFFERUSAGE_GRAPHICS_STORAGE_READ, .size = size };
-        e->buf = SDL_CreateGPUBuffer(g_dev, &bi);
-        if (!e->buf) return NULL;
-        e->key = key;
-        g_ntex++;
+    if (e->buf && e->hash == h) { e->checked = g_frame; return e; }
+    e->filter = 0;
+    e->w = st->tex_w;
+    e->h = st->tex_h;
+    e->sx = e->sy = 1.0f;
+    uint64_t ck = 0;
+    uint32_t ph = 0;
+    const int keyed = (bpr_pack_active() || g_dump_dir) && bpr_pack_key(st, max_v, &ck, &ph);
+    int rw = st->tex_w, rh = st->tex_h;
+    const char *file = NULL;            /* "": the pack leaves it alone, and it isn't dumped */
+    if (keyed && bpr_pack_active()) {
+        file = bpr_pack_find(ck, ph, &e->filter, &rw, &rh);
+        const image *im = file && *file ? pack_image(file) : NULL;
+        if (im) {                       /* the image spans the rw x rh texels the key covers */
+            if (!e->key) g_ntex++;
+            e->key = key;
+            e->hash = h;
+            e->checked = g_frame;
+            e->buf = im->buf;
+            e->w = im->w;
+            e->h = im->h;
+            e->sx = (float)im->w / (float)rw;
+            e->sy = (float)im->h / (float)rh;
+            return e;                   /* shortcut: wrapping repeats the image, not rw x rh of it */
+        }
     }
+    const uint32_t size = (uint32_t)st->tex_w * (uint32_t)st->tex_h * 4;
+    if (!e->own) {
+        const SDL_GPUBufferCreateInfo bi = { .usage = SDL_GPU_BUFFERUSAGE_GRAPHICS_STORAGE_READ, .size = size };
+        e->own = SDL_CreateGPUBuffer(g_dev, &bi);
+        if (!e->own) return NULL;
+        if (!e->key) g_ntex++;
+        e->key = key;
+    }
+    e->buf = e->own;
     uint32_t *px = malloc(size);
     if (!px) return NULL;
     for (int y = 0; y < st->tex_h; y++)
         for (int x = 0; x < st->tex_w; x++) px[y * st->tex_w + x] = psp_tex_fetch(st, x, y);
-    e->hash = h;
+    if (keyed && g_dump_dir && !(file && !*file)) dump(st, ck, ph, px, rw, rh);
+    e->hash = h;                        /* only now: a failed decode is tried again */
     e->checked = g_frame;
-    queue_upload(px, size, e->buf);
-    return e->buf;
+    queue_upload(px, size, e->own);
+    return e;
 }
 
 /* ---- pipelines ----------------------------------------------------------- */
@@ -388,11 +486,16 @@ static void gpu_draw(int prim, const psp_vertex *v, int count, const psp_draw_st
     const int z = zbuf_for(have_z ? st->zaddr : 0);
     if (z < 0) return;
     if (t->dirty) snapshot(t, z);       /* before the software draws this primitive into VRAM */
-    SDL_GPUBuffer *tex = NULL;
+    const texent *te = NULL;
     if (st->tex_enable && !st->clear) {
-        tex = texture(st);
-        if (!tex) g_untextured++;
+        int max_v = 0;                  /* transformed: the pack hashes all of a 512-tall texture */
+        if (!st->xf)                    /* PPSSPP keeps through-mode V as a u16 */
+            for (int i = 0; i < count; i++)
+                if (v[i].v > (float)max_v) max_v = v[i].v < 65535.0f ? (int)v[i].v : 65535;
+        te = texture(st, max_v);
+        if (!te) g_untextured++;
     }
+    SDL_GPUBuffer *tex = te ? te->buf : NULL;
 
     draw_rec d = { .t = g_cur, .z = z, .tex = tex,
                    .sc = { x0 * g_scale, y0 * g_scale, (x1 - x0 + 1) * g_scale, (y1 - y0 + 1) * g_scale },
@@ -414,6 +517,7 @@ static void gpu_draw(int prim, const psp_vertex *v, int count, const psp_draw_st
             if (st->tex_double) fl |= F_TDOUBLE;
             if (st->tex_clamp_u) fl |= F_CLAMPU;
             if (st->tex_clamp_v) fl |= F_CLAMPV;
+            if (te->filter) fl |= te->filter == 1 ? F_NEAREST : F_LINEAR;
         }
         if (st->atest) fl |= F_ATEST;
         if (st->fog && st->xf) fl |= F_FOG;
@@ -457,8 +561,10 @@ static void gpu_draw(int prim, const psp_vertex *v, int count, const psp_draw_st
     d.u.u0[1] = st->tex_env;
     d.u.u0[2] = st->fog_color;
     d.u.u0[3] = (uint32_t)t->fmt;
-    d.u.u1[0] = (uint32_t)st->tex_w;
-    d.u.u1[1] = (uint32_t)st->tex_h;
+    d.u.u1[0] = (uint32_t)(te ? te->w : st->tex_w);
+    d.u.u1[1] = (uint32_t)(te ? te->h : st->tex_h);
+    d.u.u3[0] = te ? te->sx : 1.0f;
+    d.u.u3[1] = te ? te->sy : 1.0f;
     d.u.u1[2] = (uint32_t)(st->atest_func & 7) | (uint32_t)(st->atest_ref & 0xFF) << 8 |
                 (uint32_t)(st->atest_mask & 0xFF) << 16;
     d.u.u1[3] = st->blend_sfix;
@@ -721,6 +827,16 @@ static int bpr_init(int width, int height) {
             SDL_GPUTextureSupportsSampleCount(g_dev, g_zfmt, g_samples)) break;
     }
     if (g_msaa == 1) g_samples = SDL_GPU_SAMPLECOUNT_1;
+    if (g_pack_dir && SDL_GetPathInfo(g_pack_dir, NULL)) {     /* no folder: no pack, nothing said */
+        int n = 0;
+        char **files = SDL_GlobDirectory(g_pack_dir, "*", 0, &n);
+        const char *err = NULL;
+        if (bpr_pack_open(g_pack_dir, (const char *const *)files, files ? n : 0, &err) == 0)
+            SDL_Log("bpr: texture pack %s", g_pack_dir);
+        else
+            SDL_Log("bpr: texture pack %s not used: %s", g_pack_dir, err);
+        SDL_free(files);
+    }
     g_check = SDL_getenv("BPR_CHECK") != NULL;
     SDL_Log("bpr: GPU backend on %s, %dx, MSAA %dx%s%s", SDL_GetGPUDeviceDriver(g_dev), g_scale, g_msaa,
             g_full ? ", full colour" : "", g_check ? ", checked against software" : "");

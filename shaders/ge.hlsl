@@ -41,6 +41,7 @@ VSOut vs_main(VSIn i) {
     uint4 u1;       // texture width, height, alpha test (func | ref << 8 | mask << 16), fixed source colour
     int4  dith[4];  // the dither matrix, row by row
     uint4 u2;       // MINZ, MAXZ, the target's scale
+    float4 u3;      // u and v scale: a pack's image over the texture's texels
 };
 
 #define F_CLEAR     (1u << 0)
@@ -60,14 +61,16 @@ VSOut vs_main(VSIn i) {
 #define F_DNEG      (1u << 19)   // dither subtracted: the source term of a reverse subtract
 #define F_REST      (1u << 20)   // the second pass: how far the dithered source term went below 0
 #define F_COPY      (1u << 21)   // guest VRAM drawn over the target as it is, alpha included
+#define F_NEAREST   (1u << 22)   // a texture pack's [filtering] says nearest...
+#define F_LINEAR    (1u << 23)   // ...or linear
 
 int4 unpack(uint c) { return int4(c & 255u, (c >> 8) & 255u, (c >> 16) & 255u, c >> 24); }
 int mul8(int a, int b) { return (a * b + 127) / 255; }
 
 int4 texel(int x, int y) {
     int w = (int)u1.x, h = (int)u1.y;
-    x = (u0.x & F_CLAMPU) ? clamp(x, 0, w - 1) : (x & (w - 1));
-    y = (u0.x & F_CLAMPV) ? clamp(y, 0, h - 1) : (y & (h - 1));
+    x = (u0.x & F_CLAMPU) ? clamp(x, 0, w - 1) : ((x % w) + w) % w;     // a pack's image needn't be a power of two
+    y = (u0.x & F_CLAMPV) ? clamp(y, 0, h - 1) : ((y % h) + h) % h;
     return unpack(T[y * w + x]);
 }
 
@@ -166,11 +169,12 @@ float4 ps_main(VSOut i) : SV_Target0 {
         if (fl & F_TEX) {
             // Interpolation lands a hair either side of a 1/16 texel step the
             // software hits exactly (1:1 sprites and UI); that close, take the step.
-            float2 uv = i.uv, g = round(uv * 16.0) / 16.0;
+            float2 uv = i.uv * u3.xy, g = round(uv * 16.0) / 16.0;
             if (abs(uv.x - g.x) < 1.0 / 1024.0) uv.x = g.x;
             if (abs(uv.y - g.y) < 1.0 / 1024.0) uv.y = g.y;
             int4 t;
-            if (i.lin != 0.0) t = bilinear(uv);
+            const bool lin = (fl & F_LINEAR) != 0 || ((fl & F_NEAREST) == 0 && i.lin != 0.0);
+            if (lin) t = bilinear(uv);
             else t = texel((int)floor(uv.x), (int)floor(uv.y));
             c = combine(t, c);
         }
