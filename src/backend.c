@@ -176,6 +176,7 @@ typedef struct {
     int t;                          /* the target shown */
     uint64_t at;                    /* when, SDL_GetTicksNS */
     int ok;                         /* complete, and nothing it names released */
+    int whole;                      /* it starts by covering all of t (covers()) */
     int moving;                     /* the camera hook saw a move: its state is in cam */
     unsigned char cam[BPR_CAMERA_STATE];
 } frame_rec;
@@ -185,6 +186,11 @@ static frame_rec g_shown[2];                    /* the last two shown, [1] the n
 static double g_period = 1.0 / 60.0;            /* seconds between them, smoothed: under g_mu */
 static SDL_Mutex *g_mu;                         /* g_shown, the redraw, releasing what frames name */
 static SDL_Mutex *g_pipe_mu;                    /* the pipeline cache */
+static uint32_t g_cuts, g_part, g_renewed;     /* frames kept, how many repaint only part, buffers renewed */
+/* Buffers kept frames may still name, and the cut they were replaced at (renew()). Game thread. */
+typedef struct { SDL_GPUBuffer *buf; uint32_t cut; } retired;
+static retired *g_ret;
+static int g_nret, g_cret;
 
 /* p with room for `need` elements of `size` (capacity *cap), or NULL. */
 static void *grow(void *p, int *cap, int need, size_t size) {
@@ -232,6 +238,30 @@ static int drawn_into(int t) {
     return 0;
 }
 
+/* Whether frame f starts by covering all of target t with colour: its first
+ * primitives there are clears or VRAM snapshots, sprites that together span
+ * the 480 columns a picture shows. A redraw starts from black, so a frame that
+ * repaints only part of its buffer is shown as the game drew it rather than
+ * drawn again. */
+static int covers(const frame_rec *f, int t) {
+    unsigned char col[480] = { 0 };
+    for (int i = 0; i < f->np; i++) {
+        const rec_prim *r = &f->p[i];
+        if (r->d.t != t) continue;
+        if (r->prim != PSP_PRIM_SPRITES || !(r->d.u.u0[0] & (F_CLEAR | F_COPY)) || ((r->d.pipe >> 12) & 7) != 7 ||
+            r->d.sc.x > 0 || r->d.sc.y > 0 || r->d.sc.w < 480 * g_scale || r->d.sc.h < TH * g_scale) break;
+        const psp_vertex *v = f->v + r->first;
+        for (int k = 0; k + 1 < r->count; k += 2) {
+            if (SDL_min(v[k].y, v[k + 1].y) > 0 || SDL_max(v[k].y, v[k + 1].y) < TH * 16) continue;
+            /* Columns whose centre, 16 * x + 8, lies within the corners: what sprite() in prims.c draws. */
+            const int x0 = SDL_max((SDL_min(v[k].x, v[k + 1].x) + 7) / 16, 0);
+            const int x1 = SDL_min((SDL_max(v[k].x, v[k + 1].x) + 8) / 16, 480);
+            for (int x = x0; x < x1; x++) col[x] = 1;
+        }
+    }
+    return memchr(col, 0, sizeof col) == NULL;
+}
+
 /* The game showed target t: the frame drawn since becomes the newest kept
  * one, paired with the one before, and the older one's memory takes the next.
  * A present with nothing new drawn into t (a game showing a buffer again)
@@ -256,7 +286,10 @@ static int cut(int t) {
         if (a->ok) bpr_pair(a->key, a->np, f->key, f->np, f->pair);
         else for (int i = 0; i < f->np; i++) f->pair[i] = -1;
         f->moving = g_cam_capture && g_cam_capture(f->cam);
+        f->whole = covers(f, t);
+        g_part += !f->whole;
     }
+    g_cuts++;
     SDL_LockMutex(g_mu);
     const double dt = (double)(f->at - g_shown[1].at) / 1e9;
     if (g_shown[1].at && dt > 0.004 && dt < 0.1) g_period += (dt - g_period) * 0.1;
@@ -267,7 +300,34 @@ static int cut(int t) {
     *f = old;
     f->np = f->nv = f->nxf = 0;
     f->ok = 1;
+    /* No kept frame names a buffer replaced three cuts ago: the frame being
+     * drawn then is older than both shown now. A GPU still reading one is
+     * waited for by SDL. */
+    int n = 0;
+    for (int i = 0; i < g_nret; i++)
+        if (g_cuts - g_ret[i].cut >= 3) SDL_ReleaseGPUBuffer(g_dev, g_ret[i].buf);
+        else g_ret[n++] = g_ret[i];
+    g_nret = n;
     return 1;
+}
+
+/* A storage buffer about to be written again (decoded texels, a VRAM
+ * snapshot). With smoothing, a kept frame drawn again after the game moved on
+ * must still see what it was drawn with, so the new contents go into a new
+ * buffer and the old one is released by cut(). Without, old is written in place. */
+static SDL_GPUBuffer *renew(SDL_GPUBuffer *old, uint32_t size) {
+    if (!g_smooth || !old) return old;
+    const SDL_GPUBufferCreateInfo bi = { .usage = SDL_GPU_BUFFERUSAGE_GRAPHICS_STORAGE_READ, .size = size };
+    SDL_GPUBuffer *b = SDL_CreateGPUBuffer(g_dev, &bi);
+    retired *r = b ? grow(g_ret, &g_cret, g_nret + 1, sizeof *g_ret) : NULL;
+    if (!r) {                           /* out of memory: in place, as without smoothing */
+        if (b) SDL_ReleaseGPUBuffer(g_dev, b);
+        return old;
+    }
+    g_ret = r;
+    g_ret[g_nret++] = (retired){ old, g_cuts };
+    g_renewed++;
+    return b;
 }
 
 /* ---- render targets ------------------------------------------------------ */
@@ -327,6 +387,7 @@ static void snapshot(target *t, int z) {
         }
     }
     t->dirty = 0;
+    t->snap = renew(t->snap, TW * TH * 4);
     queue_upload(px, TW * TH * 4, t->snap);
     psp_vertex c[2];
     memset(c, 0, sizeof c);
@@ -485,6 +546,8 @@ static const texent *texture(const psp_draw_state *st, int max_v) {
         if (!e->own) return NULL;
         if (!e->key) g_ntex++;
         e->key = key;
+    } else {
+        e->own = renew(e->own, size);   /* the same key: the same size */
     }
     e->buf = e->own;
     uint32_t *px = malloc(size);
@@ -886,7 +949,7 @@ static int g_cam_hits, g_cam_prims;     /* the last redraw: transformed primitiv
  * t of the way (b one frame late). 2D is drawn as in b during a camera move.
  * Returns 0 when there is nothing to draw. Call with g_mu held. */
 static int redraw(const frame_rec *b, const frame_rec *a, int mode, float t) {
-    if (!b->ok || !b->np) return 0;
+    if (!b->ok || !b->whole || !b->np) return 0;
     /* Made on first use, each one again until it exists: draw_all needs all of them. */
     if (!g_rt.tex)
         g_rt.tex = make_texture(SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM,
@@ -1323,6 +1386,9 @@ void bpr_backend_report(void) {
     fprintf(stderr, "bpr: %d targets, %d pipelines; not drawn: %llu primitives (too many vertices), %llu textures; "
             "%llu blends approximated\n", g_nt, g_npipes, (unsigned long long)g_skipped,
             (unsigned long long)g_untextured, (unsigned long long)g_inexact);
+    if (g_smooth)
+        fprintf(stderr, "bpr: frames in between: %u frames kept, %u of them repaint only part (shown as drawn); "
+                "%u buffers renewed\n", g_cuts, g_part, g_renewed);
 }
 
 const psp_render_backend bpr_backend = {

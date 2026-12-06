@@ -97,6 +97,13 @@ The window then presents at every refresh and draws the newest frame again for t
   matrix that moves more than 2000 units or turns more than 0.75 between frames counts as a cut
   and is not blended.
 
+A redraw starts from black, so only a frame that begins by covering the 480 columns shown (clear
+sprites, or VRAM the CPU wrote) is drawn again; a frame that repaints only part of its buffer is
+shown as the game drew it. A kept frame must still see the textures it was drawn with, so while
+smoothing is on, texels that change (and VRAM snapshots) go into a new GPU buffer, and the old
+one is released three kept frames later, when no kept frame can name it. `bpr_backend_report`
+counts both.
+
 Fog is computed again for a primitive drawn through other matrices (psprecomp's `psp_xform`
 carries FOG1 and FOG2). To check it headless, `BPR_REDRAW_CHECK=1` (which turns smoothing on)
 draws each shown frame again as it was and compares it with the game's picture, which should
