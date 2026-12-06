@@ -41,14 +41,16 @@
 #define PIECE       ((MAX_VERTS - 6) / 36 * 6)  /* input vertices whose triangles fit a batch: longer primitives are split */
 
 /* shaders/ge.hlsl's cbuffer U, and its flag bits. */
-typedef struct { uint32_t u0[4], u1[4]; int32_t dith[16]; uint32_t u2[4]; float u3[4]; uint32_t u4[4]; } frag_u;
+typedef struct { uint32_t u0[4], u1[4]; int32_t dith[16]; uint32_t u2[4]; float u3[4]; uint32_t u4[4], u5[4]; } frag_u;
 enum {
     F_CLEAR = 1u << 0, F_TEX = 1u << 1, F_TFUNC = 2, F_TALPHA = 1u << 5, F_TDOUBLE = 1u << 6,
     F_CLAMPU = 1u << 7, F_CLAMPV = 1u << 8, F_ATEST = 1u << 9, F_FOG = 1u << 10, F_DITHER = 1u << 11,
     F_ZRANGE = 1u << 12, F_PREMUL = 1u << 13, F_SRC = 14, F_QUANT = 1u << 18, F_DNEG = 1u << 19,
     F_REST = 1u << 20, F_COPY = 1u << 21, F_NEAREST = 1u << 22, F_LINEAR = 1u << 23, F_VIDEO = 1u << 24,
-    F_CTEST = 1u << 25, F_MIPS = 1u << 26, F_ADOUBLE = 1u << 27
+    F_CTEST = 1u << 25, F_MIPS = 1u << 26, F_ADOUBLE = 1u << 27, F_DREAD = 1u << 28, F_SFAIL = 1u << 29,
+    F_SZFAIL = 1u << 30
 };
+#define F_STEST 0x80000000u         /* past an enum's int */
 
 /* tex: the picture, scale x the PSP's size; ms: what is drawn into with MSAA
  * (resolved into tex); snap: guest VRAM decoded, for snapshot(). */
@@ -96,6 +98,11 @@ typedef struct {
     SDL_GPUBuffer *tex;
     SDL_Rect sc;
     SDL_FColor bc;
+    /* F_DREAD: pa, pc the pipelines of its passes for the pixels the stencil test fails and
+     * for those depth fails (0: none); copy: the target's pixels in box go to the shader first. */
+    uint32_t pa, pc;
+    int copy;
+    SDL_Rect box;
 } draw_rec;
 /* Data for the next flush's copy pass: decoded texels or a VRAM snapshot, to a buffer. */
 typedef struct { void *data; uint32_t size; SDL_GPUBuffer *buf; } upload;
@@ -104,6 +111,8 @@ static SDL_GPUDevice *g_dev;
 static SDL_GPUShader *g_vs, *g_ps, *g_pz, *g_pm;   /* g_pz: VRAM depth over a depth buffer; g_pm: g_ps for MSAA */
 static SDL_GPUTextureFormat g_zfmt;
 static SDL_GPUBuffer *g_dummy;
+static SDL_GPUTexture *g_dtex, *g_rdtex;   /* what F_DREAD draws read: the game's, and a redrawn frame's */
+static SDL_GPUSampler *g_dsamp;
 static target g_t[MAX_TARGETS];
 static int g_nt, g_cur = -1;
 static zbuf g_z[MAX_ZBUFS];
@@ -146,7 +155,7 @@ static int g_check;
  * when something reads it (vram_sync). */
 static int g_sw;
 static int g_one;                       /* the software draws this primitive (software_one) */
-static uint64_t g_inexact, g_untextured, g_soft, g_syncs;
+static uint64_t g_inexact, g_untextured, g_soft, g_syncs, g_dreads;
 
 SDL_GPUTexture *bpr_backend_picture(int *scale) {
     SDL_GPUTexture *t = (SDL_GPUTexture *)SDL_GetAtomicPointer(&g_picture);
@@ -425,7 +434,7 @@ static void queue_upload(void *data, uint32_t size, SDL_GPUBuffer *buf) {
     g_up[g_nup++] = (upload){ data, size, buf };
 }
 
-static void push(batch *b, const draw_rec *proto, uint32_t rest, int n);
+static void push(batch *b, void (*full)(void), const draw_rec *proto, uint32_t rest, int n);
 
 /* Guest VRAM as it is now, drawn over the whole target (scaled, nearest):
  * before the GPU draws into a buffer for the first time, and after the CPU
@@ -478,7 +487,7 @@ static void snapshot(target *t, int z) {
     d.u.u1[0] = TW;
     d.u.u1[1] = (uint32_t)t->h;
     record(&d, 0, PSP_PRIM_SPRITES, c, 2, &st);
-    push(&g_b, &d, 0, bpr_triangles(PSP_PRIM_SPRITES, c, 2, &st, TW, TH, g_b.v + g_b.nv, &skipped));
+    push(&g_b, NULL, &d, 0, bpr_triangles(PSP_PRIM_SPRITES, c, 2, &st, TW, TH, g_b.v + g_b.nv, &skipped));
 }
 
 /* The guest's depth buffer over the GPU's, as snapshot() does colour: a
@@ -516,7 +525,7 @@ static void zsnapshot(target *t, int z) {
                    .pipe = 1u << 22 | 1u << 16 | (uint32_t)SDL_GPU_COMPAREOP_ALWAYS << 17 | 1u << 21 };
     d.u.u1[0] = TW;
     record(&d, 0, PSP_PRIM_SPRITES, c, 2, &st);
-    push(&g_b, &d, 0, bpr_triangles(PSP_PRIM_SPRITES, c, 2, &st, TW, TH, g_b.v + g_b.nv, &skipped));
+    push(&g_b, NULL, &d, 0, bpr_triangles(PSP_PRIM_SPRITES, c, 2, &st, TW, TH, g_b.v + g_b.nv, &skipped));
 }
 
 /* ---- textures ------------------------------------------------------------ */
@@ -940,7 +949,7 @@ static int fixed_factor(uint32_t fix, SDL_GPUBlendFactor *f, SDL_FColor *bc, int
  * the other colour: the destination for a source factor, the source for a
  * destination factor. The doubled source alphas (6, 7) read the shader's
  * alpha, which F_ADOUBLE doubles; the doubled destination alphas (8, 9) are
- * drawn in software (gpu_draw). */
+ * the shader's (F_DREAD, gpu_draw). */
 static SDL_GPUBlendFactor ge_factor(int code, int is_src) {
     switch (code) {
     case 0:  return is_src ? SDL_GPU_BLENDFACTOR_DST_COLOR : SDL_GPU_BLENDFACTOR_SRC_COLOR;
@@ -967,11 +976,107 @@ static const SDL_GPUCompareOp ZFUNC[8] = {
 
 /* ---- drawing ------------------------------------------------------------- */
 
+/* A triangle's corners, x / w and y / w: the target's pixels up to scale and offset. */
+static void tri_xy(const bpr_vert *v, double p[6]) {
+    for (int k = 0; k < 3; k++) {
+        p[2 * k] = (double)v[k].pos[0] / v[k].pos[3];
+        p[2 * k + 1] = (double)v[k].pos[1] / v[k].pos[3];
+    }
+}
+
+/* Whether triangles a and b share pixels: no axis, x, y or an edge's normal,
+ * separates them. Touching isn't sharing: the GPU's fill rule gives the pixels
+ * on a line both reach to one side. */
+static int tris_overlap(const double a[6], const double b[6]) {
+    for (int axis = 0; axis < 8; axis++) {
+        double nx = axis == 0, ny = axis == 1;
+        if (axis >= 2) {
+            const double *p = axis < 5 ? a : b;
+            const int e = (axis - 2) % 3, f = (e + 1) % 3;
+            nx = p[2 * e + 1] - p[2 * f + 1];
+            ny = p[2 * f] - p[2 * e];
+            if (nx == 0 && ny == 0) continue;
+        }
+        double a0 = 1e300, a1 = -1e300, b0 = 1e300, b1 = -1e300;
+        for (int k = 0; k < 3; k++) {
+            const double pa = a[2 * k] * nx + a[2 * k + 1] * ny, pb = b[2 * k] * nx + b[2 * k + 1] * ny;
+            a0 = SDL_min(a0, pa); a1 = SDL_max(a1, pa);
+            b0 = SDL_min(b0, pb); b1 = SDL_max(b1, pb);
+        }
+        if (a1 <= b0 || b1 <= a0) return 0;
+    }
+    return 1;
+}
+
+/* One run of an F_DREAD draw: triangles first..first + count, corners in xy: its
+ * stencil passes, then the draw, the first copying the box they cover. */
+static void add_run(batch *b, const draw_rec *proto, int first, int count, const double (*xy)[6], int n) {
+    double x0 = 1e300, y0 = 1e300, x1 = -1e300, y1 = -1e300;
+    for (int i = 0; i < n; i++)
+        for (int k = 0; k < 3; k++) {
+            x0 = SDL_min(x0, xy[i][2 * k]); x1 = SDL_max(x1, xy[i][2 * k]);
+            y0 = SDL_min(y0, xy[i][2 * k + 1]); y1 = SDL_max(y1, xy[i][2 * k + 1]);
+        }
+    const double w = TW * g_scale * 0.5, h = TH * g_scale * 0.5;     /* x / w and y / w to pixels, a pixel's margin */
+    const SDL_Rect *sc = &proto->sc;
+    const int bx0 = (int)SDL_max(SDL_floor((x0 + 1) * w) - 1, (double)sc->x), bx1 = (int)SDL_min(SDL_ceil((x1 + 1) * w) + 1, (double)(sc->x + sc->w));
+    const int by0 = (int)SDL_max(SDL_floor((1 - y1) * h) - 1, (double)sc->y), by1 = (int)SDL_min(SDL_ceil((1 - y0) * h) + 1, (double)(sc->y + sc->h));
+    if (bx1 <= bx0 || by1 <= by0) return;     /* outside the scissor */
+    draw_rec d = *proto;
+    d.first = first;
+    d.count = count;
+    d.copy = 1;
+    d.box = (SDL_Rect){ bx0, by0, bx1 - bx0, by1 - by0 };
+    if (proto->pa) { draw_rec r = d; r.pipe = proto->pa; r.u.u0[0] |= F_SFAIL; b->d[b->nd++] = r; d.copy = 0; }
+    if (proto->pc) { draw_rec r = d; r.pipe = proto->pc; r.u.u0[0] |= F_SZFAIL; b->d[b->nd++] = r; d.copy = 0; }
+    b->d[b->nd++] = d;
+    if (b == &g_b) g_dreads++;
+}
+
+#define RUN_MAX 64      /* triangles in one run of an F_DREAD draw */
+
+/* An F_DREAD draw reads the target as the draws before left it (draw_all copies
+ * it), as each of the software's pixels sees the last: its triangles go in runs
+ * that don't overlap themselves, each reading what the runs before drew. */
+static void push_dread(batch *b, void (*full)(void), const draw_rec *proto, int n) {
+    double xy[RUN_MAX][6];
+    int g0 = b->nv, end = b->nv + n, nrun = 0;
+    for (int k = g0; ; k += 3) {
+        double p[6];
+        int close = k >= end || nrun == RUN_MAX;
+        if (!close) {
+            tri_xy(&b->v[k], p);
+            for (int j = 0; j < nrun && !close; j++) close = tris_overlap(xy[j], p);
+        }
+        if (close && nrun) {
+            if (b->nd + 3 > MAX_DRAWS) {    /* the runs so far go now; the rest move to the front */
+                b->nv = g0;
+                full();
+                memmove(b->v, b->v + g0, (size_t)(end - g0) * sizeof *b->v);
+                k -= g0;
+                end -= g0;
+                g0 = 0;
+            }
+            add_run(b, proto, g0, k - g0, (const double (*)[6])xy, nrun);
+            g0 = k;
+            nrun = 0;
+        }
+        if (k >= end) break;
+        memcpy(xy[nrun++], p, sizeof p);
+    }
+    b->nv = end;
+}
+
 /* The n vertices just written at b->v + b->nv, as a draw with proto's state:
  * joined to the last draw when that has the same, or followed by a second
- * pass with pipeline `rest` (not 0). */
-static void push(batch *b, const draw_rec *proto, uint32_t rest, int n) {
+ * pass with pipeline `rest` (not 0). `full` sends b, should an F_DREAD draw's
+ * runs fill it. */
+static void push(batch *b, void (*full)(void), const draw_rec *proto, uint32_t rest, int n) {
     if (!n) return;
+    if (proto->u.u0[0] & F_DREAD) {
+        push_dread(b, full, proto, n);
+        return;
+    }
     draw_rec d = *proto;
     d.first = b->nv;
     d.count = n;
@@ -1009,9 +1114,9 @@ typedef struct {
 static void emit_piece(void *ctx, const psp_vertex *v, int count) {
     const emit_ctx *e = ctx;
     batch *b = e->b;
-    if (b->nv + BPR_TRIS_MAX(count) > MAX_VERTS || b->nd + 2 > MAX_DRAWS) e->full();
+    if (b->nv + BPR_TRIS_MAX(count) > MAX_VERTS || b->nd + 3 > MAX_DRAWS) e->full();
     int skipped = 0;
-    push(b, e->d, e->rest, bpr_triangles(e->prim, v, count, e->st, TW, TH, b->v + b->nv, &skipped));
+    push(b, e->full, e->d, e->rest, bpr_triangles(e->prim, v, count, e->st, TW, TH, b->v + b->nv, &skipped));
 }
 
 static void emit(batch *b, void (*full)(void), const draw_rec *d, uint32_t rest, int prim, const psp_vertex *v,
@@ -1028,9 +1133,9 @@ static void emit(batch *b, void (*full)(void), const draw_rec *d, uint32_t rest,
     }
     const int pts = prim == PSP_PRIM_POINTS;
     for (int i = 0; pts ? i < count : i + 1 < count; i += prim == PSP_PRIM_LINES ? 2 : 1) {
-        if (b->nv + BPR_LINE_MAX > MAX_VERTS || b->nd + 2 > MAX_DRAWS) full();
+        if (b->nv + BPR_LINE_MAX > MAX_VERTS || b->nd + 3 > MAX_DRAWS) full();
         /* Drawn larger, a line is one straight quad rather than PSP-sized steps. */
-        push(b, d, rest, pts ? bpr_line(&v[i], NULL, st, TW, TH, b->v + b->nv)
+        push(b, full, d, rest, pts ? bpr_line(&v[i], NULL, st, TW, TH, b->v + b->nv)
                        : g_scale > 1 ? bpr_line_smooth(&v[i], &v[i + 1], st, TW, TH, b->v + b->nv)
                        : bpr_line(&v[i], &v[i + 1], st, TW, TH, b->v + b->nv));
     }
@@ -1091,25 +1196,30 @@ static void gpu_draw(int prim, const psp_vertex *v, int count, const psp_draw_st
     }
     /* A texture read from a framebuffer the GPU drew: VRAM gets its picture first, before texture() decodes it. */
     if (st->tex_enable && !st->clear) vram_read(st->tex_addr, (uint32_t)st->tex_bw * (uint32_t)st->tex_h * 4u);
-    int soft = keep == ~0u;             /* a write mask keeping part of a channel */
+    /* What the fixed function can't draw reads the target in the shader (F_DREAD); with MSAA
+     * the software draws it, as a copy would need its samples merged. */
+    const int ms = g_samples > 1;
+    int soft = 0, dread = keep == ~0u;  /* a write mask keeping part of a channel */
     if (!st->clear) {
-        soft |= st->stest || (st->logic && st->logic_op != 3);
+        dread |= st->stest || (st->logic && st->logic_op != 3);
         /* 2 * Ad or 1 - 2 * Ad: no GPU factor, and the target's alpha can't be doubled in place
          * (565 has none: no_dst_alpha). */
-        soft |= st->blend && st->blend_op <= 2 && g_t[g_cur].fmt != 0 &&
-                (st->blend_src == 8 || st->blend_src == 9 || st->blend_dst == 8 || st->blend_dst == 9);
+        dread |= st->blend && st->blend_op <= 2 && g_t[g_cur].fmt != 0 &&
+                 (st->blend_src == 8 || st->blend_src == 9 || st->blend_dst == 8 || st->blend_dst == 9);
         if (st->tex_enable) {
             soft |= st->tex_level_mode == 2 || gpu_levels(st) < 0;  /* slope mode: a level per pixel */
             for (int i = 0; st->tex_proj && i < count; i++) soft |= !(v[i].q > 0.0f);   /* q > 0: prims.c's w / q */
         }
     }
+    if (ms) { soft |= dread; dread = 0; }
     if (soft) {
         software_one(v, count, st, x0, y0, x1, y1);    /* bpr_draw then draws it, into VRAM made current */
         return;
     }
     /* Before this primitive and its snapshots go in; a frame that begins with a clear over
-     * all of it needs none. */
-    if (!(st->clear && prim == PSP_PRIM_SPRITES && x0 == 0 && y0 == 0 && x1 >= 479 && y1 >= SH - 1)) take_base(g_cur);
+     * all of it needs none (one keeping bits reads what was there). */
+    if (!(st->clear && !dread && prim == PSP_PRIM_SPRITES && x0 == 0 && y0 == 0 && x1 >= 479 && y1 >= SH - 1))
+        take_base(g_cur);
     if (g_b.nv + room + 12 > MAX_VERTS || g_b.nd + 4 > MAX_DRAWS) flush();    /* + colour and depth snapshots */
 
     /* What may flush comes first, before this primitive's vertices go in. */
@@ -1193,19 +1303,37 @@ static void gpu_draw(int prim, const psp_vertex *v, int count, const psp_draw_st
              * factor made in the shader reads none, and min and max read neither). */
             if (dc == 6 || dc == 7 || (!(fl & F_PREMUL) && (s == 6 || s == 7))) fl |= F_ADOUBLE;
             if (t->fmt == 0) { sf = no_dst_alpha(sf); df = no_dst_alpha(df); }
-            if (!exact && op != 3 && op != 4) g_inexact++;      /* min and max read no factor */
+            /* Where the fixed function's sum isn't the software's, the shader blends: absolute
+             * difference, two fixed colours, a 16-bit target (each blend cut to its bits before
+             * the next reads it), dither the source term can't carry, and two terms the GPU
+             * rounds once together where the software rounds each (mul8). */
+            const int rounded = (!(fl & F_PREMUL) && sf != SDL_GPU_BLENDFACTOR_ONE && sf != SDL_GPU_BLENDFACTOR_ZERO) +
+                                (df != SDL_GPU_BLENDFACTOR_ONE && df != SDL_GPU_BLENDFACTOR_ZERO);
+            if (!exact && op != 3 && op != 4) {     /* min and max read no factor */
+                if (ms) g_inexact++;
+                else dread = 1;
+            }
+            if (!ms && ((t->fmt != 3 && !g_full) || (st->dither && !g_full && !(fl & F_PREMUL)) ||
+                        (op <= 2 && rounded == 2)))
+                dread = 1;
             key |= 1u | (uint32_t)sf << 1 | (uint32_t)df << 5 | (uint32_t)OP[op < 5 ? op : 4] << 9;
         }
+    }
+    if (dread) {
+        /* The shader does all the software's fragment() does after the depth test, the
+         * target read (dread()), and writes all four channels as they come out. */
+        fl = (fl & ~(F_PREMUL | 15u << F_SRC | F_ADOUBLE)) | F_DREAD | (st->stest && !st->clear ? F_STEST : 0u);
+        key = (key & 0x3Fu << 16) | 15u << 12;
     }
     /* Dither is added after the blend. With the source term made in the
      * shader and an add or subtract, adding it to that term is the same sum
      * (reverse subtract takes it negated; a term below 0 gets a second pass,
      * below). Other blends go without. */
-    key &= ~(keep << 12);               /* channels the write mask keeps whole */
-    if (st->dither && !g_full && (!blend || (fl & F_PREMUL)))
-        fl |= F_DITHER | (blend && st->blend_op == 2 ? F_DNEG : 0u);
+    if (!dread) key &= ~(keep << 12);   /* channels the write mask keeps whole */
+    if (st->dither && !g_full && (dread || !blend || (fl & F_PREMUL)))
+        fl |= F_DITHER | (blend && !dread && st->blend_op == 2 ? F_DNEG : 0u);
     if (st->xf) fl |= F_ZRANGE;
-    if (t->fmt != 3 && !blend && !g_full) fl |= F_QUANT;     /* full colour keeps 8 bits a channel */
+    if (t->fmt != 3 && (dread || !blend) && !g_full) fl |= F_QUANT;     /* full colour keeps 8 bits a channel */
     d.pipe = key;
     d.u.u0[0] = fl;
     d.u.u0[1] = st->tex_env;
@@ -1223,12 +1351,35 @@ static void gpu_draw(int prim, const psp_vertex *v, int count, const psp_draw_st
     d.u.u2[0] = (uint32_t)st->minz;
     d.u.u2[1] = (uint32_t)st->maxz;
     d.u.u2[2] = (uint32_t)g_scale;      /* the dither matrix steps by PSP pixels */
+    if (dread) {
+        if (blend)
+            d.u.u5[0] = (uint32_t)(st->blend_src & 15) | (uint32_t)(st->blend_dst & 15) << 4 |
+                        (uint32_t)(st->blend_op & 7) << 8 | 1u << 11;
+        if (st->logic && st->logic_op != 3 && !st->clear) d.u.u5[0] |= (uint32_t)(st->logic_op & 15) << 12 | 1u << 16;
+        d.u.u5[1] = (uint32_t)(st->stest_func & 7) | (uint32_t)(st->sop_fail & 7) << 3 | (uint32_t)(st->sop_zfail & 7) << 6 |
+                    (uint32_t)(st->sop_zpass & 7) << 9 | (uint32_t)(st->stest_ref & 0xFF) << 16 |
+                    (uint32_t)(st->stest_mask & 0xFF) << 24;
+        /* The bits a pixel keeps: the write mask's, and what the draw doesn't write (the
+         * stencil byte without the stencil test; a clear's channels it doesn't name). */
+        d.u.u5[2] = st->write_mask | (st->clear ? (st->clear_color ? 0u : 0xFFFFFFu) | (st->clear_alpha && t->fmt ? 0u : 0xFF000000u)
+                                                : (st->stest ? 0u : 0xFF000000u));
+        d.u.u5[3] = st->blend_dfix;
+        /* The passes before the draw for pixels the stencil test fails and those depth fails,
+         * when their stencil operation changes something (1-5; 565 keeps no stencil). */
+        if ((fl & F_STEST) && t->fmt != 0) {
+            static const int NEG[8] = { 1, 0, 3, 2, 7, 6, 5, 4 };
+            const int fop = st->sop_fail & 7, zop = st->sop_zfail & 7;
+            if (st->stest_func != 1 && fop >= 1 && fop <= 5) d.pa = key & ~(0x3Fu << 16);
+            if (((key >> 16) & 1) && st->zfunc != 1 && zop >= 1 && zop <= 5)
+                d.pc = (key & ~(0x3Fu << 16)) | 1u << 16 | (uint32_t)ZFUNC[NEG[st->zfunc & 7]] << 17;
+        }
+    }
 
     /* A dithered source term below 0 would take the destination down with
      * it; a colour target can't hold that, so a second pass over the same
      * triangles takes off what the first one dropped. */
     uint32_t rest = 0;
-    if ((fl & F_DITHER) && blend && (st->blend_op == 0 || st->blend_op == 2)) {
+    if ((fl & F_DITHER) && blend && !dread && (st->blend_op == 0 || st->blend_op == 2)) {
         uint32_t zk = key & (1u << 16 | 15u << 17);
         if ((key >> 21) & 1) zk = 1u << 16 | (uint32_t)SDL_GPU_COMPAREOP_EQUAL << 17;   /* the first pass's own depth */
         rest = 1u | (uint32_t)SDL_GPU_BLENDFACTOR_ONE << 1 | (uint32_t)SDL_GPU_BLENDFACTOR_ONE << 5 |
@@ -1278,11 +1429,29 @@ static void upload_all(SDL_GPUCommandBuffer *cmd, batch *b, const upload *up, in
     }
 }
 
+/* t's pixels in box copied into dst, for the F_DREAD draws after to read. */
+static void copy_dst(SDL_GPUCommandBuffer *cmd, target *t, SDL_Rect box, SDL_GPUTexture *dst) {
+    if (t->fresh) {                     /* cleared first, as the next pass would */
+        const SDL_GPUColorTargetInfo ci = { .texture = t->tex, .load_op = SDL_GPU_LOADOP_CLEAR,
+                                            .store_op = SDL_GPU_STOREOP_STORE };
+        SDL_EndGPURenderPass(SDL_BeginGPURenderPass(cmd, &ci, 1, NULL));
+        t->fresh = 0;
+    }
+    SDL_GPUCopyPass *copy = SDL_BeginGPUCopyPass(cmd);
+    const SDL_GPUTextureLocation from = { .texture = t->tex, .x = (Uint32)box.x, .y = (Uint32)box.y },
+                                 to = { .texture = dst, .x = (Uint32)box.x, .y = (Uint32)box.y };
+    SDL_CopyGPUTextureToTexture(copy, &from, &to, (Uint32)box.w, (Uint32)box.h, 1, false);
+    SDL_EndGPUCopyPass(copy);
+}
+
 /* b's draws in order, one render pass per run of draws into the same target
- * and depth buffer; a draw's t and z index tg and zb. */
-static void draw_all(SDL_GPUCommandBuffer *cmd, const batch *b, target *tg, zbuf *zb, int resolve_late) {
+ * and depth buffer, ended where an F_DREAD draw copies the target into dst
+ * (without MSAA); a draw's t and z index tg and zb. */
+static void draw_all(SDL_GPUCommandBuffer *cmd, const batch *b, target *tg, zbuf *zb, int resolve_late,
+                     SDL_GPUTexture *dst) {
     for (int i = 0; i < b->nd; ) {
         const int t = b->d[i].t, z = b->d[i].z;
+        if (b->d[i].copy) copy_dst(cmd, &tg[t], b->d[i].box, dst);
         /* With MSAA a pass keeps the samples for the next; it resolves them into the
          * picture too, unless resolve_late: then that waits for a read (resolve). */
         const int res = tg[t].ms && !resolve_late;
@@ -1301,9 +1470,11 @@ static void draw_all(SDL_GPUCommandBuffer *cmd, const batch *b, target *tg, zbuf
         SDL_GPURenderPass *pass = SDL_BeginGPURenderPass(cmd, &ci, 1, &di);
         const SDL_GPUBufferBinding vb = { b->vbuf, 0 };
         SDL_BindGPUVertexBuffers(pass, 0, &vb, 1);
+        const SDL_GPUTextureSamplerBinding sb = { dst, g_dsamp };
+        SDL_BindGPUFragmentSamplers(pass, 0, &sb, 1);
         uint32_t bound = ~0u;
         const draw_rec *last = NULL;    /* the pass's last draw: what it set stays set */
-        for (; i < b->nd && b->d[i].t == t && b->d[i].z == z; i++) {
+        for (const int first = i; i < b->nd && b->d[i].t == t && b->d[i].z == z && (i == first || !b->d[i].copy); i++) {
             const draw_rec *d = &b->d[i];
             if (d->pipe != bound) {
                 SDL_GPUGraphicsPipeline *p = pipeline(d->pipe);
@@ -1331,7 +1502,7 @@ static void flush(void) {
     SDL_GPUCommandBuffer *cmd = SDL_AcquireGPUCommandBuffer(g_dev);
     if (cmd) {
         upload_all(cmd, &g_b, g_up, g_nup);
-        draw_all(cmd, &g_b, g_t, g_z, 1);
+        draw_all(cmd, &g_b, g_t, g_z, 1, g_dtex);
         SDL_SubmitGPUCommandBuffer(cmd);
     } else {
         SDL_Log("bpr: no command buffer: %s", SDL_GetError());
@@ -1375,7 +1546,7 @@ static void flush_redraw(void) {
             g_rbase = NULL;
         }
         upload_all(cmd, &g_rb, NULL, 0);
-        draw_all(cmd, &g_rb, &g_rt, &g_rz, 0);
+        draw_all(cmd, &g_rb, &g_rt, &g_rz, 0, g_rdtex);
         SDL_SubmitGPUCommandBuffer(cmd);
     }
     g_rb.nv = g_rb.nd = 0;
@@ -1751,7 +1922,7 @@ static int bpr_init(int width, int height) {
     const SDL_GPUShaderCreateInfo ps = {
         .code_size = dxil ? sizeof ge_ps_dxil : sizeof ge_ps_spirv, .code = dxil ? ge_ps_dxil : ge_ps_spirv,
         .entrypoint = "ps_main", .format = vs.format, .stage = SDL_GPU_SHADERSTAGE_FRAGMENT,
-        .num_storage_buffers = 1, .num_uniform_buffers = 1 };
+        .num_samplers = 1, .num_storage_buffers = 1, .num_uniform_buffers = 1 };
     g_vs = SDL_CreateGPUShader(g_dev, &vs);
     g_ps = SDL_CreateGPUShader(g_dev, &ps);
     SDL_GPUShaderCreateInfo pz = ps;
@@ -1807,6 +1978,20 @@ static int bpr_init(int width, int height) {
         g_samples = g_msaa == 8 ? SDL_GPU_SAMPLECOUNT_8 : g_msaa == 4 ? SDL_GPU_SAMPLECOUNT_4
                   : g_msaa == 2 ? SDL_GPU_SAMPLECOUNT_2 : SDL_GPU_SAMPLECOUNT_1;
         SDL_Log("bpr: not enough GPU memory for the targets; trying %dx, MSAA %dx", g_scale, g_msaa);
+    }
+    /* What F_DREAD draws read: each thread that draws its own (the shader binds one with MSAA too). */
+    const SDL_GPUSamplerCreateInfo si = { .min_filter = SDL_GPU_FILTER_NEAREST, .mag_filter = SDL_GPU_FILTER_NEAREST,
+                                          .address_mode_u = SDL_GPU_SAMPLERADDRESSMODE_CLAMP_TO_EDGE,
+                                          .address_mode_v = SDL_GPU_SAMPLERADDRESSMODE_CLAMP_TO_EDGE,
+                                          .address_mode_w = SDL_GPU_SAMPLERADDRESSMODE_CLAMP_TO_EDGE };
+    g_dsamp = SDL_CreateGPUSampler(g_dev, &si);
+    g_dtex = make_texture(SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM, SDL_GPU_TEXTUREUSAGE_SAMPLER, SDL_GPU_SAMPLECOUNT_1);
+    g_rdtex = g_smooth ? make_texture(SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM, SDL_GPU_TEXTUREUSAGE_SAMPLER, SDL_GPU_SAMPLECOUNT_1)
+                       : g_dtex;
+    if (!g_dsamp || !g_dtex || !g_rdtex) {
+        SDL_Log("bpr: init: %s", SDL_GetError());
+        g_dev = NULL;
+        return -1;
     }
     if (g_pack_dir && SDL_GetPathInfo(g_pack_dir, NULL)) {     /* no folder: no pack, nothing said */
         int n = 0;
@@ -2041,10 +2226,11 @@ static void bpr_video(uint32_t addr, uint32_t size) {
 void bpr_backend_report(void) {
     if (!g_dev) return;
     fprintf(stderr, "bpr: %d targets, %d pipelines; not drawn: %llu textures; %llu blends approximated; "
-            "%llu primitives drawn in software (stencil, logic op, a partial write mask, doubled destination alpha, slope-mode or uneven mip levels, q <= 0); "
+            "%llu primitives drawn in software (slope-mode or uneven mip levels, q <= 0; with MSAA stencil, logic op, "
+            "a partial write mask, doubled destination alpha); %llu runs read their target; "
             "%llu pictures copied back to VRAM; %llu pack images let go for the budget\n",
             g_nt, g_npipes, (unsigned long long)g_untextured, (unsigned long long)g_inexact, (unsigned long long)g_soft,
-            (unsigned long long)g_syncs, (unsigned long long)g_img_evicted);
+            (unsigned long long)g_dreads, (unsigned long long)g_syncs, (unsigned long long)g_img_evicted);
     if (g_smooth)
         fprintf(stderr, "bpr: frames in between: %u frames kept, %u of them repaint only part, "
                 "%u drawn again from the picture before; %u buffers renewed\n", g_cuts, g_part, g_from_base, g_renewed);

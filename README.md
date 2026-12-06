@@ -58,14 +58,23 @@ destination is applied in the shader with the software's rounding, and a dithere
 below 0 gets a second pass, since a colour target can't hold a negative value. A doubled source
 alpha (2 * As, 1 - 2 * As, either side) goes out as the shader's alpha, which the target never
 keeps (its alpha byte is the stencil's), so the GPU's source-alpha factor reads it exactly. On a
-565 framebuffer, which keeps no alpha, the destination's alpha is 0, as the software reads it. The
-absolute-difference op is drawn as max and counted (`bpr_backend_report`). Still apart from the
-software: on a 16-bit framebuffer a blend isn't cut to 16 bits before the next one reads it, and
-a blend whose source factor reads the destination drops the dither. A primitive with a stencil
-test, a doubled destination alpha (2 * Ad, 1 - 2 * Ad) on a framebuffer with alpha, a logic op
-other than copy, a write mask that keeps part of a channel, slope-mode mip levels,
-mip levels the GPU path doesn't draw (sizes that don't halve, a palette per level) or a projected
-vertex with q <= 0 is drawn by the software, one primitive at a time: the target's picture goes to
+565 framebuffer, which keeps no alpha, the destination's alpha is 0, as the software reads it.
+
+What the fixed function can't draw as the software does reads the target in the shader instead:
+the draw's box of the target is copied, and the shader does the rest of the software's fragment
+from the depth test on. That covers a blend on a 16-bit framebuffer (each cut to 16 bits before
+the next reads it), dither under a blend whose source term isn't made in the shader, the
+absolute-difference op, two fixed colours, a doubled destination alpha (2 * Ad, 1 - 2 * Ad), a
+blend whose two terms the GPU would round together where the software rounds each, the stencil
+test and its operations (the alpha byte is the stencil; the pixels the stencil test fails, and
+those it passes where depth fails, get passes of their own before the draw), logic ops and a
+write mask that keeps part of a channel. A primitive whose triangles overlap each other is drawn
+in runs that don't, each copying the target again, so each pixel reads what the triangle before
+left, as the software's do (counted in `bpr_backend_report`). With MSAA the copy would need its
+samples merged: there those primitives are drawn by the software and the blends approximated.
+
+Slope-mode mip levels, mip levels the GPU path doesn't draw (sizes that don't halve, a palette
+per level) and a projected vertex with q <= 0 are drawn by the software, one primitive at a time: the target's picture goes to
 VRAM, the software draws the primitive there, and the box it can cover goes back to the GPU before
 the next GPU draw (counted in the same report). The GPU draws everything else. Depth in VRAM is
 what the software last left there, so until the game clears its depth buffer a depth-tested
@@ -184,9 +193,9 @@ camera hook moved it) half a frame later.
    `bpr_backend_smooth`).
 5. The rest of the GE, for games that use it (done): stencil, colour test, logic ops, write
    masks, skinning, block transfers, mip levels, texture projection and environment mapping are
-   in psprecomp's software rasterizer. The colour test, environment mapping, texture projection
-   and mip levels that halve with one palette are drawn on the GPU; the rest is drawn here
-   through the software, a primitive at a time. Bezier and spline patches reach the backend as triangles, lines or points. Each was added to the
+   in psprecomp's software rasterizer. The colour test, environment mapping, texture projection,
+   mip levels that halve with one palette, the stencil, logic ops and write masks are drawn on
+   the GPU; the rest is drawn here through the software, a primitive at a time. Bezier and spline patches reach the backend as triangles, lines or points. Each was added to the
    software rasterizer first (its `docs/RENDERER.md`, "Later GE features"), then here.
 
 ## Building

@@ -4,11 +4,13 @@
 // compared with a software one pixel for pixel. Depth test and most blending
 // are the GPU's fixed function; the depth they test is the software's, rounded
 // here, and a source factor that needs no destination is applied here, with the
-// software's rounding.
+// software's rounding. What the fixed function can't do exactly (a blend on a
+// 16-bit target, dither under it, absolute difference, the stencil, logic ops,
+// part of a channel masked) reads the target here instead (F_DREAD, dread()).
 //
 // Built by tools/shaders.py into DXIL (Direct3D 12) and SPIR-V (Vulkan).
-// Bindings follow SDL's GPU conventions: fragment storage buffers in set /
-// space 2, fragment uniforms in set / space 3.
+// Bindings follow SDL's GPU conventions: fragment sampled textures, then
+// storage buffers, in set / space 2; fragment uniforms in set / space 3.
 
 struct VSIn {
     [[vk::location(0)]] float4 pos : TEXCOORD0;   // clip space
@@ -36,8 +38,12 @@ VSOut vs_main(VSIn i) {
     return o;
 }
 
+// The target as the draws before this one left it (F_DREAD), copied by backend.c's draw_all.
+[[vk::combinedImageSampler]][[vk::binding(0, 2)]] Texture2D<float4> D : register(t0, space2);
+[[vk::combinedImageSampler]][[vk::binding(0, 2)]] SamplerState DS : register(s0, space2);
+
 // Decoded texels, 0xAABBGGRR, tex_w x tex_h.
-[[vk::binding(0, 2)]] StructuredBuffer<uint> T : register(t0, space2);
+[[vk::binding(1, 2)]] StructuredBuffer<uint> T : register(t1, space2);
 
 [[vk::binding(0, 3)]] cbuffer U : register(b0, space3) {
     uint4 u0;       // flags, texture environment colour, fog colour, framebuffer format
@@ -46,6 +52,7 @@ VSOut vs_main(VSIn i) {
     uint4 u2;       // MINZ, MAXZ, the target's scale
     float4 u3;      // u and v scale: a pack's image over the texture's texels; its levels
     uint4 u4;       // colour test: function (0 never, 2 equal, 3 not equal), reference, mask
+    uint4 u5;       // F_DREAD: blend and logic op, stencil, the bits kept (write mask), fixed destination colour
 };
 
 #define F_CLEAR     (1u << 0)
@@ -71,6 +78,10 @@ VSOut vs_main(VSIn i) {
 #define F_CTEST     (1u << 25)   // the colour test
 #define F_MIPS      (1u << 26)   // the game's mip levels, chosen per primitive as the software does
 #define F_ADOUBLE   (1u << 27)   // alpha out doubled, for a blend factor 2 * As or 1 - 2 * As
+#define F_DREAD     (1u << 28)   // the rest of the software's fragment() here, reading the target
+#define F_SFAIL     (1u << 29)   // F_DREAD's pass for pixels the stencil test fails...
+#define F_SZFAIL    (1u << 30)   // ...and for those it passes and depth fails (the compare negated)
+#define F_STEST     (1u << 31)   // the stencil test
 
 int4 unpack(uint c) { return int4(c & 255u, (c >> 8) & 255u, (c >> 16) & 255u, c >> 24); }
 int mul8(int a, int b) { return (a * b + 127) / 255; }
@@ -207,6 +218,127 @@ int4 quantize(int4 c, uint fmt) {
     return c;
 }
 
+// The stencil test, the reference on the left (u5.y: function, operations, reference, mask).
+bool stencil_pass(int s) {
+    uint st = u5.y, fn = st & 7u;
+    int m = (int)(st >> 24), ref = (int)((st >> 16) & 255u) & m;
+    s &= m;
+    if (fn == 0u) return false;
+    if (fn == 2u) return ref == s;
+    if (fn == 3u) return ref != s;
+    if (fn == 4u) return ref < s;
+    if (fn == 5u) return ref <= s;
+    if (fn == 6u) return ref > s;
+    if (fn == 7u) return ref >= s;
+    return true;
+}
+
+// A stencil operation on s, per framebuffer format: 4444 steps by 16, 5551 has 0 and 255.
+int stencil_op(uint op, int s) {
+    int ref = (int)((u5.y >> 16) & 255u);
+    uint fmt = u0.w;
+    if (op == 1u) return 0;
+    if (op == 2u) return ref;
+    if (op == 3u) return ~s & 255;
+    if (op == 4u) return fmt == 3u ? min(s + 1, 255) : fmt == 2u ? (s < 0xF0 ? s + 0x10 : s) : fmt == 1u ? 255 : s;
+    if (op == 5u) return fmt == 3u ? max(s - 1, 0) : fmt == 2u ? (s >= 0x10 ? s - 0x10 : s) : fmt == 1u ? 0 : s;
+    return s;
+}
+
+// A blend factor for channel ch: codes 0 and 1 name the other colour.
+int factor(uint code, bool src, int ch, int4 s, int4 d) {
+    int other = src ? d[ch] : s[ch];
+    if (code == 0u) return other;
+    if (code == 1u) return 255 - other;
+    if (code == 2u) return s.a;
+    if (code == 3u) return 255 - s.a;
+    if (code == 4u) return d.a;
+    if (code == 5u) return 255 - d.a;
+    if (code == 6u) return min(2 * s.a, 255);
+    if (code == 7u) return max(255 - 2 * s.a, 0);
+    if (code == 8u) return min(2 * d.a, 255);
+    if (code == 9u) return max(255 - 2 * d.a, 0);
+    return unpack(src ? u1.w : u5.w)[ch];
+}
+
+uint logic_op(uint op, uint o, uint n) {
+    if (op == 0u) return 0u;
+    if (op == 1u) return n & o;
+    if (op == 2u) return n & ~o;
+    if (op == 4u) return ~n & o;
+    if (op == 5u) return o;
+    if (op == 6u) return n ^ o;
+    if (op == 7u) return n | o;
+    if (op == 8u) return ~(n | o);
+    if (op == 9u) return ~(n ^ o);
+    if (op == 10u) return ~o;
+    if (op == 11u) return n | ~o;
+    if (op == 12u) return ~n;
+    if (op == 13u) return ~n | o;
+    if (op == 14u) return ~(n & o);
+    if (op == 15u) return 0xFFFFFFu;
+    return n;
+}
+
+// c written over raw, the target's pixel, keeping the bits `keep` has set, each
+// channel cut to the framebuffer's bits as the software packs it, and read back.
+float4 store(int4 c, int4 raw, uint keep) {
+    uint fmt = u0.w;
+    int4 b = fmt == 0u ? int4(5, 6, 5, 0) : fmt == 1u ? int4(5, 5, 5, 1) : fmt == 2u ? int4(4, 4, 4, 4) : int4(8, 8, 8, 8);
+    if (!(u0.x & F_QUANT)) b = int4(8, 8, 8, fmt == 0u ? 0 : 8);  // full colour keeps 8 bits
+    int4 o;
+    for (int ch = 0; ch < 4; ch++) {
+        int n = b[ch], sh = 8 - n;
+        int m = (int)((keep >> (8 * ch)) & 255u) >> sh;
+        int q = ((clamp(c[ch], 0, 255) >> sh) & ~m) | ((raw[ch] >> sh) & m);
+        o[ch] = n == 0 ? raw[ch] : n == 1 ? q * 255 : n == 4 ? q * 17 : n == 8 ? q : (q << sh) | (q >> (n - sh));
+    }
+    return float4(o) / 255.0;
+}
+
+// The software's fragment() from its depth and stencil tests on: c the colour
+// after its own tests (or a clear's), dth the dither. One pass draws the pixels
+// the stencil test passes (depth as the pipeline tests it); F_SFAIL and F_SZFAIL
+// passes before it write what the other pixels get, the stencil op alone.
+float4 dread(float4 pos, int4 c, int dth) {
+    uint fl = u0.x, keep = u5.z;
+    int4 raw = int4(round(D.Load(int3(int2(pos.xy), 0)) * 255.0));
+    int4 dst = raw;
+    if (u0.w == 0u) dst.a = 0;              // 565 has no alpha: read as 0
+    if (fl & F_CLEAR) return store(int4(clamp(c.rgb + dth, 0, 255), c.a), raw, keep);
+    int sten = dst.a;
+    if (fl & F_STEST) {
+        bool pass = stencil_pass(sten);
+        if (fl & (F_SFAIL | F_SZFAIL)) {
+            if ((fl & F_SFAIL) ? pass : !pass) discard;
+            uint op = (u5.y >> ((fl & F_SFAIL) ? 3u : 6u)) & 7u;
+            return store(int4(dst.rgb, stencil_op(op, sten)), raw, keep | 0xFFFFFFu);
+        }
+        if (!pass) discard;
+        sten = stencil_op((u5.y >> 9) & 7u, sten);
+    }
+    uint bl = u5.x;
+    if (bl & (1u << 11)) {
+        uint op = (bl >> 8) & 7u;
+        int3 o;
+        for (int ch = 0; ch < 3; ch++) {
+            int sc = c[ch], dc = dst[ch];
+            int sv = mul8(sc, factor(bl & 15u, true, ch, c, dst)), dv = mul8(dc, factor((bl >> 4) & 15u, false, ch, c, dst));
+            o[ch] = op == 0u ? sv + dv : op == 1u ? sv - dv : op == 2u ? dv - sv
+                  : op == 3u ? min(sc, dc) : op == 4u ? max(sc, dc) : abs(sc - dc);
+        }
+        c.rgb = o;
+    }
+    c.rgb = clamp(c.rgb + dth, 0, 255);
+    c.a = sten;
+    if (bl & (1u << 16)) {
+        uint n = (uint)c.r | (uint)c.g << 8 | (uint)c.b << 16, od = (uint)dst.r | (uint)dst.g << 8 | (uint)dst.b << 16;
+        uint r = logic_op((bl >> 12) & 15u, od, n);
+        c.rgb = int3(r & 255u, (r >> 8) & 255u, (r >> 16) & 255u);
+    }
+    return store(c, raw, keep);
+}
+
 // The depth the software tests and writes: the interpolated z rounded. The
 // GPU's own interpolation is coarser (a tenth of a unit off), which turned
 // strict tests between near-equal depths, as where surfaces meet, the other way.
@@ -270,6 +402,7 @@ float4 shade(VSOut i) {
             c.b = mul8(c.b, src_factor(code, 2, c.a));
         }
     }
+    if (fl & F_DREAD) return dread(i.pos, c, d);
     c.rgb = clamp((fl & F_REST) ? -(c.rgb + d) : c.rgb + d, 0, 255);
     if (fl & F_QUANT) c = quantize(c, u0.w);
     if (fl & F_ADOUBLE) c.a = min(2 * c.a, 255);   // the target's alpha isn't written: the blend reads it
