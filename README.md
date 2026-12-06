@@ -72,7 +72,7 @@ the whole texture. Textures a video was decoded into (below) are left alone unle
 pack sets `video`. `dump` saves each decoded texture as a PNG under the name a pack would give
 it. The rules were learned from PPSSPP's texture replacer and written fresh (`src/texpack.c`,
 `src/image.c`); xxHash is written from its published spec. The hashes match PPSSPP's and
-xxHash's reference code on test inputs; a pack made with PPSSPP itself has not been tried yet.
+xxHash's reference code on test inputs, and with Persona every texture PPSSPP dumped gets the same name.
 
 A host that decodes videos itself reports each frame with psprecomp's `psp_render_video(addr,
 size)` (the backend's `video` entry). Textures read from there count as a video's for 4 frames:
@@ -88,7 +88,9 @@ starts the game's thread, then `bpr_window_run(quit)` runs the window there unti
 The window reads the game's front buffer (`psp_display_read`) and draws it through SDL's GPU API
 (Direct3D 12, Vulkan or Metal), scaled with the PSP's aspect. It presents a picture only when the
 game shows a new one (`psp_display_vblanks` changed; every refresh with frames in between,
-below), with vsync, so a variable-refresh display follows the game's frame rate; window changes and a stalled game still redraw every 100 ms. The
+below), with vsync, so a variable-refresh display follows the game's frame rate; window changes and a stalled game still redraw every 100 ms. With `BPR_PACING=1`, closing
+the window prints the time between presents (a count per millisecond) and the vblanks that
+passed with no picture of their own, to check frame pacing. The
 same thread turns the keyboard and a gamepad into sceCtrl input (`psp_ctrl_set`); gamepads are
 mapped by position (south = Cross), and the full table is in `platform.h`. F11 turns borderless
 fullscreen on and off, Alt+Enter exclusive fullscreen (at the desktop's mode). F2 cycles three
