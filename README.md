@@ -5,7 +5,8 @@ A GPU renderer for PSP static recompilations built on
 (the GE) was asked to draw, on Vulkan, Direct3D 12 or Metal, at any resolution.
 
 **Status:** the SDL3 platform layer (window, input, audio and presenter) and the GPU backend at
-the PSP's own resolution are in place. In Persona's 3D scenes on Direct3D 12 the GPU's frames
+the PSP's own resolution are in place. It is built and tested with
+[Persona's recomp](https://github.com/vVKamiVv/persona-psp-recomp). In Persona's 3D scenes on Direct3D 12 the GPU's frames
 differ from the software rasterizer's by a mean of about 0.01 per channel (0 to 255); its title
 screen on Vulkan by 0.001. It can also draw at up to 8 times that resolution, with MSAA and
 without the PSP's dithering (`bpr_backend_options`), and draw frames in between the game's
@@ -153,3 +154,8 @@ On Linux, SDL3 needs the X11, Wayland and audio dev packages listed there.
 ## Licence
 
 MIT. See [LICENSE](LICENSE). psprecomp is MIT as well (copyright sp00nznet).
+
+The GE's behaviour and the texture-pack format follow
+[PPSSPP](https://github.com/hrydgard/ppsspp), read as a reference and written fresh: no PPSSPP
+code is in this repository. xxHash is written from its
+[published spec](https://github.com/Cyan4973/xxHash/blob/dev/doc/xxhash_spec.md).
