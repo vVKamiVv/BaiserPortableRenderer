@@ -33,7 +33,7 @@ been drawn down to (272 at first), so its picture, copy-backs and the CPU writes
 within them, and the rows a primitive first reaches get VRAM's picture before the GPU draws
 there. Guest
 VRAM gets the GPU's picture, reduced to 1x, only when something reads a framebuffer: the game's
-CPU, a block transfer, a texture, or a host screenshot (a host reports its own reads and writes
+CPU, a block transfer, a texture, a palette (CLUT) load, or a host screenshot (a host reports its own reads and writes
 with `psp_render_vram_access`, before they happen). Only the box the GPU drew into since is
 written, so VRAM elsewhere keeps what the CPU put there. What the CPU writes goes back to the GPU,
 one box at a time; a write that covers part of a pixel, or rows begun or ended part way, first
@@ -44,8 +44,8 @@ box the GPU wrote since, and so does a CPU write there before VRAM's depth repla
 (not with MSAA, whose samples can't be read back). `BPR_SOFTWARE=1` has psprecomp's software rasterizer draw every primitive into VRAM as
 well, so VRAM stays exact, at the cost of drawing everything twice; `BPR_CHECK=1` does that and
 checks every GPU frame against the software one over all the target covers (its stride by
-the rows drawn), logging the difference, and compares each depth read back with the software's
-(counted in `bpr_backend_report`); `BPR_CHECK_DIR`
+the rows drawn), logging the difference, and compares each picture and depth buffer copied back
+with VRAM, the software's, instead of writing it (counted in `bpr_backend_report`); `BPR_CHECK_DIR`
 saves frames that differ (`bpr/bpr.h`).
 
 The GPU side follows the software rasterizer's rules rather than the GPU's own: the GE's 7/16
