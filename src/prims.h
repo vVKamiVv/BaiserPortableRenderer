@@ -26,6 +26,14 @@ typedef struct {
 int bpr_triangles(int prim, const psp_vertex *v, int count, const psp_draw_state *st,
                   int tw, int th, bpr_vert *out, int *skipped);
 
+/* A triangle primitive or sprites too long for one batch, as pieces of at
+ * most `piece` vertices (a multiple of 6, so lists split on whole triangles
+ * and sprites) that bpr_triangles turns into the same triangles as the whole:
+ * fn gets each piece. A fan's pieces are built in `scratch` (room for piece
+ * vertices). count <= piece: fn gets v as it is. */
+void bpr_split(int prim, const psp_vertex *v, int count, int piece, psp_vertex *scratch,
+               void (*fn)(void *ctx, const psp_vertex *v, int count), void *ctx);
+
 /* Most vertices bpr_line writes: a line on screen covers at most 482 pixels. */
 #define BPR_LINE_MAX (6 * 484)
 
@@ -33,5 +41,13 @@ int bpr_triangles(int prim, const psp_vertex *v, int count, const psp_draw_state
  * it: a one-pixel quad, with that step's colour, texture coordinates, depth
  * and fog, for each pixel it lands on. Returns the vertices written. */
 int bpr_line(const psp_vertex *a, const psp_vertex *b, const psp_draw_state *st, int tw, int th, bpr_vert *out);
+
+/* The line from a to b for a picture drawn larger than the PSP's: one quad
+ * along the path bpr_line's pixels follow, a PSP pixel wide across its minor
+ * axis, so it stays straight instead of stepping by whole PSP pixels. Its
+ * ends take a's and b's colour (b's when flat), texture coordinates, depth
+ * and fog. Returns the vertices written: 6, or 0. */
+int bpr_line_smooth(const psp_vertex *a, const psp_vertex *b, const psp_draw_state *st, int tw, int th,
+                    bpr_vert *out);
 
 #endif

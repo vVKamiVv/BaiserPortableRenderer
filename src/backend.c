@@ -34,6 +34,7 @@
 #define MAX_PIPES   256
 #define MAX_TEX     1024    /* a power of two: the texture cache is open-addressed */
 #define MAX_UPLOADS 64
+#define PIECE       ((MAX_VERTS - 6) / 36 * 6)  /* input vertices whose triangles fit a batch: longer primitives are split */
 
 /* shaders/ge.hlsl's cbuffer U, and its flag bits. */
 typedef struct { uint32_t u0[4], u1[4]; int32_t dith[16]; uint32_t u2[4]; float u3[4]; } frag_u;
@@ -114,7 +115,7 @@ static bpr_camera_capture g_cam_capture;        /* bpr_backend_camera */
 static bpr_camera_move g_cam_move;
 static SDL_GPUSampleCount g_samples = SDL_GPU_SAMPLECOUNT_1;
 static int g_check;
-static uint64_t g_skipped, g_inexact, g_untextured;
+static uint64_t g_inexact, g_untextured, g_soft;
 
 SDL_GPUTexture *bpr_backend_picture(int *scale) {
     SDL_GPUTexture *t = (SDL_GPUTexture *)SDL_GetAtomicPointer(&g_picture);
@@ -691,30 +692,77 @@ static void push(batch *b, const draw_rec *proto, uint32_t rest, int n) {
 
 /* One primitive into b as triangles, with the draw made for it: the end of
  * gpu_draw, and what a frame drawn again does. `full` sends b when it fills. */
+typedef struct {
+    batch *b;
+    void (*full)(void);
+    const draw_rec *d;
+    uint32_t rest;
+    int prim;
+    const psp_draw_state *st;
+} emit_ctx;
+
+/* One piece of a triangle primitive or sprites (bpr_split), as triangles. */
+static void emit_piece(void *ctx, const psp_vertex *v, int count) {
+    const emit_ctx *e = ctx;
+    batch *b = e->b;
+    if (b->nv + BPR_TRIS_MAX(count) > MAX_VERTS || b->nd + 2 > MAX_DRAWS) e->full();
+    int skipped = 0;
+    push(b, e->d, e->rest, bpr_triangles(e->prim, v, count, e->st, TW, TH, b->v + b->nv, &skipped));
+}
+
 static void emit(batch *b, void (*full)(void), const draw_rec *d, uint32_t rest, int prim, const psp_vertex *v,
                  int count, const psp_draw_state *st) {
     const int lines = prim == PSP_PRIM_POINTS || prim == PSP_PRIM_LINES || prim == PSP_PRIM_LINE_STRIP;
     if (!lines) {
-        if (b->nv + BPR_TRIS_MAX(count) > MAX_VERTS || b->nd + 2 > MAX_DRAWS) full();
-        int skipped = 0;
-        push(b, d, rest, bpr_triangles(prim, v, count, st, TW, TH, b->v + b->nv, &skipped));
+        const int fan = count > PIECE && prim == PSP_PRIM_TRIANGLE_FAN;
+        psp_vertex *scratch = fan ? malloc(PIECE * sizeof *scratch) : NULL;
+        if (fan && !scratch) return;
+        emit_ctx c = { b, full, d, rest, prim, st };
+        bpr_split(prim, v, count, PIECE, scratch, emit_piece, &c);
+        free(scratch);
         return;
     }
     const int pts = prim == PSP_PRIM_POINTS;
     for (int i = 0; pts ? i < count : i + 1 < count; i += prim == PSP_PRIM_LINES ? 2 : 1) {
         if (b->nv + BPR_LINE_MAX > MAX_VERTS || b->nd + 2 > MAX_DRAWS) full();
-        push(b, d, rest, bpr_line(&v[i], pts ? NULL : &v[i + 1], st, TW, TH, b->v + b->nv));
+        /* Drawn larger, a line is one straight quad rather than PSP-sized steps. */
+        push(b, d, rest, pts ? bpr_line(&v[i], NULL, st, TW, TH, b->v + b->nv)
+                       : g_scale > 1 ? bpr_line_smooth(&v[i], &v[i + 1], st, TW, TH, b->v + b->nv)
+                       : bpr_line(&v[i], &v[i + 1], st, TW, TH, b->v + b->nv));
     }
+}
+
+/* The write mask (PMSKC, PMSKA) as whole channels, SDL's R G B A = 1 2 4 8,
+ * judged on the bits the framebuffer keeps; ~0u when a channel is only partly
+ * masked, which a colour target's write mask can't do. */
+static uint32_t gpu_keep_mask(const psp_draw_state *st) {
+    static const int BITS[4][4] = { { 5, 6, 5, 0 }, { 5, 5, 5, 1 }, { 4, 4, 4, 4 }, { 8, 8, 8, 8 } };
+    const int *bits = BITS[g_t[g_cur].fmt & 3];
+    uint32_t keep = 0;
+    for (int c = 0; c < 4; c++) {
+        if (!bits[c] || (c == 3 && !(st->clear ? st->clear_alpha : st->stest))) continue;   /* alpha not written */
+        const uint32_t m = (st->write_mask >> (8 * c) & 0xFF) >> (8 - bits[c]);
+        if (m == (1u << bits[c]) - 1) keep |= 1u << c;
+        else if (m) return ~0u;
+    }
+    return keep;
 }
 
 static void gpu_draw(int prim, const psp_vertex *v, int count, const psp_draw_state *st) {
     if (g_cur < 0 || count <= 0) return;
     const int lines = prim == PSP_PRIM_POINTS || prim == PSP_PRIM_LINES || prim == PSP_PRIM_LINE_STRIP;
-    const int room = lines ? BPR_LINE_MAX : BPR_TRIS_MAX(count);
-    if (room > MAX_VERTS) { g_skipped++; g_t[g_cur].dirty = 1; return; }   /* VRAM, which has it, replaces the target */
+    const int room = lines ? BPR_LINE_MAX : BPR_TRIS_MAX(count < PIECE ? count : PIECE);
     const int x0 = st->sc_x0 < 0 ? 0 : st->sc_x0, y0 = st->sc_y0 < 0 ? 0 : st->sc_y0;
     const int x1 = st->sc_x1 > 479 ? 479 : st->sc_x1, y1 = st->sc_y1 > 271 ? 271 : st->sc_y1;
     if (x1 < x0 || y1 < y0) return;
+    /* GE features this path doesn't draw yet: the software draws the
+     * primitive into VRAM, which replaces the target before the next GPU draw. */
+    const uint32_t keep = gpu_keep_mask(st);
+    if (keep == ~0u || (!st->clear && (st->stest || (st->logic && st->logic_op != 3) || (st->ctest && st->ctest_func != 1)))) {
+        g_soft++;
+        g_t[g_cur].dirty = 1;
+        return;
+    }
     if (g_b.nv + room + 6 > MAX_VERTS || g_b.nd + 3 > MAX_DRAWS) flush();     /* + a snapshot */
 
     /* What may flush comes first, before this primitive's vertices go in. */
@@ -789,6 +837,7 @@ static void gpu_draw(int prim, const psp_vertex *v, int count, const psp_draw_st
      * shader and an add or subtract, adding it to that term is the same sum
      * (reverse subtract takes it negated; a term below 0 gets a second pass,
      * below). Other blends go without. */
+    key &= ~(keep << 12);               /* channels the write mask keeps whole */
     if (st->dither && !g_full && (!blend || (fl & F_PREMUL)))
         fl |= F_DITHER | (blend && st->blend_op == 2 ? F_DNEG : 0u);
     if (st->xf) fl |= F_ZRANGE;
@@ -819,7 +868,7 @@ static void gpu_draw(int prim, const psp_vertex *v, int count, const psp_draw_st
         if ((key >> 21) & 1) zk = 1u << 16 | (uint32_t)SDL_GPU_COMPAREOP_EQUAL << 17;   /* the first pass's own depth */
         rest = 1u | (uint32_t)SDL_GPU_BLENDFACTOR_ONE << 1 | (uint32_t)SDL_GPU_BLENDFACTOR_ONE << 5 |
                (uint32_t)(st->blend_op == 0 ? SDL_GPU_BLENDOP_REVERSE_SUBTRACT : SDL_GPU_BLENDOP_ADD) << 9 |
-               7u << 12 | zk;
+               (key & 7u << 12) | zk;      /* the first pass's colour channels, after the write mask */
     }
     record(&d, rest, prim, v, count, st);
     emit(&g_b, flush, &d, rest, prim, v, count, st);
@@ -1247,6 +1296,25 @@ static void redraw_check(const target *t, int ahead) {
 
 /* ---- the backend --------------------------------------------------------- */
 
+/* Whether FIT_TARGETS colour targets (with their MSAA ones) and two depth
+ * buffers can be made at the current size: what a game draws into. */
+#define FIT_TARGETS 4
+static int targets_fit(void) {
+    SDL_GPUTexture *t[FIT_TARGETS * 2 + 2] = { 0 };
+    int n = 0, ok = 1;
+    for (int i = 0; i < FIT_TARGETS && ok; i++) {
+        ok = (t[n++] = make_texture(SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM, SDL_GPU_TEXTUREUSAGE_COLOR_TARGET |
+                                    SDL_GPU_TEXTUREUSAGE_SAMPLER, SDL_GPU_SAMPLECOUNT_1)) != NULL;
+        if (ok && g_msaa > 1)
+            ok = (t[n++] = make_texture(SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM, SDL_GPU_TEXTUREUSAGE_COLOR_TARGET, g_samples)) != NULL;
+    }
+    for (int i = 0; i < 2 && ok; i++)
+        ok = (t[n++] = make_texture(g_zfmt, SDL_GPU_TEXTUREUSAGE_DEPTH_STENCIL_TARGET, g_samples)) != NULL;
+    for (int i = 0; i < n; i++)
+        if (t[i]) SDL_ReleaseGPUTexture(g_dev, t[i]);
+    return ok;
+}
+
 static int bpr_init(int width, int height) {
     if (g_dev) return 0;
     SDL_GPUDevice *dev = bpr_platform_device();
@@ -1303,6 +1371,16 @@ static int bpr_init(int width, int height) {
             SDL_GPUTextureSupportsSampleCount(g_dev, g_zfmt, g_samples)) break;
     }
     if (g_msaa == 1) g_samples = SDL_GPU_SAMPLECOUNT_1;
+    /* A target that can't be made later is drawn in software, so the size is
+     * settled now: if a game's worth of targets doesn't fit, less MSAA, then
+     * a smaller scale. */
+    while (!targets_fit() && (g_msaa > 1 || g_scale > 1)) {
+        if (g_msaa > 1) g_msaa /= 2;
+        else g_scale--;
+        g_samples = g_msaa == 8 ? SDL_GPU_SAMPLECOUNT_8 : g_msaa == 4 ? SDL_GPU_SAMPLECOUNT_4
+                  : g_msaa == 2 ? SDL_GPU_SAMPLECOUNT_2 : SDL_GPU_SAMPLECOUNT_1;
+        SDL_Log("bpr: not enough GPU memory for the targets; trying %dx, MSAA %dx", g_scale, g_msaa);
+    }
     if (g_pack_dir && SDL_GetPathInfo(g_pack_dir, NULL)) {     /* no folder: no pack, nothing said */
         int n = 0;
         char **files = SDL_GlobDirectory(g_pack_dir, "*", 0, &n);
@@ -1336,7 +1414,14 @@ static void bpr_set_target(uint32_t addr, uint32_t stride, int fmt) {
                                                        SDL_GPU_TEXTUREUSAGE_COLOR_TARGET, g_samples) : NULL;
         const SDL_GPUBufferCreateInfo bi = { .usage = SDL_GPU_BUFFERUSAGE_GRAPHICS_STORAGE_READ, .size = TW * TH * 4 };
         SDL_GPUBuffer *snap = SDL_CreateGPUBuffer(g_dev, &bi);
-        if (!tex || !snap || (g_msaa > 1 && !ms)) return;   /* shortcut: a failed target leaks what was made */
+        if (!tex || !snap || (g_msaa > 1 && !ms)) {    /* drawn in software: the window shows VRAM */
+            static int told;
+            if (!told) { told = 1; SDL_Log("bpr: no GPU target for 0x%08X: %s", addr, SDL_GetError()); }
+            if (tex) SDL_ReleaseGPUTexture(g_dev, tex);
+            if (ms) SDL_ReleaseGPUTexture(g_dev, ms);
+            if (snap) SDL_ReleaseGPUBuffer(g_dev, snap);
+            return;
+        }
         i = g_nt++;
         g_t[i] = (target){ addr, stride, fmt, tex, ms, snap, 1 };
     } else if (g_t[i].stride != stride || g_t[i].fmt != fmt) {
@@ -1383,9 +1468,9 @@ static void bpr_vram_access(uint32_t addr, uint32_t size, int write) {
 
 void bpr_backend_report(void) {
     if (!g_dev) return;
-    fprintf(stderr, "bpr: %d targets, %d pipelines; not drawn: %llu primitives (too many vertices), %llu textures; "
-            "%llu blends approximated\n", g_nt, g_npipes, (unsigned long long)g_skipped,
-            (unsigned long long)g_untextured, (unsigned long long)g_inexact);
+    fprintf(stderr, "bpr: %d targets, %d pipelines; not drawn: %llu textures; %llu blends approximated; "
+            "%llu primitives drawn in software (stencil, logic op, colour test or a partial write mask)\n",
+            g_nt, g_npipes, (unsigned long long)g_untextured, (unsigned long long)g_inexact, (unsigned long long)g_soft);
     if (g_smooth)
         fprintf(stderr, "bpr: frames in between: %u frames kept, %u of them repaint only part (shown as drawn); "
                 "%u buffers renewed\n", g_cuts, g_part, g_renewed);
