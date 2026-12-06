@@ -49,9 +49,12 @@ size of the one before and they share one palette; the level, and the 1/16 step 
 is chosen per triangle as the software chooses it. A projected texture (texture projection) is
 drawn on the GPU as well, its u and v divided by q at each vertex. Depth test and blending are fixed function; a source factor that needs no
 destination is applied in the shader with the software's rounding, and a dithered source term
-below 0 gets a second pass, since a colour target can't hold a negative value. The doubled-alpha
-blend factors are approximated and counted (`bpr_backend_report`). A primitive with a stencil test,
-a logic op other than copy, a write mask that keeps part of a channel, slope-mode mip levels,
+below 0 gets a second pass, since a colour target can't hold a negative value. A doubled source
+alpha (2 * As, 1 - 2 * As, either side) goes out as the shader's alpha, which the target never
+keeps (its alpha byte is the stencil's), so the GPU's source-alpha factor reads it exactly. The
+blends that remain approximated (the absolute-difference op; two fixed colours where the one blend constant must hold both) are counted
+(`bpr_backend_report`). A primitive with a stencil test, a doubled destination alpha (2 * Ad,
+1 - 2 * Ad), a logic op other than copy, a write mask that keeps part of a channel, slope-mode mip levels,
 mip levels the GPU path doesn't draw (sizes that don't halve, a palette per level) or a projected
 vertex with q <= 0 is drawn by the software, one primitive at a time: the target's picture goes to
 VRAM, the software draws the primitive there, and the box it can cover goes back to the GPU before
@@ -59,9 +62,12 @@ the next GPU draw (counted in the same report). The GPU draws everything else. D
 what the software last left there, so until the game clears its depth buffer a depth-tested
 primitive drawn this way may be off. The depth buffer is loaded from VRAM the same way:
 when it is new, after such a primitive wrote depth, and after the CPU wrote there.
-Depth is interpolated by the GPU, so where two primitives have the same 16-bit depth along an
-edge they share and the game tests with a strict function (GREATER, LESS), the GPU can let the
-second one through on a pixel the software keeps for the first: a one-pixel line in rare frames. Each
+The depth tested and written is the software's: z interpolated screen-linear and rounded to 16
+bits in the shader. The GPU's own depth interpolation is coarser (about a tenth of a unit off), which
+turned strict tests (GREATER, LESS) between near-equal depths, as along an edge two primitives
+share, the other way on single pixels; what is left is a depth within float rounding of a step,
+which the software itself only gets to float precision. With MSAA the GPU's own depth is kept, per
+sample, so primitives that cross stay smooth. Each
 flush's vertices and uploads go through one transfer buffer kept from flush to flush, and a draw
 sets only the scissor, blend constants, uniforms and texture that differ from the draw before;
 together these made a headless walk through Persona's dungeon, GPU only, about 12% faster.

@@ -2,8 +2,9 @@
 // (its src/render.c, fragment()): texture function, alpha test, fog, dither and
 // the framebuffer format, in the same integer steps, so a GPU frame can be
 // compared with a software one pixel for pixel. Depth test and most blending
-// are the GPU's fixed function; a source factor that needs no destination is
-// applied here, with the software's rounding.
+// are the GPU's fixed function; the depth they test is the software's, rounded
+// here, and a source factor that needs no destination is applied here, with the
+// software's rounding.
 //
 // Built by tools/shaders.py into DXIL (Direct3D 12) and SPIR-V (Vulkan).
 // Bindings follow SDL's GPU conventions: fragment storage buffers in set /
@@ -21,6 +22,7 @@ struct VSOut {
     [[vk::location(1)]] float2 uv : TEXCOORD1;                  // ...but does texture coordinates
     [[vk::location(2)]] noperspective float fog : TEXCOORD2;
     [[vk::location(3)]] nointerpolation float lin : TEXCOORD3;  // the software's sampling choice (prims.h)
+    [[vk::location(4)]] noperspective float z : TEXCOORD4;      // depth, 0..65535, screen-linear as the software's
 };
 
 VSOut vs_main(VSIn i) {
@@ -30,6 +32,7 @@ VSOut vs_main(VSIn i) {
     o.uv = i.uvf.xy;
     o.fog = i.uvf.z;
     o.lin = i.uvf.w;
+    o.z = i.pos.z / i.pos.w * 65535.0;
     return o;
 }
 
@@ -67,6 +70,7 @@ VSOut vs_main(VSIn i) {
 #define F_VIDEO     (1u << 24)   // a video frame drawn larger than the PSP's: Catmull-Rom
 #define F_CTEST     (1u << 25)   // the colour test
 #define F_MIPS      (1u << 26)   // the game's mip levels, chosen per primitive as the software does
+#define F_ADOUBLE   (1u << 27)   // alpha out doubled, for a blend factor 2 * As or 1 - 2 * As
 
 int4 unpack(uint c) { return int4(c & 255u, (c >> 8) & 255u, (c >> 16) & 255u, c >> 24); }
 int mul8(int a, int b) { return (a * b + 127) / 255; }
@@ -203,7 +207,12 @@ int4 quantize(int4 c, uint fmt) {
     return c;
 }
 
-float4 ps_main(VSOut i) : SV_Target0 {
+// The depth the software tests and writes: the interpolated z rounded. The
+// GPU's own interpolation is coarser (a tenth of a unit off), which turned
+// strict tests between near-equal depths, as where surfaces meet, the other way.
+float zround(float z) { return clamp(floor(z + 0.5), 0.0, 65535.0); }
+
+float4 shade(VSOut i) {
     uint fl = u0.x;
     // A pack's level from how fast (u, v) runs across the pixel, taken here,
     // before anything can discard; trilinear, as PPSSPP draws a pack's levels.
@@ -212,7 +221,7 @@ float4 ps_main(VSOut i) : SV_Target0 {
     if (fl & F_COPY) return float4(texel((int)floor(i.uv.x), (int)floor(i.uv.y))) / 255.0;
     int2 pix = int2(i.pos.xy) / max((int)u2.z, 1);      // PSP pixels
     if (fl & F_ZRANGE) {
-        int z = (int)clamp(floor(i.pos.z * 65535.0 + 0.5), 0.0, 65535.0);
+        int z = (int)zround(i.z);
         if (z < (int)u2.x || z > (int)u2.y) discard;
     }
     int4 c = clamp(int4(floor(i.col + 0.5)), 0, 255);
@@ -263,8 +272,17 @@ float4 ps_main(VSOut i) : SV_Target0 {
     }
     c.rgb = clamp((fl & F_REST) ? -(c.rgb + d) : c.rgb + d, 0, 255);
     if (fl & F_QUANT) c = quantize(c, u0.w);
+    if (fl & F_ADOUBLE) c.a = min(2 * c.a, 255);   // the target's alpha isn't written: the blend reads it
     return float4(c) / 255.0;
 }
+
+float4 ps_main(VSOut i, out float depth : SV_Depth) : SV_Target0 {
+    depth = zround(i.z) / 65535.0;
+    return shade(i);
+}
+
+// With MSAA the GPU's own depth, per sample, so surfaces that cross stay smooth.
+float4 ps_msaa(VSOut i) : SV_Target0 { return shade(i); }
 
 // The guest's depth buffer over the GPU's, after a primitive the software drew
 // (it wrote depth into VRAM only): T holds one 16-bit depth per PSP pixel of a
