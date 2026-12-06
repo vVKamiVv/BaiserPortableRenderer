@@ -15,10 +15,12 @@ static int64_t edge(const psp_vertex *p, const psp_vertex *q, int64_t x, int64_t
     return ((int64_t)q->x - p->x) * (y - p->y) - ((int64_t)q->y - p->y) * (x - p->x);
 }
 
-/* TFLT's minify or magnify filter from texels per pixel. */
+/* TFLT's minify or magnify filter from texels per pixel, TEXLEVEL's bias
+ * included. Draws that need a mip level or a per-pixel choice (slope mode)
+ * don't reach here: the backend draws them in software. */
 static float tex_linear(const psp_draw_state *st, float dudx, float dvdy) {
     if (!st->tex_enable) return 0.0f;
-    return (fabsf(dudx) >= 1.0625f || fabsf(dvdy) >= 1.0625f ? st->tex_min_linear : st->tex_mag_linear) ? 1.0f : 0.0f;
+    return psp_tex_select(st, dudx, dvdy, 1.0f, NULL, NULL) ? 1.0f : 0.0f;
 }
 
 /* A vertex at pixel position (sx, sy), depth z (0..65535). w > 0 makes the

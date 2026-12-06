@@ -142,7 +142,7 @@ void bpr_retransform(const psp_xform *xf, const psp_vertex *in, int n, int fog, 
             v[r] = V[r] * w[0] + V[3 + r] * w[1] + V[6 + r] * w[2] + V[9 + r];
         for (int r = 0; r < 4; r++)
             o.clip[r] = P[r] * v[0] + P[4 + r] * v[1] + P[8 + r] * v[2] + P[12 + r];
-        if (fog) o.fog = (v[2] + xf->fog_end) * xf->fog_slope;
+        if (fog) o.fog = psp_fog(xf, v[2]);
         o.behind = !psp_project(xf, o.clip, &o);
         out[i] = o;
     }
