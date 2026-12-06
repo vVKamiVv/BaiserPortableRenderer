@@ -224,6 +224,9 @@ static void pace(void) {
 }
 
 static void pace_report(void) {
+    static int done;
+    if (done) return;
+    done = 1;
     const SDL_DisplayMode *m = SDL_GetCurrentDisplayMode(SDL_GetDisplayForWindow(g_win));
     fprintf(stderr, "bpr pacing: %u presents, display %.0f Hz, %u vblanks without a picture; ms:", g_paced,
             m ? (double)m->refresh_rate : 0.0, g_unshown);
@@ -248,6 +251,7 @@ void bpr_window_run(int (*quit)(void)) {
             switch (e.type) {
             case SDL_EVENT_QUIT:
             case SDL_EVENT_WINDOW_CLOSE_REQUESTED:
+                if (pacing) pace_report();      /* first: once closed, a host may end the process */
                 SDL_SetAtomicInt(&g_closed, 1);
                 break;
             case SDL_EVENT_GAMEPAD_ADDED:
