@@ -6,6 +6,7 @@
 
 #include <math.h>
 #include <stdint.h>
+#include <string.h>
 
 #define SUB 16      /* 12.4 positions: 16 subpixels per pixel */
 
@@ -224,4 +225,49 @@ int bpr_line(const psp_vertex *a, const psp_vertex *b, const psp_draw_state *st,
                    a->fog + (b->fog - a->fog) * t, lin, tw, th, out + n);
     }
     return n;
+}
+
+void bpr_split(int prim, const psp_vertex *v, int count, int piece, psp_vertex *scratch,
+               void (*fn)(void *ctx, const psp_vertex *v, int count), void *ctx) {
+    if (count <= piece) { fn(ctx, v, count); return; }
+    if (prim == PSP_PRIM_TRIANGLE_FAN) {        /* the first vertex again, in front of each piece */
+        scratch[0] = v[0];
+        for (int i = 1; i + 1 < count; i += piece - 2) {
+            const int n = count - i < piece - 1 ? count - i : piece - 1;
+            memcpy(scratch + 1, v + i, (size_t)n * sizeof *v);
+            fn(ctx, scratch, n + 1);
+        }
+        return;
+    }
+    /* A strip shares two vertices and starts each piece on an even one, so each
+     * triangle keeps its winding; lists split on whole primitives. */
+    const int overlap = prim == PSP_PRIM_TRIANGLE_STRIP ? 2 : 0;
+    for (int i = 0; i + overlap < count; i += piece - overlap)
+        fn(ctx, v + i, count - i < piece ? count - i : piece);
+}
+
+int bpr_line_smooth(const psp_vertex *a, const psp_vertex *b, const psp_draw_state *st, int tw, int th,
+                    bpr_vert *out) {
+    if (a->behind || b->behind) return 0;
+    int64_t dx = (int64_t)b->x - a->x, dy = (int64_t)b->y - a->y;
+    const int64_t adx = dx < 0 ? -dx : dx, ady = dy < 0 ? -dy : dy;
+    const int64_t steps = (adx > ady ? adx : ady) / SUB;
+    if (!steps) return 0;
+    if (dx < 0 && dx >= -SUB) dx++;     /* where bpr_line starts and runs, as its pixels' path */
+    if (dy < 0 && dy >= -SUB) dy++;
+    const float x0 = (float)(a->x > b->x ? a->x - 1 : a->x) / SUB, y0 = (float)(a->y > b->y ? a->y - 1 : a->y) / SUB;
+    const float x1 = x0 + (float)dx / SUB, y1 = y0 + (float)dy / SUB;
+    const int major_x = adx > ady;      /* a pixel wide across the other axis, as its pixels are */
+    const float ox = major_x ? 0.0f : 1.0f, oy = major_x ? 1.0f : 0.0f;
+    const float lin = tex_linear(st, (b->u - a->u) / (float)steps, (b->v - a->v) / (float)steps);
+    const uint32_t ca = st->gouraud ? a->rgba : b->rgba;
+    const float wa = a->w > 0 ? a->w : 1.0f, wb = b->w > 0 ? b->w : 1.0f;    /* attributes perspective-correct */
+    bpr_vert s0, s1, e0, e1;
+    put(&s0, x0, y0, a->z, wa, ca, a->u, a->v, a->fog, lin, tw, th);
+    put(&s1, x0 + ox, y0 + oy, a->z, wa, ca, a->u, a->v, a->fog, lin, tw, th);
+    put(&e0, x1, y1, b->z, wb, b->rgba, b->u, b->v, b->fog, lin, tw, th);
+    put(&e1, x1 + ox, y1 + oy, b->z, wb, b->rgba, b->u, b->v, b->fog, lin, tw, th);
+    out[0] = s0; out[1] = e0; out[2] = s1;
+    out[3] = e0; out[4] = e1; out[5] = s1;
+    return 6;
 }

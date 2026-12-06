@@ -34,19 +34,23 @@ the GPU re-reads them), and every GPU frame can be checked against the software 
 
 The GPU side follows the software rasterizer's rules rather than the GPU's own: the GE's 7/16
 sample point, its sprite and line coverage, culling on 12.4 positions, flat shading from the last
-vertex, near-plane cutting (`src/prims.c`), and per-pixel integer maths for the texture function,
+vertex, near-plane cutting, and pieces for a primitive too long for one batch (`src/prims.c`), and per-pixel integer maths for the texture function,
 1/16 bilinear weights, alpha test, fog, dither and 16-bit framebuffer formats
 (`shaders/ge.hlsl`). Textures are decoded on the CPU by psprecomp and cached by address, format
 and CLUT contents. Depth test and blending are fixed function; a source factor that needs no
 destination is applied in the shader with the software's rounding, and a dithered source term
 below 0 gets a second pass, since a colour target can't hold a negative value. The doubled-alpha
-blend factors are approximated and counted (`bpr_backend_report`).
+blend factors are approximated and counted (`bpr_backend_report`). A primitive with a stencil test,
+a logic op other than copy, a colour test or a write mask that keeps part of a channel is drawn
+by the software into VRAM, which then replaces the GPU target (counted in the same report).
 
 Before `init`, `bpr_backend_options(scale, msaa, full_colour)` sets the picture's size (1 to 8
 times the PSP's, or 0 for enough to cover the display's height), multisample anti-aliasing (2, 4
-or 8 samples, fewer if the GPU can't) and full colour (no dithering or 16-bit rounding). The
+or 8 samples, fewer if the GPU can't; if a game's worth of targets doesn't fit in GPU memory, `init`
+lowers MSAA, then the scale, and says so) and full colour (no dithering or 16-bit rounding). The
 software rasterizer keeps drawing guest VRAM at 1x; VRAM the CPU wrote is drawn into the scaled
-target nearest-neighbour. When scaled, `BPR_CHECK` compares each scale x scale block's mean with
+target nearest-neighbour. Above 1x a line is one straight quad, a PSP pixel wide across its minor
+axis, rather than PSP-sized steps (`bpr_line_smooth`); points stay one PSP pixel. When scaled, `BPR_CHECK` compares each scale x scale block's mean with
 the software pixel, so edges differ (a mean of about 0.7 in Persona's dungeon at 2x and 4x).
 
 `bpr_backend_textures(pack, dump)`, also before `init`, loads a texture replacement pack in
@@ -124,10 +128,10 @@ camera hook moved it) half a frame later.
 4. Smooth frame rates: in-between frames from interpolated camera and object matrices, or from
    a host's camera hook, for games whose logic runs at 30 or 60 fps (in place, opt-in:
    `bpr_backend_smooth`).
-5. The rest of the GE, for games that use it: stencil (the framebuffer alpha), colour test,
-   logic ops, write masks, skinning, patches, block transfers, mip levels and
-   texture projection. Each is added to psprecomp's software rasterizer first (its
-   `docs/RENDERER.md`, "Not yet built"), then here.
+5. The rest of the GE, for games that use it (in progress): stencil, colour test, logic ops, write
+   masks, skinning and block transfers are in psprecomp's software rasterizer, and drawn here
+   through it; patches, mip levels and texture projection are next. Each is added to the
+   software rasterizer first (its `docs/RENDERER.md`, "Not yet built"), then here.
 
 ## Building
 
