@@ -20,7 +20,7 @@ struct VSOut {
     [[vk::location(0)]] noperspective float4 col : TEXCOORD0;   // the GE doesn't correct colour
     [[vk::location(1)]] float2 uv : TEXCOORD1;                  // ...but does texture coordinates
     [[vk::location(2)]] noperspective float fog : TEXCOORD2;
-    [[vk::location(3)]] nointerpolation float lin : TEXCOORD3;
+    [[vk::location(3)]] nointerpolation float lin : TEXCOORD3;  // the software's sampling choice (prims.h)
 };
 
 VSOut vs_main(VSIn i) {
@@ -42,6 +42,7 @@ VSOut vs_main(VSIn i) {
     int4  dith[4];  // the dither matrix, row by row
     uint4 u2;       // MINZ, MAXZ, the target's scale
     float4 u3;      // u and v scale: a pack's image over the texture's texels; its levels
+    uint4 u4;       // colour test: function (0 never, 2 equal, 3 not equal), reference, mask
 };
 
 #define F_CLEAR     (1u << 0)
@@ -64,6 +65,8 @@ VSOut vs_main(VSIn i) {
 #define F_NEAREST   (1u << 22)   // a texture pack's [filtering] says nearest...
 #define F_LINEAR    (1u << 23)   // ...or linear
 #define F_VIDEO     (1u << 24)   // a video frame drawn larger than the PSP's: Catmull-Rom
+#define F_CTEST     (1u << 25)   // the colour test
+#define F_MIPS      (1u << 26)   // the game's mip levels, chosen per primitive as the software does
 
 int4 unpack(uint c) { return int4(c & 255u, (c >> 8) & 255u, (c >> 16) & 255u, c >> 24); }
 int mul8(int a, int b) { return (a * b + 127) / 255; }
@@ -223,9 +226,14 @@ float4 ps_main(VSOut i) : SV_Target0 {
             if (abs(uv.x - g.x) < 1.0 / 1024.0) uv.x = g.x;
             if (abs(uv.y - g.y) < 1.0 / 1024.0) uv.y = g.y;
             int4 t;
-            const bool lin = (fl & F_LINEAR) != 0 || ((fl & F_NEAREST) == 0 && i.lin != 0.0);
+            const uint sel = (uint)i.lin;
+            const bool lin = (fl & F_LINEAR) != 0 || ((fl & F_NEAREST) == 0 && (sel & 1u) != 0);
             if (fl & F_VIDEO) {
                 t = bicubic(uv);
+            } else if (fl & F_MIPS) {   // the software's tex_sample: a level, or two by 1/16 steps
+                int l = (int)((sel >> 1) & 7u), f = (int)(sel >> 4);
+                t = sample_level(l, uv, lin);
+                if (f > 0) t = (t * (16 - f) + sample_level(l + 1, uv, lin) * f) >> 4;
             } else if (u3.z > 1.0) {
                 int l0 = (int)floor(lod), l1 = min(l0 + 1, (int)u3.z - 1), f = (int)((lod - l0) * 16.0);
                 t = sample_level(l0, uv, lin);
@@ -240,6 +248,11 @@ float4 ps_main(VSOut i) : SV_Target0 {
             int f = i.fog >= 1.0 ? 255 : (i.fog > 0.0 ? (int)(i.fog * 256.0) : 0);
             int3 fc = unpack(u0.z).rgb;
             c.rgb = (c.rgb * f + fc * (255 - f) + 255) / 256;
+        }
+        if (fl & F_CTEST) {
+            uint rgb = (uint)c.r | (uint)c.g << 8 | (uint)c.b << 16, m = u4.z;
+            bool eq = (rgb & m) == (u4.y & m);
+            if (u4.x == 0u || (u4.x == 2u && !eq) || (u4.x == 3u && eq)) discard;
         }
         if (fl & F_PREMUL) {
             uint code = (fl >> F_SRC) & 15u;

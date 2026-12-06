@@ -14,7 +14,8 @@ typedef struct {
     float col[4];       /* 0..255 */
     float uv[2];        /* texels */
     float fog;
-    float lin;          /* 1: bilinear, 0: nearest */
+    float lin;          /* the software's sampling choice: bit 0 bilinear, bits 1-3 the mip
+                           level, bits 4-7 the 1/16 toward the next */
 } bpr_vert;
 
 /* Most vertices bpr_triangles can write for `count` input vertices. */

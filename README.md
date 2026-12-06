@@ -42,25 +42,36 @@ The GPU side follows the software rasterizer's rules rather than the GPU's own: 
 sample point, its sprite and line coverage, culling on 12.4 positions, flat shading from the last
 vertex, near-plane cutting, and pieces for a primitive too long for one batch (`src/prims.c`), and per-pixel integer maths for the texture function,
 1/16 bilinear weights, alpha test, fog, dither and 16-bit framebuffer formats
-(`shaders/ge.hlsl`). Textures are decoded on the CPU by psprecomp and cached by address, format
-and CLUT contents. Depth test and blending are fixed function; a source factor that needs no
+(`shaders/ge.hlsl`), as well as the colour test. Textures are decoded on the CPU by psprecomp and
+cached by address, format and CLUT contents; when the cache is half full, the textures not drawn
+in the last 60 frames are let go (all of them, if that frees too little). The game's mip levels are drawn on the GPU when each is half the
+size of the one before and they share one palette; the level, and the 1/16 step toward the next,
+is chosen per triangle as the software chooses it. A projected texture (texture projection) is
+drawn on the GPU as well, its u and v divided by q at each vertex. Depth test and blending are fixed function; a source factor that needs no
 destination is applied in the shader with the software's rounding, and a dithered source term
 below 0 gets a second pass, since a colour target can't hold a negative value. The doubled-alpha
 blend factors are approximated and counted (`bpr_backend_report`). A primitive with a stencil test,
-a logic op other than copy, a colour test, a write mask that keeps part of a channel, a
-mipmapped texture or a projected one is drawn by the software into VRAM, which then replaces
-the GPU target (counted in the same report). The first such primitive turns software drawing on
-for the rest of the run, after VRAM gets the GPU's pictures; depth in VRAM is then as it was, so
-until the game clears its depth buffer a depth-tested primitive there may be off. The depth buffer is loaded from VRAM the same way:
+a logic op other than copy, a write mask that keeps part of a channel, slope-mode mip levels,
+mip levels the GPU path doesn't draw (sizes that don't halve, a palette per level) or a projected
+vertex with q <= 0 is drawn by the software, one primitive at a time: the target's picture goes to
+VRAM, the software draws the primitive there, and the box it can cover goes back to the GPU before
+the next GPU draw (counted in the same report). The GPU draws everything else. Depth in VRAM is
+what the software last left there, so until the game clears its depth buffer a depth-tested
+primitive drawn this way may be off. The depth buffer is loaded from VRAM the same way:
 when it is new, after such a primitive wrote depth, and after the CPU wrote there.
 Depth is interpolated by the GPU, so where two primitives have the same 16-bit depth along an
 edge they share and the game tests with a strict function (GREATER, LESS), the GPU can let the
-second one through on a pixel the software keeps for the first: a one-pixel line in rare frames.
+second one through on a pixel the software keeps for the first: a one-pixel line in rare frames. Each
+flush's vertices and uploads go through one transfer buffer kept from flush to flush, and a draw
+sets only the scissor, blend constants, uniforms and texture that differ from the draw before;
+together these made a headless walk through Persona's dungeon, GPU only, about 12% faster.
 
 Before `init`, `bpr_backend_options(scale, msaa, full_colour)` sets the picture's size (1 to 8
 times the PSP's, or 0 for enough to cover the display's height), multisample anti-aliasing (2, 4
 or 8 samples, fewer if the GPU can't; if a game's worth of targets doesn't fit in GPU memory, `init`
-lowers MSAA, then the scale, and says so) and full colour (no dithering or 16-bit rounding). VRAM
+lowers MSAA, then the scale, and says so) and full colour (no dithering or 16-bit rounding). With
+MSAA the samples are resolved into the picture once, when something reads it (the window, a
+check, a copy-back), not after every batch. VRAM
 stays at 1x; VRAM the CPU wrote is drawn into the scaled target nearest-neighbour. Above 1x a line is one straight quad, a PSP pixel wide across its minor
 axis, rather than PSP-sized steps (`bpr_line_smooth`); points stay one PSP pixel. When scaled, `BPR_CHECK` compares each scale x scale block's mean with
 the software pixel, so edges differ (a mean of about 0.7 in Persona's dungeon at 2x and 4x).
@@ -75,7 +86,10 @@ KTX2 file), `[hashranges]`, `[filtering]`, `[reducehashranges]`, the `[games]` o
 (`bpr_backend_game` gives the disc ID) and the options `video` and `skipLastDXT1Blocks128x64` /
 `128x128` are read. A replaced texture's levels are drawn on the GPU, trilinear, whatever mip
 levels the game set; one hashed over a `[hashranges]` part is padded with transparent black to
-the whole texture. Textures a video was decoded into (below) are left alone unless the
+the whole texture, each of its levels alike. Pack images are kept on the GPU within a budget,
+`BPR_PACK_MB` (512 by default, 0 for no limit): over it, the images drawn longest ago are let go
+(never one drawn this frame or the last) and loaded again when next drawn; the report counts
+them. Textures a video was decoded into (below) are left alone unless the
 pack sets `video`. `dump` saves each decoded texture as a PNG under the name a pack would give
 it. The rules were learned from PPSSPP's texture replacer and written fresh (`src/texpack.c`,
 `src/image.c`); xxHash is written from its published spec. The hashes match PPSSPP's and
@@ -124,17 +138,19 @@ The window then presents at every refresh and draws the newest frame again for t
   matrix that moves more than 2000 units or turns more than 0.75 between frames counts as a cut
   and is not blended.
 
-A redraw starts from black, so only a frame that begins by covering the 480 columns shown (clear
-sprites, or VRAM the CPU wrote) is drawn again; a frame that repaints only part of its buffer is
-shown as the game drew it. A kept frame must still see the textures it was drawn with, so while
+A frame that begins by covering the 480 columns shown (clear sprites, or VRAM the CPU wrote) is
+drawn again from black. A frame that repaints only part of its buffer is drawn again from a copy
+of the buffer taken before its first primitive (not with MSAA, whose samples can't be copied:
+such a frame is shown as the game drew it). A frame with a primitive the software drew is not
+kept, since a redraw would leave that primitive out. A kept frame must still see the textures it was drawn with, so while
 smoothing is on, texels that change (and VRAM snapshots) go into a new GPU buffer, and the old
 one is released three kept frames later, when no kept frame can name it. `bpr_backend_report`
 counts both.
 
 Fog is computed again for a primitive drawn through other matrices (psprecomp's `psp_xform`
 carries FOG1 and FOG2). To check it headless, `BPR_REDRAW_CHECK=1` (which turns smoothing on)
-draws each shown frame again as it was and compares it with the game's picture, which should
-match exactly, and compares a frame the camera hook moved on by one game frame with the game's
+draws each shown frame again as it was (into a picture of its own, never shown in the window)
+and compares it with the game's picture, which should match exactly, and compares a frame the camera hook moved on by one game frame with the game's
 next one. `BPR_REDRAW_DIR=<folder>` (the folder must exist) with `BPR_CHECK_FROM=<frame>` saves
 40 frames as PPM: `fNNNNNN_game` as the game drew it, and `fNNNNNN_half` (or `_half_cam` when the
 camera hook moved it) half a frame later.
@@ -153,8 +169,9 @@ camera hook moved it) half a frame later.
    `bpr_backend_smooth`).
 5. The rest of the GE, for games that use it (done): stencil, colour test, logic ops, write
    masks, skinning, block transfers, mip levels, texture projection and environment mapping are
-   in psprecomp's software rasterizer, and drawn here through it (environment mapping on the GPU
-   too); Bezier and spline patches reach the backend as triangles, lines or points. Each was added to the
+   in psprecomp's software rasterizer. The colour test, environment mapping, texture projection
+   and mip levels that halve with one palette are drawn on the GPU; the rest is drawn here
+   through the software, a primitive at a time. Bezier and spline patches reach the backend as triangles, lines or points. Each was added to the
    software rasterizer first (its `docs/RENDERER.md`, "Later GE features"), then here.
 
 ## Building
