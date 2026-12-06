@@ -5,6 +5,7 @@
 #include "psprecomp/hle.h"
 
 #include <SDL3/SDL.h>
+#include <stdio.h>
 
 #define W 480
 #define H 272
@@ -207,7 +208,33 @@ int bpr_window_open(const char *title, int scale) {
     return -1;
 }
 
+/* BPR_PACING=1: when the window closes, the times between presents (in ms, a
+ * count for each) and the vblanks that passed with no picture of their own. */
+static unsigned g_pace[41], g_paced, g_unshown;
+static Uint64 g_pace_last;
+
+static void pace(void) {
+    const Uint64 now = SDL_GetTicksNS();
+    if (g_pace_last) {
+        const unsigned ms = (unsigned)((now - g_pace_last + 500000) / 1000000);
+        g_pace[ms < 40 ? ms : 40]++;
+        g_paced++;
+    }
+    g_pace_last = now;
+}
+
+static void pace_report(void) {
+    const SDL_DisplayMode *m = SDL_GetCurrentDisplayMode(SDL_GetDisplayForWindow(g_win));
+    fprintf(stderr, "bpr pacing: %u presents, display %.0f Hz, %u vblanks without a picture; ms:", g_paced,
+            m ? (double)m->refresh_rate : 0.0, g_unshown);
+    for (int i = 0; i <= 40; i++)
+        if (g_pace[i]) fprintf(stderr, " %s%d:%u", i == 40 ? ">=" : "", i, g_pace[i]);
+    fprintf(stderr, "\n");
+}
+
 void bpr_window_run(int (*quit)(void)) {
+    const char *pacing_env = SDL_getenv("BPR_PACING");
+    const int pacing = pacing_env && pacing_env[0] == '1';
     SDL_Gamepad *pad = NULL;
     int filter = SHARP;
     uint64_t shown = ~0ull;                     /* the vblank whose picture is on screen */
@@ -250,11 +277,14 @@ void bpr_window_run(int (*quit)(void)) {
          * gets one (vsync paces the loop). */
         const uint64_t v = psp_display_vblanks();
         if (bpr_backend_smoothing() || v != shown || redraw || SDL_GetTicks() - shown_at >= 100) {
+            if (pacing && shown != ~0ull && v > shown + 1) g_unshown += (unsigned)(v - shown - 1);
             shown = v;
             shown_at = SDL_GetTicks();
             present(filter);
+            if (pacing) pace();
         }
     }
+    if (pacing) pace_report();
     SDL_SetAtomicInt(&g_closed, 1);
 }
 
