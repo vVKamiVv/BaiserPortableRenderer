@@ -167,7 +167,7 @@ On Linux, SDL3 needs the X11, Wayland and audio dev packages listed there.
 
 ## Licence
 
-MIT. See [LICENSE](LICENSE). psprecomp is MIT as well (copyright sp00nznet).
+Apache-2.0. See [LICENSE](LICENSE) and [NOTICE](NOTICE). psprecomp is MIT (copyright sp00nznet).
 
 The GE's behaviour and the texture-pack format follow
 [PPSSPP](https://github.com/hrydgard/ppsspp), read as a reference and written fresh: no PPSSPP
