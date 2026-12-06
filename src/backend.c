@@ -950,6 +950,13 @@ static SDL_GPUBlendFactor ge_factor(int code, int is_src) {
     }
 }
 
+/* A factor on a 565 target, which keeps no alpha: the software blends with a
+ * destination alpha of 0 there, whatever the GPU target's alpha byte holds. */
+static SDL_GPUBlendFactor no_dst_alpha(SDL_GPUBlendFactor f) {
+    return f == SDL_GPU_BLENDFACTOR_DST_ALPHA ? SDL_GPU_BLENDFACTOR_ZERO
+         : f == SDL_GPU_BLENDFACTOR_ONE_MINUS_DST_ALPHA ? SDL_GPU_BLENDFACTOR_ONE : f;
+}
+
 static const SDL_GPUCompareOp ZFUNC[8] = {
     SDL_GPU_COMPAREOP_NEVER, SDL_GPU_COMPAREOP_ALWAYS, SDL_GPU_COMPAREOP_EQUAL, SDL_GPU_COMPAREOP_NOT_EQUAL,
     SDL_GPU_COMPAREOP_LESS, SDL_GPU_COMPAREOP_LESS_OR_EQUAL, SDL_GPU_COMPAREOP_GREATER,
@@ -1069,9 +1076,10 @@ static void gpu_draw(int prim, const psp_vertex *v, int count, const psp_draw_st
     int soft = keep == ~0u;             /* a write mask keeping part of a channel */
     if (!st->clear) {
         soft |= st->stest || (st->logic && st->logic_op != 3);
-        /* 2 * Ad or 1 - 2 * Ad: no GPU factor, and the target's alpha can't be doubled in place. */
-        soft |= st->blend && st->blend_op <= 2 && (st->blend_src == 8 || st->blend_src == 9 ||
-                                                   st->blend_dst == 8 || st->blend_dst == 9);
+        /* 2 * Ad or 1 - 2 * Ad: no GPU factor, and the target's alpha can't be doubled in place
+         * (565 has none: no_dst_alpha). */
+        soft |= st->blend && st->blend_op <= 2 && g_t[g_cur].fmt != 0 &&
+                (st->blend_src == 8 || st->blend_src == 9 || st->blend_dst == 8 || st->blend_dst == 9);
         if (st->tex_enable) {
             soft |= st->tex_level_mode == 2 || gpu_levels(st) < 0;  /* slope mode: a level per pixel */
             for (int i = 0; st->tex_proj && i < count; i++) soft |= !(v[i].q > 0.0f);   /* q > 0: prims.c's w / q */
@@ -1165,7 +1173,8 @@ static void gpu_draw(int prim, const psp_vertex *v, int count, const psp_draw_st
             /* A doubled source alpha as the GPU's source alpha: only one factor reads it (a source
              * factor made in the shader reads none, and min and max read neither). */
             if (dc == 6 || dc == 7 || (!(fl & F_PREMUL) && (s == 6 || s == 7))) fl |= F_ADOUBLE;
-            if (!exact) g_inexact++;
+            if (t->fmt == 0) { sf = no_dst_alpha(sf); df = no_dst_alpha(df); }
+            if (!exact && op != 3 && op != 4) g_inexact++;      /* min and max read no factor */
             key |= 1u | (uint32_t)sf << 1 | (uint32_t)df << 5 | (uint32_t)OP[op < 5 ? op : 4] << 9;
         }
     }
