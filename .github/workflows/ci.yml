@@ -10,7 +10,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [windows-latest, ubuntu-latest]   # macOS left out for now: its runner minutes cost the most
+        os: [windows-latest, ubuntu-latest]   # macOS left out for now
     steps:
       - uses: actions/checkout@v4
         with:
