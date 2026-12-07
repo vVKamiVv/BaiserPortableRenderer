@@ -106,7 +106,10 @@ blend whose two terms the GPU would round together where the software rounds eac
 on a GPU whose blend unit rounds a product unlike the software: `init` draws two blends to find
 out, and AMD's integrated Radeon rounds some a step low where NVIDIA's don't), the stencil
 test and its operations (the alpha byte is the stencil; the pixels the stencil test fails, and
-those it passes where depth fails, get passes of their own before the draw), logic ops and a
+those it passes where depth fails, get passes of their own before the draw; a test every pixel
+passes, whose operations keep the stencil or set it to zero or the reference, and none for pixels
+depth fails, reads nothing: the shader writes that constant as alpha, unless the GPU's blend takes
+the source alpha as a factor), logic ops and a
 write mask that keeps part of a channel. A primitive whose triangles overlap each other is drawn
 in runs that don't, each copying the target again, so each pixel reads what the triangle before
 left, as the software's do (counted in `bpr_backend_report`). With MSAA the samples are resolved
