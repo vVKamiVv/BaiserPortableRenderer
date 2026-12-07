@@ -93,6 +93,7 @@ typedef struct { uint32_t key; SDL_GPUGraphicsPipeline *p; } pipe;
 typedef struct {
     uint64_t key, hash;
     uint32_t checked;
+    uint32_t lo, hi;                /* the guest bytes its levels span, for tex_written */
     SDL_GPUBuffer *own, *buf;
     int w, h, filter, nlev, seen;
     float sx, sy;
@@ -855,11 +856,15 @@ static const texent *texture(const psp_draw_state *st, int max_v) {
     const uint32_t n = tex_bytes(st);
     const uint8_t *src = psp_mem_ptr(st->tex_addr, n);
     uint64_t h = hash_bytes(0x84222325CBF29CE4ull, src ? src : (const uint8_t *)"", src ? n : 0);
+    e->lo = vram_addr(st->tex_addr);
+    e->hi = e->lo + n;
     for (int l = 1; l <= levels; l++) {
         const psp_draw_state lv = level_state(st, l);
         const uint32_t ln = tex_bytes(&lv);
         const uint8_t *ls = psp_mem_ptr(lv.tex_addr, ln);
         h = hash_bytes(h, ls ? ls : (const uint8_t *)"", ls ? ln : 0);
+        e->lo = SDL_min(e->lo, vram_addr(lv.tex_addr));
+        e->hi = SDL_max(e->hi, vram_addr(lv.tex_addr) + ln);
     }
     if (e->buf && e->hash == h) { e->checked = g_frame; return e; }
     e->filter = e->nlev = 0;
@@ -1236,6 +1241,7 @@ static uint32_t gpu_keep_mask(const psp_draw_state *st) {
 
 static void software_one(const psp_vertex *v, int count, const psp_draw_state *st, int x0, int y0, int x1, int y1);
 static void vram_read(uint32_t addr, uint32_t size);
+static void tex_written(uint32_t addr, uint32_t size);
 static uint32_t vram_addr(uint32_t a);
 static void vram_sync(target *t);
 static void written(target *t, int x0, int x1, int y0, int y1);
@@ -1907,7 +1913,9 @@ static uint32_t as_stored(uint32_t c, int fmt) {
  * when scaled the GPU's picture at full size. */
 /* A picture's first `rows` rows (TW wide, times the scale) of `bpp` bytes a pixel read back,
  * waiting for the GPU; free() it. A depth buffer only whole (Direct3D 12 copies no less). */
+static uint64_t g_dl_ns;            /* time spent in download_bytes: the GPU caught up and read back */
 static void *download_bytes(SDL_GPUTexture *tex, int rows, int bpp) {
+    const Uint64 t0 = SDL_GetTicksNS();
     const int pw = TW * g_scale, ph = rows * g_scale;
     const SDL_GPUTransferBufferCreateInfo ti = { .usage = SDL_GPU_TRANSFERBUFFERUSAGE_DOWNLOAD,
                                                  .size = (Uint32)(pw * ph * bpp) };
@@ -1935,6 +1943,7 @@ static void *download_bytes(SDL_GPUTexture *tex, int rows, int bpp) {
         SDL_CancelGPUCommandBuffer(cmd);
     }
     if (tb) SDL_ReleaseGPUTransferBuffer(g_dev, tb);
+    g_dl_ns += SDL_GetTicksNS() - t0;
     return px;
 }
 
@@ -2373,7 +2382,11 @@ static void bpr_set_target(uint32_t addr, uint32_t stride, int fmt) {
 
 static void bpr_draw(int prim, const psp_vertex *v, int count, const psp_draw_state *st) {
     gpu_draw(prim, v, count, st);       /* first: it may snapshot VRAM as it was before this primitive */
-    if (g_sw || g_cur < 0 || g_one) psp_render_software.draw(prim, v, count, st);    /* < 0: no GPU target, VRAM is shown */
+    if (g_sw || g_cur < 0 || g_one) {   /* < 0: no GPU target, VRAM is shown */
+        psp_render_software.draw(prim, v, count, st);
+        if (g_cur < 0) tex_written(0x04000000u, 0x00200000u);
+        else if (g_one) tex_written(g_t[g_cur].addr, g_t[g_cur].stride * (uint32_t)g_t[g_cur].h * (g_t[g_cur].fmt == 3 ? 4u : 2u));
+    }
     g_one = 0;
 }
 
@@ -2415,6 +2428,7 @@ static void vram_sync(target *t) {
     if (!gpu) return;                   /* still stale: the next read tries again */
     t->stale = 0;
     g_syncs++;
+    tex_written(t->addr, t->stride * (uint32_t)t->dy1 * (t->fmt == 3 ? 4u : 2u));
     long miss = 0;
     const int sc = g_scale, pw = TW * sc;
     const uint32_t bytes = t->fmt == 3 ? 4u : 2u, n = (uint32_t)(sc * sc);
@@ -2489,6 +2503,7 @@ static void zsync(zbuf *zb) {
     if (!gpu) return;                   /* still stale: the next read tries again */
     zb->stale = 0;
     g_zsyncs++;
+    tex_written(zb->addr, zb->zbw * (uint32_t)zb->dy1 * 2u);
     const int xe = SDL_min(zb->dx1, (int)zb->zbw), ye = SDL_min(zb->dy1, zb->h);
     long miss = 0;
     for (int y = zb->dy0; y < ye; y++) {
@@ -2511,6 +2526,17 @@ static void zsync(zbuf *zb) {
     if (miss && !g_zmiss) SDL_Log("bpr check: depth at 0x%08X read back with %ld pixels unlike the software's (the first)", zb->addr, miss);
     g_zmiss += (uint64_t)miss;
     free(gpu);
+}
+
+/* Guest bytes addr..addr + size changed (a picture or depth copied back, a write the host
+ * reported, the software drawing): textures over them are hashed again at their next use,
+ * not taken as checked this frame -- a game drawing into a buffer, texturing from it, then
+ * drawing into it again and texturing from it once more within one frame. */
+static void tex_written(uint32_t addr, uint32_t size) {
+    addr = vram_addr(addr);
+    for (int k = 0; k < MAX_TEX; k++)
+        if (g_tex[k].buf && g_tex[k].checked == g_frame && addr < g_tex[k].hi && addr + size > g_tex[k].lo)
+            g_tex[k].checked = g_frame - 1;
 }
 
 /* VRAM from addr for size bytes is about to be read: targets there the GPU drew since get
@@ -2598,6 +2624,7 @@ static void software_one(const psp_vertex *v, int count, const psp_draw_state *s
  * has stale. A read first gets the GPU's picture into VRAM (vram_read). */
 static void bpr_vram_access(uint32_t addr, uint32_t size, int write) {
     if (!write) { vram_read(addr, size); return; }
+    tex_written(addr, size);
     addr = vram_addr(addr);             /* the CPU writes VRAM through its uncached mirror too */
     for (int i = 0; i < g_nt; i++) {
         target *t = &g_t[i];
@@ -2617,7 +2644,7 @@ static void bpr_vram_access(uint32_t addr, uint32_t size, int write) {
     for (int i = 0; i < g_nz; i++) {
         const uint32_t len = g_z[i].zbw * (uint32_t)g_z[i].h * 2;
         if (!g_z[i].addr || !(addr < g_z[i].addr + len && addr + size > g_z[i].addr)) continue;
-        if (!g_sw) zsync(&g_z[i]);      /* the GPU's depth first: VRAM's then replaces all of it */
+        if (!g_sw || g_check) zsync(&g_z[i]);   /* the GPU's depth first (compared under BPR_CHECK): VRAM's then replaces all of it */
         g_z[i].dirty = 1;
     }
 }
@@ -2642,10 +2669,10 @@ void bpr_backend_report(void) {
             "%llu runs read their target; "
             "%llu pictures copied back to VRAM (%llu pixels unlike the software's); %llu depth buffers copied back "
             "(%llu pixels unlike the software's); "
-            "%llu pack images let go for the budget\n",
+            "%llu pack images let go for the budget; %.1f s waiting on read-backs\n",
             g_nt, g_npipes, (unsigned long long)g_untextured, (unsigned long long)g_soft,
             (unsigned long long)g_dreads, (unsigned long long)g_syncs, (unsigned long long)g_cmiss, (unsigned long long)g_zsyncs,
-            (unsigned long long)g_zmiss, (unsigned long long)g_img_evicted);
+            (unsigned long long)g_zmiss, (unsigned long long)g_img_evicted, (double)g_dl_ns / 1e9);
     if (g_smooth)
         fprintf(stderr, "bpr: frames in between: %u frames kept, %u of them repaint only part, "
                 "%u drawn again from the picture before; %u buffers renewed\n", g_cuts, g_part, g_from_base, g_renewed);

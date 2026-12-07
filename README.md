@@ -42,7 +42,10 @@ one box at a time; a write that covers part of a pixel, or rows begun or ended p
 gets the GPU's picture into VRAM, and so does a change of a framebuffer's stride or format. Depth
 goes back the same way: a read of a depth buffer (the CPU, a block transfer, a texture, as a game
 reads its depth through VRAM's mirror at 0x04600000) first gets the GPU's depth into VRAM, in the
-box the GPU wrote since, and so does a CPU write there before VRAM's depth replaces the GPU's.
+box the GPU wrote since, and so does a CPU write there before VRAM's depth replaces the GPU's
+(compared under `BPR_CHECK`, as pictures are). A host whose CPU writes VRAM untrapped can find
+them by comparing VRAM with a copy, put the old bytes back, report the write, then apply the
+changed bytes, so the GPU's pictures there still go first.
 A multisampled depth buffer can't be read back, so with MSAA every pass also writes the depth as
 the software's at each pixel's centre into a colour target beside the picture, and that is
 resolved and read instead (at an edge, its samples' mean). `BPR_LOW_POWER=1` takes the
@@ -50,7 +53,8 @@ low-power GPU where there are two (headless and in the window), to test on anoth
 well, so VRAM stays exact, at the cost of drawing everything twice; `BPR_CHECK=1` does that and
 checks every GPU frame against the software one over all the target covers (its stride by
 the rows drawn), logging the difference, and compares each picture and depth buffer copied back
-with VRAM, the software's, instead of writing it (counted in `bpr_backend_report`); `BPR_CHECK_DIR`
+with VRAM, the software's, instead of writing it (counted in `bpr_backend_report`, with the time
+spent waiting on read-backs, the check's own included); `BPR_CHECK_DIR`
 saves frames that differ (`bpr/bpr.h`).
 
 The GPU side follows the software rasterizer's rules rather than the GPU's own: the GE's 7/16
@@ -68,7 +72,9 @@ a right side with a truncated division, so a sample on an edge whose opposite ve
 subpixel of it can go the other way. Such a triangle is drawn as its pixel box, and the shader keeps
 the pixels the software's edge tests pass. Drawn larger, the GPU interpolates.
 Textures are decoded on the CPU by psprecomp and
-cached by address, format and CLUT contents; when the cache is half full, the textures not drawn
+cached by address, format and CLUT contents, their bytes hashed at a frame's first use and again
+after VRAM under them changes (a picture copied back, a reported write), as when a game draws into
+a buffer and textures from it twice in a frame; when the cache is half full, the textures not drawn
 in the last 60 frames are let go (all of them, if that frees too little). The game's mip levels are drawn on the GPU, each at its own size
 and a CLUT4 texture's levels with a palette each; the level, and the 1/16 step toward the next,
 is chosen per primitive as the software chooses it, and in slope mode per pixel from the pixel's
