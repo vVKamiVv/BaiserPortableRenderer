@@ -8,7 +8,27 @@
 
 #include "psprecomp/render.h"
 
-/* One GPU vertex, 52 bytes, as shaders/ge.hlsl reads it. */
+/* A triangle as the software's sw_tri takes it, carried by each of its vertices: the shader
+ * computes the software's barycentrics from it (integer edge functions at the 7/16 sample
+ * point, times 1 / area in float) and the attributes from them, so they come out as the
+ * software's. 128 bytes. */
+typedef struct {
+    int32_t pos[6];     /* a, b, c: 12.4 x and y, b and c swapped to the one winding */
+    float inv;          /* 1 / area */
+    uint32_t flags;     /* BPR_EX_* */
+    uint32_t rgba[3];
+    float pq_a;         /* texture projection's q of a, b, c */
+    float z[3], w_a;    /* depth, and w (slope mode) */
+    float fog[3], w_b;
+    float u[3], w_c;
+    float v[3], pq_b;
+    float q[3], pq_c;   /* 1 / w (perspective) */
+} bpr_exact;
+/* BPR_EX_SPRITE: a sprite's u and v as DrawRectangle's, from a's position (pos[0], pos[1]),
+ * u[0] and v[0], and the steps per 16 subpixels in u[1] and v[1]. */
+enum { BPR_EX_ON = 1, BPR_EX_GOURAUD = 2, BPR_EX_PERSP = 4, BPR_EX_PROJ = 8, BPR_EX_SPRITE = 16 };
+
+/* One GPU vertex, 180 bytes, as shaders/ge.hlsl reads it. */
 typedef struct {
     float pos[4];       /* clip space for a target tw x th pixels */
     float col[4];       /* 0..255 */
@@ -18,6 +38,7 @@ typedef struct {
                            level, bits 4-7 the 1/16 toward the next; bit 8: the shader takes
                            it per pixel from sw (slope mode) */
     float sw;           /* the vertex's w, for slope mode */
+    bpr_exact ex;       /* a triangle's (flags 0 for the rest) */
 } bpr_vert;
 
 /* Most vertices bpr_triangles can write for `count` input vertices. */

@@ -898,12 +898,21 @@ static SDL_GPUGraphicsPipeline *make_pipeline(uint32_t key) {
     if (g_npipes == MAX_PIPES) return NULL;
     const SDL_GPUVertexBufferDescription vb = { .slot = 0, .pitch = sizeof(bpr_vert),
                                                 .input_rate = SDL_GPU_VERTEXINPUTRATE_VERTEX };
-    const SDL_GPUVertexAttribute va[4] = {
+    const SDL_GPUVertexAttribute va[12] = {
         { 0, 0, SDL_GPU_VERTEXELEMENTFORMAT_FLOAT4, 0 },
         { 1, 0, SDL_GPU_VERTEXELEMENTFORMAT_FLOAT4, 16 },
         { 2, 0, SDL_GPU_VERTEXELEMENTFORMAT_FLOAT4, 32 },
         { 3, 0, SDL_GPU_VERTEXELEMENTFORMAT_FLOAT, 48 },
+        { 4, 0, SDL_GPU_VERTEXELEMENTFORMAT_UINT4, 52 },      /* bpr_exact: positions, 1 / area, flags */
+        { 5, 0, SDL_GPU_VERTEXELEMENTFORMAT_UINT4, 68 },
+        { 6, 0, SDL_GPU_VERTEXELEMENTFORMAT_UINT4, 84 },      /* colours */
+        { 7, 0, SDL_GPU_VERTEXELEMENTFORMAT_FLOAT4, 100 },
+        { 8, 0, SDL_GPU_VERTEXELEMENTFORMAT_FLOAT4, 116 },
+        { 9, 0, SDL_GPU_VERTEXELEMENTFORMAT_FLOAT4, 132 },
+        { 10, 0, SDL_GPU_VERTEXELEMENTFORMAT_FLOAT4, 148 },
+        { 11, 0, SDL_GPU_VERTEXELEMENTFORMAT_FLOAT4, 164 },
     };
+    SDL_COMPILE_TIME_ASSERT(vert, sizeof(bpr_vert) == 180 && offsetof(bpr_vert, ex) == 52);
     const SDL_GPUColorTargetDescription ct = {
         .format = SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM,
         .blend_state = {
@@ -920,9 +929,9 @@ static SDL_GPUGraphicsPipeline *make_pipeline(uint32_t key) {
     };
     const SDL_GPUGraphicsPipelineCreateInfo pi = {
         .vertex_shader = g_vs,
-        .fragment_shader = (key >> 22) & 1 ? g_pz : g_samples > 1 ? g_pm : g_ps,
+        .fragment_shader = (key >> 22) & 1 ? g_pz : g_samples != SDL_GPU_SAMPLECOUNT_1 ? g_pm : g_ps,
         .vertex_input_state = { .vertex_buffer_descriptions = &vb, .num_vertex_buffers = 1,
-                                .vertex_attributes = va, .num_vertex_attributes = 4 },
+                                .vertex_attributes = va, .num_vertex_attributes = 12 },
         .primitive_type = SDL_GPU_PRIMITIVETYPE_TRIANGLELIST,
         /* No depth clip: the GE clamps depth to 0..65535 instead. */
         .rasterizer_state = { .fill_mode = SDL_GPU_FILLMODE_FILL, .cull_mode = SDL_GPU_CULLMODE_NONE,
@@ -1209,7 +1218,7 @@ static void gpu_draw(int prim, const psp_vertex *v, int count, const psp_draw_st
     if (st->tex_enable && !st->clear) vram_read(st->tex_addr, (uint32_t)st->tex_bw * (uint32_t)st->tex_h * 4u);
     /* What the fixed function can't draw reads the target in the shader (F_DREAD); with MSAA
      * the software draws it, as a copy would need its samples merged. */
-    const int ms = g_samples > 1;
+    const int ms = g_samples != SDL_GPU_SAMPLECOUNT_1;
     int soft = 0, dread = keep == ~0u;  /* a write mask keeping part of a channel */
     if (!st->clear) {
         dread |= st->stest || (st->logic && st->logic_op != 3);
@@ -1376,6 +1385,8 @@ static void gpu_draw(int prim, const psp_vertex *v, int count, const psp_draw_st
         d.u.u6[3] = (uint32_t)(st->tex_min_linear != 0) | (uint32_t)(st->tex_mag_linear != 0) << 1 |
                     (uint32_t)(st->tex_mip_linear != 0) << 2;
     }
+    /* At the PSP's size without MSAA a pixel is the software's: triangles take its barycentrics. */
+    if (g_scale == 1 && g_samples == SDL_GPU_SAMPLECOUNT_1) d.u.u6[3] |= 8u;
     d.u.u1[2] = (uint32_t)(st->atest_func & 7) | (uint32_t)(st->atest_ref & 0xFF) << 8 |
                 (uint32_t)(st->atest_mask & 0xFF) << 16;
     d.u.u1[3] = st->blend_sfix;
@@ -2075,7 +2086,7 @@ static void bpr_set_target(uint32_t addr, uint32_t stride, int fmt) {
         g_t[i] = (target){ addr, stride, fmt, tex, ms, snap, 1 };
         g_t[i].h = SH;
     } else if (g_t[i].stride != stride || g_t[i].fmt != fmt) {
-        if (g_t[i].stale && !g_sw) vram_sync(&g_t[i]);     /* the GPU's picture, in the old layout, before VRAM replaces it */
+        if (g_t[i].stale && (!g_sw || g_check)) vram_sync(&g_t[i]);   /* the GPU's picture, in the old layout, before VRAM replaces it */
         g_t[i].stride = stride;
         g_t[i].fmt = fmt;
         g_t[i].dirty = 1;
@@ -2139,25 +2150,24 @@ static void vram_sync(target *t) {
                 }
             const uint32_t r = (acc[0] + n / 2) / n, g = (acc[1] + n / 2) / n, b = (acc[2] + n / 2) / n,
                            a = (acc[3] + n / 2) / n;
+            /* The pixel as VRAM stores it: what is written, and what the check compares. */
+            const uint32_t c = bytes == 4 ? r | g << 8 | b << 16 | a << 24
+                             : t->fmt == 0 ? r >> 3 | (g >> 2) << 5 | (b >> 3) << 11
+                             : t->fmt == 1 ? r >> 3 | (g >> 3) << 5 | (b >> 3) << 10 | (a >> 7) << 15
+                                           : r >> 4 | (g >> 4) << 4 | (b >> 4) << 8 | (a >> 4) << 12;
             if (g_sw) {
                 uint32_t v = 0;
                 memcpy(&v, row + x * bytes, bytes);
+                const uint32_t ce = bytes == 2 ? psp_color_expand(c, t->fmt) : c;
                 if (bytes == 2) v = psp_color_expand(v, t->fmt);
-                const uint32_t c = as_stored(r | g << 8 | b << 16 | a << 24, t->fmt);
                 int off = 0;
                 for (int k = 0; k < 3; k++) {     /* colour: alpha is the stencil's */
-                    const int dk = (int)((c >> (8 * k)) & 0xFF) - (int)((v >> (8 * k)) & 0xFF);
+                    const int dk = (int)((ce >> (8 * k)) & 0xFF) - (int)((v >> (8 * k)) & 0xFF);
                     off |= dk > 8 || dk < -8;
                 }
                 miss += off;
-            } else if (bytes == 4) {
-                const uint32_t c = r | g << 8 | b << 16 | a << 24;
-                memcpy(row + x * 4, &c, 4);
             } else {
-                const uint16_t c = (uint16_t)(t->fmt == 0 ? r >> 3 | (g >> 2) << 5 | (b >> 3) << 11
-                                            : t->fmt == 1 ? r >> 3 | (g >> 3) << 5 | (b >> 3) << 10 | (a >> 7) << 15
-                                                          : r >> 4 | (g >> 4) << 4 | (b >> 4) << 8 | (a >> 4) << 12);
-                memcpy(row + x * 2, &c, 2);
+                memcpy(row + x * bytes, &c, bytes);     /* little-endian: the low bytes */
             }
         }
     }
@@ -2179,7 +2189,7 @@ static uint32_t vram_addr(uint32_t a) {
  * pixels that differ counted (g_zmiss). Not with MSAA, whose samples can't be read back:
  * VRAM keeps what it had. */
 static void zsync(zbuf *zb) {
-    if (!zb->stale || g_samples > 1) return;
+    if (!zb->stale || g_samples != SDL_GPU_SAMPLECOUNT_1) return;
     flush();
     const int d16 = g_zfmt == SDL_GPU_TEXTUREFORMAT_D16_UNORM, sc = g_scale, k = sc * 7 / 16, pw = TW * sc;
     uint8_t *gpu = download_bytes(zb->tex, TH, d16 ? 2 : 4);
@@ -2258,7 +2268,7 @@ static void software_one(const psp_vertex *v, int count, const psp_draw_state *s
     g_soft++;
     g_one = 1;
     g_rec.ok = 0;                       /* not kept: a redraw would leave this primitive out */
-    if (t->stale && !g_sw) vram_sync(t);
+    if (t->stale && (!g_sw || g_check)) vram_sync(t);     /* compared under BPR_CHECK */
     int bx0 = x1 + 1, by0 = y1 + 1, bx1 = x0 - 1, by1 = y0 - 1;   /* the vertices' box, a pixel wider */
     for (int i = 0; i < count; i++) {
         if (v[i].behind) { bx0 = x0; by0 = y0; bx1 = x1; by1 = y1; break; }
@@ -2276,7 +2286,7 @@ static void software_one(const psp_vertex *v, int count, const psp_draw_state *s
      * or all the software draws: else VRAM's would replace the GPU's this frame. */
     const int z = st->zaddr && st->zbw > 0 ? zbuf_for(st->zaddr) : -1;
     if (z >= 0) {
-        if (!g_sw) zsync(&g_z[z]);
+        if (!g_sw || g_check) zsync(&g_z[z]);
         if ((st->clear ? st->clear_depth : st->zwrite) && (g_sw || st->clear || !g_z[z].stale)) {
             g_z[z].dirty = 1;
             g_z[z].zbw = (uint32_t)st->zbw;
@@ -2305,7 +2315,7 @@ static void bpr_vram_access(uint32_t addr, uint32_t size, int write) {
          * VRAM there has to be current first. */
         const int wider = s % bytes || (e + 1) % bytes || (y1 - y0 > 1 && (s % rowb || (e + 1) % rowb));
         if (y1 - y0 > 1) { x0 = 0; x1 = (int)t->stride; }
-        if (wider && t->stale && !g_sw) vram_sync(t);
+        if (wider && t->stale && (!g_sw || g_check)) vram_sync(t);
         written(t, x0, x1, y0, y1);
     }
     for (int i = 0; i < g_nz; i++) {

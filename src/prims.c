@@ -40,6 +40,33 @@ static void put(bpr_vert *o, float sx, float sy, float z, float w, uint32_t rgba
     o->fog = fog;
     o->lin = lin;
     o->sw = 0.0f;
+    memset(&o->ex, 0, sizeof o->ex);
+}
+
+/* The triangle as sw_tri takes it (bpr_exact): b and c swapped when it winds the other way,
+ * area as its edge function's. Off where an edge function inside could pass 32 bits. */
+static void exact(const psp_vertex *a, const psp_vertex *b, const psp_vertex *c, int64_t area,
+                  const psp_draw_state *st, bpr_exact *e) {
+    if (area < 0) { const psp_vertex *t = b; b = c; c = t; area = -area; }
+    memset(e, 0, sizeof *e);
+    if (area > INT32_MAX) return;
+    const psp_vertex *p[3] = { a, b, c };
+    const int persp = a->w > 0 && b->w > 0 && c->w > 0 && !(a->w == b->w && b->w == c->w);
+    e->inv = 1.0f / (float)area;
+    e->flags = BPR_EX_ON | (st->gouraud ? BPR_EX_GOURAUD : 0) | (persp ? BPR_EX_PERSP : 0) |
+               (st->tex_proj ? BPR_EX_PROJ : 0);
+    for (int i = 0; i < 3; i++) {
+        e->pos[i * 2] = p[i]->x;
+        e->pos[i * 2 + 1] = p[i]->y;
+        e->rgba[i] = p[i]->rgba;
+        e->z[i] = p[i]->z;
+        e->fog[i] = p[i]->fog;
+        e->u[i] = p[i]->u;
+        e->v[i] = p[i]->v;
+        e->q[i] = persp ? 1.0f / p[i]->w : 1.0f;
+    }
+    e->w_a = a->w; e->w_b = b->w; e->w_c = c->w;
+    e->pq_a = a->q; e->pq_b = b->q; e->pq_c = c->q;
 }
 
 /* The software samples a pixel 7/16 into it, a GPU at its centre: moving the
@@ -61,6 +88,8 @@ static int tri(const psp_vertex *a, const psp_vertex *b, const psp_vertex *c, co
     const float lin = tex_linear(st, ((b->u - a->u) * cy - (c->u - a->u) * by) / areaf,
                                  ((c->v - a->v) * bx - (b->v - a->v) * cx) / areaf, a->w) +
                       (per_pixel ? 256.0f : 0.0f);
+    bpr_exact ex;
+    exact(a, b, c, area, st, &ex);
     const psp_vertex *p[3] = { a, b, c };
     for (int i = 0; i < 3; i++) {
         const psp_vertex *q = p[i];
@@ -71,6 +100,7 @@ static int tri(const psp_vertex *a, const psp_vertex *b, const psp_vertex *c, co
         put(&out[i], (float)(q->x + 1) / SUB, (float)(q->y + 1) / SUB, q->z, w / pq,
             st->gouraud ? q->rgba : c->rgba, q->u / pq, q->v / pq, q->fog, lin, tw, th);
         out[i].sw = q->w;
+        out[i].ex = ex;
     }
     return 3;
 }
@@ -93,12 +123,22 @@ static int sprite(const psp_vertex *a, const psp_vertex *b, const psp_draw_state
     const float du = (b->u - a->u) * SUB / (float)(b->x - a->x);
     const float dv = (b->v - a->v) * SUB / (float)(b->y - a->y);
     const float lin = tex_linear(st, du, dv, b->w);
+    bpr_exact ex;
+    memset(&ex, 0, sizeof ex);
+    ex.flags = BPR_EX_SPRITE;
+    ex.pos[0] = a->x;
+    ex.pos[1] = a->y;
+    ex.u[0] = a->u;
+    ex.v[0] = a->v;
+    ex.u[1] = du;
+    ex.v[1] = dv;
     const float xs[2] = { (float)X0, (float)X1 + 0.5f }, ys[2] = { (float)Y0, (float)Y1 + 0.5f };
     static const int corner[6][2] = { { 0, 0 }, { 1, 0 }, { 0, 1 }, { 1, 0 }, { 1, 1 }, { 0, 1 } };
     for (int i = 0; i < 6; i++) {
         const float x = xs[corner[i][0]], y = ys[corner[i][1]];
         put(&out[i], x / SUB, y / SUB, b->z, 1.0f, b->rgba,
             a->u + (x - (float)a->x) / SUB * du, a->v + (y - (float)a->y) / SUB * dv, b->fog, lin, tw, th);
+        out[i].ex = ex;
     }
     return 6;
 }
