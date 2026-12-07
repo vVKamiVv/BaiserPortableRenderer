@@ -71,6 +71,7 @@ typedef struct {
     int h;                          /* rows of VRAM it covers: SH, or as far down as it was drawn */
     int rows;                       /* its textures' rows: SH, 512 or DRAW_ROWS, grown with h (fit) */
     uint32_t gen;                   /* counts changes to its picture: a texture taken from it is current while it holds */
+    uint64_t seq;                   /* the draw that last made it stale (g_seq): vram_read syncs the oldest first */
 } target;
 /* dirty: VRAM holds depth the GPU buffer lacks -- a new buffer, a primitive the
  * software drew, or the CPU writing there -- so VRAM (zbw wide) replaces the
@@ -83,6 +84,7 @@ typedef struct {
     /* With MSAA its depth as colour too, which every pass writes beside the picture: per
      * sample, and resolved for zsync (a multisampled depth buffer can't be read back). */
     SDL_GPUTexture *zc, *zr;
+    uint64_t seq;                   /* as target's */
 } zbuf;
 typedef struct { uint32_t key; SDL_GPUGraphicsPipeline *p; } pipe;
 /* own: the decoded texture; buf: what draws read, own or a pack's image of
@@ -176,6 +178,7 @@ static bpr_camera_capture g_cam_capture;        /* bpr_backend_camera */
 static bpr_camera_move g_cam_move;
 static SDL_GPUSampleCount g_samples = SDL_GPU_SAMPLECOUNT_1;
 static int g_check;
+static uint64_t g_seq;              /* counts GPU draws, for target and zbuf's seq */
 /* The software rasterizer draws every primitive into VRAM too: BPR_SOFTWARE=1 or BPR_CHECK, or
  * from the first primitive this path leaves to it. Otherwise VRAM gets the GPU's picture only
  * when something reads it (vram_sync). */
@@ -1024,7 +1027,16 @@ static int gpu_texels(texent *e, const psp_draw_state *st, uint64_t key) {
     int over[MAX_TARGETS];
     const int n = vm_targets(lo, hi, over);
     if (n < 0 || (!n && !vm_newer(lo, hi))) return 0;
-    for (int i = 0; i < g_nz; i++) {    /* depth the GPU wrote there: into VRAM, as vram_read puts it */
+    /* Depth the GPU wrote there goes into VRAM and the pictures over it: drawn after one of
+     * them, it belongs on top, and the caller reads VRAM, which vram_read syncs in draw order. */
+    uint64_t oldest = UINT64_MAX;
+    for (int k = 0; k < n; k++) oldest = SDL_min(oldest, g_t[over[k]].seq);
+    for (int i = 0; i < g_nz; i++) {
+        const zbuf *z = &g_z[i];
+        if (z->stale && z->addr && vram_addr(z->addr) < hi && vram_addr(z->addr) + z->zbw * (uint32_t)z->h * 2 > lo &&
+            z->seq >= oldest) return 0;
+    }
+    for (int i = 0; i < g_nz; i++) {
         const zbuf *z = &g_z[i];
         if (z->stale && z->addr && vram_addr(z->addr) < hi && vram_addr(z->addr) + z->zbw * (uint32_t)z->h * 2 > lo) zsync(&g_z[i]);
     }
@@ -1693,6 +1705,7 @@ static void gpu_draw(int prim, const psp_vertex *v, int count, const psp_draw_st
         if (y1 + 1 > t->dy1) t->dy1 = y1 + 1;
     }
     t->stale = 1;
+    t->seq = ++g_seq;
     t->gen++;
     if (t->dirty) snapshot(t, z);       /* before the software draws this primitive into VRAM */
     if (have_z) g_z[z].zbw = (uint32_t)st->zbw;
@@ -1717,6 +1730,7 @@ static void gpu_draw(int prim, const psp_vertex *v, int count, const psp_draw_st
         if (!te) g_untextured++;
         if (!t->stale) {                /* the texture took t's picture into VRAM before this primitive */
             t->stale = 1;
+            t->seq = g_seq;
             t->gen++;
             t->dx0 = x0;
             t->dy0 = y0;
@@ -1832,6 +1846,7 @@ static void gpu_draw(int prim, const psp_vertex *v, int count, const psp_draw_st
             zb->dx1 = SDL_max(zb->dx1, x1 + 1); zb->dy1 = SDL_max(zb->dy1, y1 + 1);
         }
         zb->stale = 1;
+        zb->seq = g_seq;
     }
     d.u.u0[0] = fl;
     d.u.u0[1] = st->tex_env;
@@ -2916,13 +2931,23 @@ static void vram_read(uint32_t addr, uint32_t size) {
     if (g_sw && !g_check) return;
     vm_flush(addr, size);
     addr = vram_addr(addr);
-    for (int i = 0; i < g_nt; i++) {
-        const uint32_t len = g_t[i].stride * (uint32_t)g_t[i].h * (g_t[i].fmt == 3 ? 4u : 2u);
-        if (g_t[i].stale && addr < g_t[i].addr + len && addr + size > g_t[i].addr) vram_sync(&g_t[i]);
-    }
-    for (int i = 0; i < g_nz; i++) {
-        const uint32_t len = g_z[i].zbw * (uint32_t)g_z[i].h * 2;
-        if (g_z[i].stale && g_z[i].addr && addr < g_z[i].addr + len && addr + size > g_z[i].addr) zsync(&g_z[i]);
+    /* Pictures and depth over the same bytes go in the order they were drawn, the last on top. */
+    int done[MAX_TARGETS] = { 0 }, zdone[MAX_ZBUFS] = { 0 };    /* each once: a sync that fails leaves it stale */
+    for (;;) {
+        int t = -1, z = -1;
+        for (int i = 0; i < g_nt; i++) {
+            const uint32_t len = g_t[i].stride * (uint32_t)g_t[i].h * (g_t[i].fmt == 3 ? 4u : 2u);
+            if (!done[i] && g_t[i].stale && addr < g_t[i].addr + len && addr + size > g_t[i].addr &&
+                (t < 0 || g_t[i].seq < g_t[t].seq)) t = i;
+        }
+        for (int i = 0; i < g_nz; i++) {
+            const uint32_t len = g_z[i].zbw * (uint32_t)g_z[i].h * 2;
+            if (!zdone[i] && g_z[i].stale && g_z[i].addr && addr < g_z[i].addr + len && addr + size > g_z[i].addr &&
+                (z < 0 || g_z[i].seq < g_z[z].seq)) z = i;
+        }
+        if (z >= 0 && (t < 0 || g_z[z].seq < g_t[t].seq)) { zdone[z] = 1; zsync(&g_z[z]); }  /* a tie, one draw's: the picture first */
+        else if (t >= 0) { done[t] = 1; vram_sync(&g_t[t]); }
+        else break;
     }
 }
 

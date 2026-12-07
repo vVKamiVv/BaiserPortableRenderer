@@ -46,17 +46,17 @@ static void put(bpr_vert *o, float sx, float sy, float z, float w, uint32_t rgba
 }
 
 /* The triangle as sw_tri takes it (bpr_exact): b and c swapped when it winds the other way,
- * area as its edge function's. Off where an edge function inside could pass 32 bits. */
+ * area as its edge function's. BPR_EX_WIDE where an edge function inside can pass 32 bits:
+ * the shader takes them in 64 (positions stay within +-2^29, ge.c). */
 static void exact(const psp_vertex *a, const psp_vertex *b, const psp_vertex *c, int64_t area,
                   const psp_draw_state *st, bpr_exact *e) {
     if (area < 0) { const psp_vertex *t = b; b = c; c = t; area = -area; }
     memset(e, 0, sizeof *e);
-    if (area > INT32_MAX) return;
     const psp_vertex *p[3] = { a, b, c };
     const int persp = a->w > 0 && b->w > 0 && c->w > 0 && !(a->w == b->w && b->w == c->w);
     e->inv = 1.0f / (float)area;
     e->flags = BPR_EX_ON | (st->gouraud ? BPR_EX_GOURAUD : 0) | (persp ? BPR_EX_PERSP : 0) |
-               (st->tex_proj ? BPR_EX_PROJ : 0);
+               (st->tex_proj ? BPR_EX_PROJ : 0) | (area > INT32_MAX ? BPR_EX_WIDE : 0);
     for (int i = 0; i < 3; i++) {
         e->pos[i * 2] = p[i]->x;
         e->pos[i * 2 + 1] = p[i]->y;

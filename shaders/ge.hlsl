@@ -388,6 +388,41 @@ int edge_fn(int2 p, int2 q, int x, int y) {
     return asint((uint)(q.x - p.x) * (uint)(y - p.y) - (uint)(q.y - p.y) * (uint)(x - p.x));
 }
 
+// a * b in 64 bits, two's complement (lo, hi): |a| and |b| up to 2^31 - 1, in 16-bit halves.
+uint2 mul_wide(int a, int b) {
+    const uint ua = (uint)abs(a), ub = (uint)abs(b);
+    const uint a0 = ua & 0xFFFFu, a1 = ua >> 16, b0 = ub & 0xFFFFu, b1 = ub >> 16;
+    const uint p01 = a0 * b1, mid = p01 + a1 * b0, p00 = a0 * b0;
+    const uint lo = p00 + (mid << 16);
+    uint2 r = uint2(lo, a1 * b1 + (mid >> 16) + (mid < p01 ? 0x10000u : 0u) + (lo < p00 ? 1u : 0u));
+    if ((a < 0) != (b < 0)) r = uint2(~r.x + 1u, ~r.y + (r.x == 0u ? 1u : 0u));
+    return r;
+}
+
+// A 64-bit integer (lo, hi) as the nearest float, ties to even, as C converts the software's.
+float wide_float(uint2 v) {
+    const bool neg = (v.y >> 31) != 0u;
+    if (neg) v = uint2(~v.x + 1u, ~v.y + (v.x == 0u ? 1u : 0u));
+    if (v.y == 0u && v.x < 0x1000000u) return neg ? -(float)v.x : (float)v.x;
+    const int sh = (v.y != 0u ? 32 + (int)firstbithigh(v.y) : (int)firstbithigh(v.x)) - 23;   // 1..40 bits dropped
+    uint m, rlo, rhi, hlo, hhi;
+    if (sh < 32) { m = (v.x >> sh) | (v.y << (32 - sh)); rlo = v.x & ((1u << sh) - 1u); rhi = 0u; }
+    else { m = v.y >> (sh - 32); rlo = v.x; rhi = v.y & ((1u << (sh - 32)) - 1u); }
+    if (sh <= 32) { hlo = 1u << (sh - 1); hhi = 0u; } else { hlo = 0u; hhi = 1u << (sh - 33); }
+    const bool gt = rhi > hhi || (rhi == hhi && rlo > hlo), eq = rhi == hhi && rlo == hlo;
+    int e = sh;
+    if (gt || (eq && (m & 1u))) m++;
+    if (m == 0x1000000u) { m >>= 1; e++; }
+    const float f = asfloat((uint)(127 + 23 + e) << 23 | (m & 0x7FFFFFu));
+    return neg ? -f : f;
+}
+
+// edge_fn for a triangle whose edge functions pass 32 bits (BPR_EX_WIDE), as a float.
+float edge_wide(int2 p, int2 q, int x, int y) {
+    const uint2 l = mul_wide(q.x - p.x, y - p.y), r = mul_wide(q.y - p.y, x - p.x);
+    return wide_float(uint2(l.x - r.x, l.y - r.y - (l.x < r.x ? 1u : 0u)));
+}
+
 // a * b - p exactly, p being a * b rounded (Dekker's product, Veltkamp's split).
 float prod_err(float a, float b, float p) {
     precise float ca = 4097.0 * a, cb = 4097.0 * b;
@@ -436,9 +471,10 @@ VSOut exact(VSOut i) {
         if (ea < 0 || eb < 0 || ec < 0 || (ec == 0 && (x & 1u)) || (ea == 0 && (x & 2u)) || (eb == 0 && (x & 4u)))
             discard;
     }
-    precise float la = (float)ea * inv;
-    precise float lb = (float)eb * inv;
-    precise float lc = (float)ec * inv;
+    const bool wide = (i.e1.w & 512u) != 0u;     // BPR_EX_WIDE
+    precise float la = (wide ? edge_wide(b, c, sx, sy) : (float)ea) * inv;
+    precise float lb = (wide ? edge_wide(c, a, sx, sy) : (float)eb) * inv;
+    precise float lc = (wide ? edge_wide(a, b, sx, sy) : (float)ec) * inv;
     if (i.e1.w & 2u) {
         const int4 ca = unpack(i.e2.x), cb = unpack(i.e2.y), cc = unpack(i.e2.z);
         precise float4 s = (float4)ca * la + (float4)cb * lb;
