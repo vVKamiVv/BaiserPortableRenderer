@@ -41,7 +41,7 @@
 #define PIECE       ((MAX_VERTS - 6) / 36 * 6)  /* input vertices whose triangles fit a batch: longer primitives are split */
 
 /* shaders/ge.hlsl's cbuffer U, and its flag bits. */
-typedef struct { uint32_t u0[4], u1[4]; int32_t dith[16]; uint32_t u2[4]; float u3[4]; uint32_t u4[4], u5[4]; } frag_u;
+typedef struct { uint32_t u0[4], u1[4]; int32_t dith[16]; uint32_t u2[4]; float u3[4]; uint32_t u4[4], u5[4], lsz[12], u6[4]; } frag_u;
 enum {
     F_CLEAR = 1u << 0, F_TEX = 1u << 1, F_TFUNC = 2, F_TALPHA = 1u << 5, F_TDOUBLE = 1u << 6,
     F_CLAMPU = 1u << 7, F_CLAMPV = 1u << 8, F_ATEST = 1u << 9, F_FOG = 1u << 10, F_DITHER = 1u << 11,
@@ -747,7 +747,8 @@ static void evict(void) {
     SDL_UnlockMutex(g_mu);
 }
 
-/* Level l of st's texture as a texture of its own, as the software's tex_at_level. */
+/* Level l of st's texture as a texture of its own, as the software's tex_at_level:
+ * a CLUT4 texture with a palette per level takes its level's sixteen entries. */
 static psp_draw_state level_state(const psp_draw_state *st, int l) {
     psp_draw_state lv = *st;
     if (l) {
@@ -755,19 +756,19 @@ static psp_draw_state level_state(const psp_draw_state *st, int l) {
         lv.tex_bw = st->tex_mip_bw[l];
         lv.tex_w = st->tex_mip_w[l];
         lv.tex_h = st->tex_mip_h[l];
+        if (st->clut_per_level && st->tex_fmt == PSP_TPSM_T4) lv.clut_add = 16 * l;
     }
     return lv;
 }
 
-/* The game's mip levels past 0 the GPU draws: each half the one before (the shader's
- * level_of), no palette per level. -1: levels it can't (the software draws them). */
+/* The game's mip levels past 0 the GPU draws, each its own size (the shader's level_of).
+ * -1: sizes past what texture() decodes (the software draws them). */
 static int gpu_levels(const psp_draw_state *st) {
     if (st->tex_levels <= 0) return 0;
-    if (st->tex_levels > 7 || st->clut_per_level) return -1;
-    for (int l = 1; l <= st->tex_levels; l++) {
-        const int w = st->tex_w >> l > 0 ? st->tex_w >> l : 1, h = st->tex_h >> l > 0 ? st->tex_h >> l : 1;
-        if (st->tex_mip_w[l] != w || st->tex_mip_h[l] != h || st->tex_mip_bw[l] <= 0) return -1;
-    }
+    if (st->tex_levels > 7) return -1;
+    for (int l = 1; l <= st->tex_levels; l++)
+        if (st->tex_mip_w[l] <= 0 || st->tex_mip_h[l] <= 0 || st->tex_mip_w[l] > 1024 || st->tex_mip_h[l] > 1024)
+            return -1;
     return st->tex_levels;
 }
 
@@ -784,6 +785,9 @@ static const texent *texture(const psp_draw_state *st, int max_v) {
     if (levels) {
         key = hash_bytes(key, (const uint8_t *)st->tex_mip_addr, sizeof st->tex_mip_addr);
         key = hash_bytes(key, (const uint8_t *)st->tex_mip_bw, sizeof st->tex_mip_bw);
+        key = hash_bytes(key, (const uint8_t *)st->tex_mip_w, sizeof st->tex_mip_w);
+        key = hash_bytes(key, (const uint8_t *)st->tex_mip_h, sizeof st->tex_mip_h);
+        key = hash_bytes(key, (const uint8_t *)&st->clut_per_level, sizeof st->clut_per_level);
         key = hash_bytes(key, (const uint8_t *)&levels, sizeof levels);
     }
     /* The palette is part of the key: one texture drawn with two CLUTs in a
@@ -894,10 +898,11 @@ static SDL_GPUGraphicsPipeline *make_pipeline(uint32_t key) {
     if (g_npipes == MAX_PIPES) return NULL;
     const SDL_GPUVertexBufferDescription vb = { .slot = 0, .pitch = sizeof(bpr_vert),
                                                 .input_rate = SDL_GPU_VERTEXINPUTRATE_VERTEX };
-    const SDL_GPUVertexAttribute va[3] = {
+    const SDL_GPUVertexAttribute va[4] = {
         { 0, 0, SDL_GPU_VERTEXELEMENTFORMAT_FLOAT4, 0 },
         { 1, 0, SDL_GPU_VERTEXELEMENTFORMAT_FLOAT4, 16 },
         { 2, 0, SDL_GPU_VERTEXELEMENTFORMAT_FLOAT4, 32 },
+        { 3, 0, SDL_GPU_VERTEXELEMENTFORMAT_FLOAT, 48 },
     };
     const SDL_GPUColorTargetDescription ct = {
         .format = SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM,
@@ -917,7 +922,7 @@ static SDL_GPUGraphicsPipeline *make_pipeline(uint32_t key) {
         .vertex_shader = g_vs,
         .fragment_shader = (key >> 22) & 1 ? g_pz : g_samples > 1 ? g_pm : g_ps,
         .vertex_input_state = { .vertex_buffer_descriptions = &vb, .num_vertex_buffers = 1,
-                                .vertex_attributes = va, .num_vertex_attributes = 3 },
+                                .vertex_attributes = va, .num_vertex_attributes = 4 },
         .primitive_type = SDL_GPU_PRIMITIVETYPE_TRIANGLELIST,
         /* No depth clip: the GE clamps depth to 0..65535 instead. */
         .rasterizer_state = { .fill_mode = SDL_GPU_FILLMODE_FILL, .cull_mode = SDL_GPU_CULLMODE_NONE,
@@ -1213,7 +1218,7 @@ static void gpu_draw(int prim, const psp_vertex *v, int count, const psp_draw_st
         dread |= st->blend && st->blend_op <= 2 && g_t[g_cur].fmt != 0 &&
                  (st->blend_src == 8 || st->blend_src == 9 || st->blend_dst == 8 || st->blend_dst == 9);
         if (st->tex_enable) {
-            soft |= st->tex_level_mode == 2 || gpu_levels(st) < 0;  /* slope mode: a level per pixel */
+            soft |= gpu_levels(st) < 0;
             for (int i = 0; st->tex_proj && i < count; i++) soft |= !(v[i].q > 0.0f);   /* q > 0: prims.c's w / q */
         }
     }
@@ -1359,6 +1364,18 @@ static void gpu_draw(int prim, const psp_vertex *v, int count, const psp_draw_st
     d.u.u3[0] = te ? te->sx : 1.0f;
     d.u.u3[1] = te ? te->sy : 1.0f;
     d.u.u3[2] = te && te->nlev > 1 ? (float)te->nlev : 1.0f;      /* the shader picks a level */
+    for (int l = 1; te && l < te->nlev; l++) {  /* past level 0 (u1's): the game's their own sizes, a pack's halving */
+        const int game = te->buf == te->own;
+        d.u.lsz[l - 1] = (uint32_t)(game ? st->tex_mip_w[l] : lsize(te->w, l)) |
+                         (uint32_t)(game ? st->tex_mip_h[l] : lsize(te->h, l)) << 16;
+    }
+    if (st->tex_enable) {                   /* slope mode, for the shader's slope_sel */
+        memcpy(&d.u.u6[0], &st->tex_lod_slope, 4);
+        d.u.u6[1] = (uint32_t)st->tex_level_bias;
+        d.u.u6[2] = (uint32_t)st->tex_levels;
+        d.u.u6[3] = (uint32_t)(st->tex_min_linear != 0) | (uint32_t)(st->tex_mag_linear != 0) << 1 |
+                    (uint32_t)(st->tex_mip_linear != 0) << 2;
+    }
     d.u.u1[2] = (uint32_t)(st->atest_func & 7) | (uint32_t)(st->atest_ref & 0xFF) << 8 |
                 (uint32_t)(st->atest_mask & 0xFF) << 16;
     d.u.u1[3] = st->blend_sfix;
@@ -2315,7 +2332,7 @@ static void bpr_video(uint32_t addr, uint32_t size) {
 void bpr_backend_report(void) {
     if (!g_dev) return;
     fprintf(stderr, "bpr: %d targets, %d pipelines; not drawn: %llu textures; %llu blends approximated; "
-            "%llu primitives drawn in software (slope-mode or uneven mip levels, q <= 0; with MSAA stencil, logic op, "
+            "%llu primitives drawn in software (mip levels past 1024 texels, q <= 0; with MSAA stencil, logic op, "
             "a partial write mask, doubled destination alpha); %llu runs read their target; "
             "%llu pictures copied back to VRAM (%llu pixels unlike the software's); %llu depth buffers copied back "
             "(%llu pixels unlike the software's); "

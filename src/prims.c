@@ -15,14 +15,13 @@ static int64_t edge(const psp_vertex *p, const psp_vertex *q, int64_t x, int64_t
     return ((int64_t)q->x - p->x) * (y - p->y) - ((int64_t)q->y - p->y) * (x - p->x);
 }
 
-/* What the software samples with, from texels per pixel, TEXLEVEL's bias included:
- * TFLT's minify or magnify filter (bit 0), the mip level (bits 1-3) and the 1/16
- * toward the next (bits 4-7), as its tex_sel. Slope mode's per-pixel choice doesn't
- * reach here: the backend draws it in software. */
-static float tex_linear(const psp_draw_state *st, float dudx, float dvdy) {
+/* What the software samples with, from texels per pixel (slope mode: from w),
+ * TEXLEVEL's bias included: TFLT's minify or magnify filter (bit 0), the mip level
+ * (bits 1-3) and the 1/16 toward the next (bits 4-7), as its tex_sel. */
+static float tex_linear(const psp_draw_state *st, float dudx, float dvdy, float w) {
     if (!st->tex_enable) return 0.0f;
     int level, frac;
-    const int lin = psp_tex_select(st, dudx, dvdy, 1.0f, &level, &frac);
+    const int lin = psp_tex_select(st, dudx, dvdy, w > 0 ? w : 1.0f, &level, &frac);
     return (float)(lin | level << 1 | frac << 4);
 }
 
@@ -40,6 +39,7 @@ static void put(bpr_vert *o, float sx, float sy, float z, float w, uint32_t rgba
     o->uv[1] = v;
     o->fog = fog;
     o->lin = lin;
+    o->sw = 0.0f;
 }
 
 /* The software samples a pixel 7/16 into it, a GPU at its centre: moving the
@@ -54,8 +54,13 @@ static int tri(const psp_vertex *a, const psp_vertex *b, const psp_vertex *c, co
     const float bx = (float)(b->x - a->x) / SUB, by = (float)(b->y - a->y) / SUB;
     const float cx = (float)(c->x - a->x) / SUB, cy = (float)(c->y - a->y) / SUB;
     const float areaf = bx * cy - by * cx;
+    /* Slope mode on a triangle whose w varies: the shader takes a level per pixel from
+     * w run screen-linearly, as sw_tri; otherwise one for it all, from a's w. */
+    const int persp = a->w > 0 && b->w > 0 && c->w > 0 && !(a->w == b->w && b->w == c->w);
+    const int per_pixel = st->tex_enable && st->tex_level_mode == 2 && persp;
     const float lin = tex_linear(st, ((b->u - a->u) * cy - (c->u - a->u) * by) / areaf,
-                                 ((c->v - a->v) * bx - (b->v - a->v) * cx) / areaf);
+                                 ((c->v - a->v) * bx - (b->v - a->v) * cx) / areaf, a->w) +
+                      (per_pixel ? 256.0f : 0.0f);
     const psp_vertex *p[3] = { a, b, c };
     for (int i = 0; i < 3; i++) {
         const psp_vertex *q = p[i];
@@ -65,6 +70,7 @@ static int tri(const psp_vertex *a, const psp_vertex *b, const psp_vertex *c, co
         const float pq = st->tex_proj ? q->q : 1.0f;
         put(&out[i], (float)(q->x + 1) / SUB, (float)(q->y + 1) / SUB, q->z, w / pq,
             st->gouraud ? q->rgba : c->rgba, q->u / pq, q->v / pq, q->fog, lin, tw, th);
+        out[i].sw = q->w;
     }
     return 3;
 }
@@ -86,7 +92,7 @@ static int sprite(const psp_vertex *a, const psp_vertex *b, const psp_draw_state
     if (X0 == X1 || Y0 == Y1) return 0;
     const float du = (b->u - a->u) * SUB / (float)(b->x - a->x);
     const float dv = (b->v - a->v) * SUB / (float)(b->y - a->y);
-    const float lin = tex_linear(st, du, dv);
+    const float lin = tex_linear(st, du, dv, b->w);
     const float xs[2] = { (float)X0, (float)X1 + 0.5f }, ys[2] = { (float)Y0, (float)Y1 + 0.5f };
     static const int corner[6][2] = { { 0, 0 }, { 1, 0 }, { 0, 1 }, { 1, 0 }, { 1, 1 }, { 0, 1 } };
     for (int i = 0; i < 6; i++) {
@@ -213,7 +219,7 @@ int bpr_line(const psp_vertex *a, const psp_vertex *b, const psp_draw_state *st,
     if (a->behind || (b && b->behind)) return 0;
     const float qa = st->tex_proj ? a->q : 1.0f;
     if (!b)
-        return pixel(floor16(a->x), floor16(a->y), a->z, a->rgba, a->u / qa, a->v / qa, a->fog, tex_linear(st, 0, 0),
+        return pixel(floor16(a->x), floor16(a->y), a->z, a->rgba, a->u / qa, a->v / qa, a->fog, tex_linear(st, 0, 0, a->w),
                      tw, th, out);
     int64_t dx = (int64_t)b->x - a->x, dy = (int64_t)b->y - a->y;
     const int64_t adx = dx < 0 ? -dx : dx, ady = dy < 0 ? -dy : dy;
@@ -224,7 +230,7 @@ int bpr_line(const psp_vertex *a, const psp_vertex *b, const psp_draw_state *st,
     const double x0 = a->x > b->x ? a->x - 1.0 : a->x, y0 = a->y > b->y ? a->y - 1.0 : a->y;
     double lo = 0, hi = (double)steps;
     if (!line_span(x0, dx, steps, 1024 * SUB, &lo, &hi) || !line_span(y0, dy, steps, 1024 * SUB, &lo, &hi)) return 0;
-    const float lin = tex_linear(st, (b->u - a->u) / (float)steps, (b->v - a->v) / (float)steps);
+    const float lin = tex_linear(st, (b->u - a->u) / (float)steps, (b->v - a->v) / (float)steps, b->w);
     int n = 0;
     for (int64_t i = (int64_t)lo; (double)i < hi && n + 6 <= BPR_LINE_MAX; i++) {
         const float t = (float)i / (float)steps;
@@ -276,7 +282,7 @@ int bpr_line_smooth(const psp_vertex *a, const psp_vertex *b, const psp_draw_sta
     const float x1 = x0 + (float)dx / SUB, y1 = y0 + (float)dy / SUB;
     const int major_x = adx > ady;      /* a pixel wide across the other axis, as its pixels are */
     const float ox = major_x ? 0.0f : 1.0f, oy = major_x ? 1.0f : 0.0f;
-    const float lin = tex_linear(st, (b->u - a->u) / (float)steps, (b->v - a->v) / (float)steps);
+    const float lin = tex_linear(st, (b->u - a->u) / (float)steps, (b->v - a->v) / (float)steps, b->w);
     const uint32_t ca = st->gouraud ? a->rgba : b->rgba;
     const float qa = st->tex_proj ? a->q : 1.0f, qb = st->tex_proj ? b->q : 1.0f;   /* as tri() */
     const float wa = (a->w > 0 ? a->w : 1.0f) / qa, wb = (b->w > 0 ? b->w : 1.0f) / qb;    /* attributes perspective-correct */

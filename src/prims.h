@@ -8,14 +8,16 @@
 
 #include "psprecomp/render.h"
 
-/* One GPU vertex, 48 bytes, as shaders/ge.hlsl reads it. */
+/* One GPU vertex, 52 bytes, as shaders/ge.hlsl reads it. */
 typedef struct {
     float pos[4];       /* clip space for a target tw x th pixels */
     float col[4];       /* 0..255 */
     float uv[2];        /* texels */
     float fog;
     float lin;          /* the software's sampling choice: bit 0 bilinear, bits 1-3 the mip
-                           level, bits 4-7 the 1/16 toward the next */
+                           level, bits 4-7 the 1/16 toward the next; bit 8: the shader takes
+                           it per pixel from sw (slope mode) */
+    float sw;           /* the vertex's w, for slope mode */
 } bpr_vert;
 
 /* Most vertices bpr_triangles can write for `count` input vertices. */
