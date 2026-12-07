@@ -28,8 +28,9 @@
 #include "shaders/ge_dxil.h"
 #include "shaders/ge_spirv.h"
 
-#define TW 512              /* every render target's texture: the widest PSP framebuffer, */
-#define TH 512              /* and the tallest; its VRAM is the rows it drew (target.h) */
+#define TW 512              /* every render target's texture: the widest PSP framebuffer */
+#define TH 512              /* a redrawn frame's pictures (smoothing) */
+#define DRAW_ROWS 1024      /* the rows a target or depth buffer grows to, as the software draws */
 #define SH 272              /* the rows a picture shows */
 #define MAX_VERTS   (1 << 16)
 #define MAX_DRAWS   8192
@@ -67,6 +68,7 @@ typedef struct {
     int stale, dx0, dy0, dx1, dy1, wx0, wy0, wx1, wy1;
     int unresolved;                 /* MSAA: ms has draws tex doesn't yet (resolve) */
     int h;                          /* rows of VRAM it covers: SH, or as far down as it was drawn */
+    int rows;                       /* its textures' rows: SH, 512 or DRAW_ROWS, grown with h (fit) */
 } target;
 /* dirty: VRAM holds depth the GPU buffer lacks -- a new buffer, a primitive the
  * software drew, or the CPU writing there -- so VRAM (zbw wide) replaces the
@@ -75,6 +77,7 @@ typedef struct {
 typedef struct {
     uint32_t addr; SDL_GPUTexture *tex; int fresh, dirty; uint32_t zbw; SDL_GPUBuffer *snap; int h;
     int stale, dx0, dy0, dx1, dy1;
+    int rows;                       /* its texture's rows: at least those of the targets it is drawn with */
 } zbuf;
 typedef struct { uint32_t key; SDL_GPUGraphicsPipeline *p; } pipe;
 /* own: the decoded texture; buf: what draws read, own or a pack's image of
@@ -107,6 +110,7 @@ typedef struct {
     uint32_t pa, pc;
     int copy;
     SDL_Rect box;
+    int rows;                       /* the rows of the texture its vertices are made for */
 } draw_rec;
 /* Data for the next flush's copy pass: decoded texels or a VRAM snapshot, to a buffer. */
 typedef struct { void *data; uint32_t size; SDL_GPUBuffer *buf; } upload;
@@ -116,6 +120,7 @@ static SDL_GPUShader *g_vs, *g_ps, *g_pz, *g_pm;   /* g_pz: VRAM depth over a de
 static SDL_GPUTextureFormat g_zfmt;
 static SDL_GPUBuffer *g_dummy;
 static SDL_GPUTexture *g_dtex, *g_rdtex;   /* what F_DREAD draws read: the game's, and a redrawn frame's */
+static int g_drows;                         /* g_dtex's rows, grown with the targets that read it */
 static SDL_GPUSampler *g_dsamp;
 static target g_t[MAX_TARGETS];
 static int g_nt, g_cur = -1;
@@ -292,7 +297,8 @@ static int drawn_into(int t) {
     return 0;
 }
 
-static SDL_GPUTexture *make_texture(SDL_GPUTextureFormat fmt, SDL_GPUTextureUsageFlags usage, SDL_GPUSampleCount n);
+static SDL_GPUTexture *make_texture(SDL_GPUTextureFormat fmt, SDL_GPUTextureUsageFlags usage, SDL_GPUSampleCount n,
+                                   int rows);
 
 /* Smoothing, before the frame's first primitive into target ti: a copy of its picture,
  * so a frame that paints over only part of what the buffer held (a game that doesn't
@@ -302,14 +308,14 @@ static void take_base(int ti) {
     frame_rec *f = &g_rec;
     if (!g_smooth || g_msaa > 1 || !f->ok || f->has_base || g_t[ti].fresh || drawn_into(ti)) return;
     if (!f->base) f->base = make_texture(SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM,
-                                         SDL_GPU_TEXTUREUSAGE_COLOR_TARGET | SDL_GPU_TEXTUREUSAGE_SAMPLER, SDL_GPU_SAMPLECOUNT_1);
+                                         SDL_GPU_TEXTUREUSAGE_COLOR_TARGET | SDL_GPU_TEXTUREUSAGE_SAMPLER, SDL_GPU_SAMPLECOUNT_1, TH);
     if (!f->base) return;
     flush();                            /* what was drawn into it before comes first */
     SDL_GPUCommandBuffer *cmd = SDL_AcquireGPUCommandBuffer(g_dev);
     if (!cmd) return;
     SDL_GPUCopyPass *copy = SDL_BeginGPUCopyPass(cmd);
     const SDL_GPUTextureLocation from = { .texture = g_t[ti].tex }, to = { .texture = f->base };
-    SDL_CopyGPUTextureToTexture(copy, &from, &to, TW * g_scale, TH * g_scale, 1, false);
+    SDL_CopyGPUTextureToTexture(copy, &from, &to, TW * g_scale, (Uint32)(SDL_min(g_t[ti].rows, TH) * g_scale), 1, false);
     SDL_EndGPUCopyPass(copy);
     SDL_SubmitGPUCommandBuffer(cmd);
     f->has_base = 1;
@@ -410,9 +416,10 @@ static SDL_GPUBuffer *renew(SDL_GPUBuffer *old, uint32_t size) {
 
 /* ---- render targets ------------------------------------------------------ */
 
-static SDL_GPUTexture *make_texture(SDL_GPUTextureFormat fmt, SDL_GPUTextureUsageFlags usage, SDL_GPUSampleCount n) {
+static SDL_GPUTexture *make_texture(SDL_GPUTextureFormat fmt, SDL_GPUTextureUsageFlags usage, SDL_GPUSampleCount n,
+                                   int rows) {
     const SDL_GPUTextureCreateInfo ti = { .type = SDL_GPU_TEXTURETYPE_2D, .format = fmt, .usage = usage,
-                                          .width = TW * g_scale, .height = TH * g_scale,
+                                          .width = TW * g_scale, .height = (Uint32)(rows * g_scale),
                                           .layer_count_or_depth = 1, .num_levels = 1, .sample_count = n };
     return SDL_CreateGPUTexture(g_dev, &ti);
 }
@@ -427,9 +434,10 @@ static int zbuf_for(uint32_t addr) {
     for (int i = 0; i < g_nz; i++)
         if (g_z[i].addr == addr) return i;
     if (g_nz == MAX_ZBUFS) return 0;
-    SDL_GPUTexture *t = make_texture(g_zfmt, SDL_GPU_TEXTUREUSAGE_DEPTH_STENCIL_TARGET, g_samples);
+    SDL_GPUTexture *t = make_texture(g_zfmt, SDL_GPU_TEXTUREUSAGE_DEPTH_STENCIL_TARGET, g_samples, SH);
     if (!t) return g_nz ? 0 : -1;
     g_z[g_nz] = (zbuf){ addr, t, 1, addr != 0, 0, NULL, SH };     /* starts as VRAM has it */
+    g_z[g_nz].rows = SH;
     return g_nz++;
 }
 
@@ -444,8 +452,10 @@ static void push(batch *b, void (*full)(void), const draw_rec *proto, uint32_t r
  * before the GPU draws into a buffer for the first time, and after the CPU
  * wrote it. A draw rather than a copy, so it scales and lands in an MSAA
  * target too. z: any depth buffer (not tested); the next draw's keeps them in one pass. */
+static void zfit(zbuf *zb, const target *t);
 static void snapshot(target *t, int z) {
     if (z < 0) return;
+    zfit(&g_z[z], t);
     take_base((int)(t - g_t));
     /* t->snap is uploaded before a flush's draws: one queued snapshot of t at a time. */
     for (int i = 0; i < g_b.nd; i++)
@@ -470,7 +480,7 @@ static void snapshot(target *t, int z) {
     const int x0 = part ? t->wx0 : 0, y0 = part ? t->wy0 : 0, x1 = part ? t->wx1 : TW, y1 = part ? t->wy1 : t->h;
     t->wx0 = t->wy0 = t->wx1 = t->wy1 = 0;
     t->dirty = 0;
-    t->snap = renew(t->snap, TW * TH * 4);
+    t->snap = renew(t->snap, TW * DRAW_ROWS * 4);
     queue_upload(px, TW * (uint32_t)t->h * 4, t->snap);
     psp_vertex c[2];
     memset(c, 0, sizeof c);
@@ -485,24 +495,25 @@ static void snapshot(target *t, int z) {
     psp_draw_state st;
     memset(&st, 0, sizeof st);
     int skipped = 0;
-    draw_rec d = { .t = (int)(t - g_t), .z = z, .tex = t->snap, .sc = { 0, 0, TW * g_scale, TH * g_scale },
-                   .bc = { 1, 1, 1, 1 }, .pipe = 15u << 12 };    /* no blend or depth test; writes alpha */
+    draw_rec d = { .t = (int)(t - g_t), .z = z, .tex = t->snap, .sc = { 0, 0, TW * g_scale, t->rows * g_scale },
+                   .bc = { 1, 1, 1, 1 }, .pipe = 15u << 12, .rows = t->rows };    /* no blend or depth test; writes alpha */
     d.u.u0[0] = F_COPY | F_CLAMPU | F_CLAMPV;
     d.u.u1[0] = TW;
     d.u.u1[1] = (uint32_t)t->h;
     record(&d, 0, PSP_PRIM_SPRITES, c, 2, &st);
-    push(&g_b, NULL, &d, 0, bpr_triangles(PSP_PRIM_SPRITES, c, 2, &st, TW, TH, g_b.v + g_b.nv, &skipped));
+    push(&g_b, NULL, &d, 0, bpr_triangles(PSP_PRIM_SPRITES, c, 2, &st, TW, t->rows, g_b.v + g_b.nv, &skipped));
 }
 
 /* The guest's depth buffer over the GPU's, as snapshot() does colour: a
  * full-target sprite through ps_depth, depth test ALWAYS, no colour written. */
 static void zsnapshot(target *t, int z) {
     zbuf *zb = &g_z[z];
+    zfit(zb, t);
     for (int i = 0; i < g_b.nd; i++)
         if (g_b.d[i].z == z) { flush(); break; }
     if (g_b.nv + 6 > MAX_VERTS || g_b.nd + 1 > MAX_DRAWS) flush();
     if (!zb->snap) {                    /* made on first use */
-        const SDL_GPUBufferCreateInfo bi = { .usage = SDL_GPU_BUFFERUSAGE_GRAPHICS_STORAGE_READ, .size = TW * TH * 4 };
+        const SDL_GPUBufferCreateInfo bi = { .usage = SDL_GPU_BUFFERUSAGE_GRAPHICS_STORAGE_READ, .size = TW * DRAW_ROWS * 4 };
         if (!(zb->snap = SDL_CreateGPUBuffer(g_dev, &bi))) return;
     }
     uint32_t *px = malloc((size_t)TW * zb->h * 4);
@@ -514,7 +525,7 @@ static void zsnapshot(target *t, int z) {
     }
     zb->dirty = 0;
     zb->stale = 0;                      /* the GPU's depth is VRAM's again */
-    zb->snap = renew(zb->snap, TW * TH * 4);
+    zb->snap = renew(zb->snap, TW * DRAW_ROWS * 4);
     queue_upload(px, TW * (uint32_t)zb->h * 4, zb->snap);
     psp_vertex c[2];
     memset(c, 0, sizeof c);
@@ -525,12 +536,12 @@ static void zsnapshot(target *t, int z) {
     psp_draw_state st;
     memset(&st, 0, sizeof st);
     int skipped = 0;
-    draw_rec d = { .t = (int)(t - g_t), .z = z, .tex = zb->snap, .sc = { 0, 0, TW * g_scale, TH * g_scale },
-                   .bc = { 1, 1, 1, 1 },
+    draw_rec d = { .t = (int)(t - g_t), .z = z, .tex = zb->snap, .sc = { 0, 0, TW * g_scale, t->rows * g_scale },
+                   .bc = { 1, 1, 1, 1 }, .rows = t->rows,
                    .pipe = 1u << 22 | 1u << 16 | (uint32_t)SDL_GPU_COMPAREOP_ALWAYS << 17 | 1u << 21 };
     d.u.u1[0] = TW;
     record(&d, 0, PSP_PRIM_SPRITES, c, 2, &st);
-    push(&g_b, NULL, &d, 0, bpr_triangles(PSP_PRIM_SPRITES, c, 2, &st, TW, TH, g_b.v + g_b.nv, &skipped));
+    push(&g_b, NULL, &d, 0, bpr_triangles(PSP_PRIM_SPRITES, c, 2, &st, TW, t->rows, g_b.v + g_b.nv, &skipped));
 }
 
 /* ---- textures ------------------------------------------------------------ */
@@ -1036,7 +1047,7 @@ static void add_run(batch *b, const draw_rec *proto, int first, int count, const
             x0 = SDL_min(x0, xy[i][2 * k]); x1 = SDL_max(x1, xy[i][2 * k]);
             y0 = SDL_min(y0, xy[i][2 * k + 1]); y1 = SDL_max(y1, xy[i][2 * k + 1]);
         }
-    const double w = TW * g_scale * 0.5, h = TH * g_scale * 0.5;     /* x / w and y / w to pixels, a pixel's margin */
+    const double w = TW * g_scale * 0.5, h = proto->rows * g_scale * 0.5;     /* x / w and y / w to pixels, a pixel's margin */
     const SDL_Rect *sc = &proto->sc;
     const int bx0 = (int)SDL_max(SDL_floor((x0 + 1) * w) - 1, (double)sc->x), bx1 = (int)SDL_min(SDL_ceil((x1 + 1) * w) + 1, (double)(sc->x + sc->w));
     const int by0 = (int)SDL_max(SDL_floor((1 - y1) * h) - 1, (double)sc->y), by1 = (int)SDL_min(SDL_ceil((1 - y0) * h) + 1, (double)(sc->y + sc->h));
@@ -1135,7 +1146,7 @@ static void emit_piece(void *ctx, const psp_vertex *v, int count) {
     batch *b = e->b;
     if (b->nv + BPR_TRIS_MAX(count) > MAX_VERTS || b->nd + 3 > MAX_DRAWS) e->full();
     int skipped = 0;
-    push(b, e->full, e->d, e->rest, bpr_triangles(e->prim, v, count, e->st, TW, TH, b->v + b->nv, &skipped));
+    push(b, e->full, e->d, e->rest, bpr_triangles(e->prim, v, count, e->st, TW, e->d->rows, b->v + b->nv, &skipped));
 }
 
 static void emit(batch *b, void (*full)(void), const draw_rec *d, uint32_t rest, int prim, const psp_vertex *v,
@@ -1154,9 +1165,9 @@ static void emit(batch *b, void (*full)(void), const draw_rec *d, uint32_t rest,
     for (int i = 0; pts ? i < count : i + 1 < count; i += prim == PSP_PRIM_LINES ? 2 : 1) {
         if (b->nv + BPR_LINE_MAX > MAX_VERTS || b->nd + 3 > MAX_DRAWS) full();
         /* Drawn larger, a line is one straight quad rather than PSP-sized steps. */
-        push(b, full, d, rest, pts ? bpr_line(&v[i], NULL, st, TW, TH, b->v + b->nv)
-                       : g_scale > 1 ? bpr_line_smooth(&v[i], &v[i + 1], st, TW, TH, b->v + b->nv)
-                       : bpr_line(&v[i], &v[i + 1], st, TW, TH, b->v + b->nv));
+        push(b, full, d, rest, pts ? bpr_line(&v[i], NULL, st, TW, d->rows, b->v + b->nv)
+                       : g_scale > 1 ? bpr_line_smooth(&v[i], &v[i + 1], st, TW, d->rows, b->v + b->nv)
+                       : bpr_line(&v[i], &v[i + 1], st, TW, d->rows, b->v + b->nv));
     }
 }
 
@@ -1182,9 +1193,75 @@ static uint32_t vram_addr(uint32_t a);
 static void vram_sync(target *t);
 static void written(target *t, int x0, int x1, int y0, int y1);
 
+/* Textures let go of: released a few presents on, when the window, which takes the shown
+ * picture without a lock, has moved to the new one. */
+#define MAX_DEAD 16
+static struct { SDL_GPUTexture *tex; uint32_t frame; } g_dead[MAX_DEAD];
+static int g_ndead;
+static void zsync(zbuf *zb);
+
+static void let_go(SDL_GPUTexture *tex) {
+    if (!tex) return;
+    if (g_ndead == MAX_DEAD) {          /* the oldest: long past any window frame */
+        SDL_ReleaseGPUTexture(g_dev, g_dead[0].tex);
+        memmove(g_dead, g_dead + 1, sizeof g_dead[0] * (MAX_DEAD - 1));
+        g_ndead--;
+    }
+    g_dead[g_ndead].tex = tex;
+    g_dead[g_ndead++].frame = g_frame;
+}
+
+/* The texture rows for `need`: SH, 512, then DRAW_ROWS; textures grow a step at a time. */
+static int rows_for(int need) { return need <= SH ? SH : need <= 512 ? 512 : DRAW_ROWS; }
+
+/* t's textures taller, to cover `need` rows: VRAM gets the GPU's picture first, then the new
+ * ones take it from there, as a new target does (scaled up, the picture loses its detail once). */
+static void fit(target *t, int need) {
+    if (need <= t->rows) return;
+    const int rows = rows_for(need);
+    flush();
+    if (t->stale && (!g_sw || g_check)) vram_sync(t);
+    SDL_GPUTexture *tex = make_texture(SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM,
+                                       SDL_GPU_TEXTUREUSAGE_COLOR_TARGET | SDL_GPU_TEXTUREUSAGE_SAMPLER,
+                                       SDL_GPU_SAMPLECOUNT_1, rows);
+    SDL_GPUTexture *ms = t->ms ? make_texture(SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM, SDL_GPU_TEXTUREUSAGE_COLOR_TARGET,
+                                              g_samples, rows) : NULL;
+    if (!tex || (t->ms && !ms)) {       /* kept as it is: what falls past it isn't drawn */
+        if (tex) SDL_ReleaseGPUTexture(g_dev, tex);
+        if (ms) SDL_ReleaseGPUTexture(g_dev, ms);
+        return;
+    }
+    let_go(t->tex);
+    let_go(t->ms);
+    t->tex = tex;
+    t->ms = ms;
+    t->rows = rows;
+    t->unresolved = 0;
+    t->stale = 0;
+    t->dirty = 1;
+    t->wx0 = t->wx1 = 0;                /* the next snapshot takes all of VRAM */
+    g_rec.ok = 0;                       /* a kept frame names the old picture */
+}
+
+/* zb's texture as tall as t's: its depth goes to VRAM first and comes back from there. With
+ * MSAA, which can't be read back, VRAM's is what it gets. */
+static void zfit(zbuf *zb, const target *t) {
+    if (t->rows <= zb->rows) return;
+    flush();
+    if (zb->stale && (!g_sw || g_check)) zsync(zb);
+    SDL_GPUTexture *tex = make_texture(g_zfmt, SDL_GPU_TEXTUREUSAGE_DEPTH_STENCIL_TARGET, g_samples, t->rows);
+    if (!tex) return;
+    let_go(zb->tex);
+    zb->tex = tex;
+    zb->rows = t->rows;
+    zb->stale = 0;
+    zb->dirty = 1;
+}
+
 /* t drawn down to row rows - 1: the rows past what it covered are VRAM's before its next
- * GPU draw, as a CPU write's are. */
+ * GPU draw, as a CPU write's are, and its textures grow to hold them. */
 static void reach(target *t, int rows) {
+    fit(t, rows);
     if (rows <= t->h) return;
     written(t, 0, (int)t->stride, t->h, rows);
     t->h = rows;
@@ -1195,7 +1272,8 @@ static void gpu_draw(int prim, const psp_vertex *v, int count, const psp_draw_st
     const int lines = prim == PSP_PRIM_POINTS || prim == PSP_PRIM_LINES || prim == PSP_PRIM_LINE_STRIP;
     const int room = lines ? BPR_LINE_MAX : BPR_TRIS_MAX(count < PIECE ? count : PIECE);
     const int x0 = st->sc_x0 < 0 ? 0 : st->sc_x0, y0 = st->sc_y0 < 0 ? 0 : st->sc_y0;
-    const int x1 = st->sc_x1 > TW - 1 ? TW - 1 : st->sc_x1, y1 = st->sc_y1 > TH - 1 ? TH - 1 : st->sc_y1;
+    const int x1 = st->sc_x1 > TW - 1 ? TW - 1 : st->sc_x1;
+    int y1 = st->sc_y1 > DRAW_ROWS - 1 ? DRAW_ROWS - 1 : st->sc_y1;
     if (x1 < x0 || y1 < y0) return;
     /* The lowest row it can reach, within the scissor: a target covers VRAM that far down. */
     int bottom = y0;
@@ -1204,6 +1282,9 @@ static void gpu_draw(int prim, const psp_vertex *v, int count, const psp_draw_st
         bottom = v[i].behind ? y1 : SDL_max(bottom, SDL_min(y, y1));
     }
     reach(&g_t[g_cur], bottom + 1);
+    /* Nothing is drawn below: the box a copy-back writes stays within the rows the target covers. */
+    y1 = SDL_min(bottom, g_t[g_cur].rows - 1);
+    if (y1 < y0) return;
     /* GE features this path doesn't draw yet: the software draws the
      * primitive into VRAM, which replaces the target before the next GPU draw. */
     const uint32_t keep = gpu_keep_mask(st);
@@ -1257,7 +1338,21 @@ static void gpu_draw(int prim, const psp_vertex *v, int count, const psp_draw_st
     t->stale = 1;
     if (t->dirty) snapshot(t, z);       /* before the software draws this primitive into VRAM */
     if (have_z) g_z[z].zbw = (uint32_t)st->zbw;
-    if (t->h > g_z[z].h) g_z[z].h = t->h;   /* rows grown into keep the GPU's depth: games clear it first */
+    zfit(&g_z[z], t);
+    if (dread && t->rows > g_drows) {   /* the copy it reads as tall as t */
+        SDL_GPUTexture *dt = (flush(), make_texture(SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM, SDL_GPU_TEXTUREUSAGE_SAMPLER,
+                                                     SDL_GPU_SAMPLECOUNT_1, t->rows));
+        if (!dt) return;
+        if (g_rdtex == g_dtex) g_rdtex = dt;
+        let_go(g_dtex);
+        g_dtex = dt;
+        g_drows = t->rows;
+    }
+    if (t->h > g_z[z].h) {              /* rows grown into: VRAM's, with what the GPU wrote above them */
+        if (g_z[z].stale && (!g_sw || g_check)) zsync(&g_z[z]);
+        g_z[z].h = t->h;
+        g_z[z].dirty |= !g_z[z].stale || g_sw;     /* VRAM current; with MSAA the GPU's may stay */
+    }
     if (g_z[z].dirty) zsnapshot(t, z);
     if (st->tex_enable && !st->clear) {
         te = texture(st, max_v);
@@ -1267,7 +1362,7 @@ static void gpu_draw(int prim, const psp_vertex *v, int count, const psp_draw_st
 
     draw_rec d = { .t = g_cur, .z = z, .tex = tex,
                    .sc = { x0 * g_scale, y0 * g_scale, (x1 - x0 + 1) * g_scale, (y1 - y0 + 1) * g_scale },
-                   .bc = { 1, 1, 1, 1 } };
+                   .bc = { 1, 1, 1, 1 }, .rows = t->rows };
     uint32_t fl = 0, key;
     const int blend = st->blend && !st->clear;
     if (st->clear) {
@@ -1617,10 +1712,11 @@ static int redraw(const frame_rec *b, const frame_rec *a, int mode, float t) {
     /* Made on first use, each one again until it exists: draw_all needs all of them. */
     if (!g_rt.tex)
         g_rt.tex = make_texture(SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM,
-                                SDL_GPU_TEXTUREUSAGE_COLOR_TARGET | SDL_GPU_TEXTUREUSAGE_SAMPLER, SDL_GPU_SAMPLECOUNT_1);
+                                SDL_GPU_TEXTUREUSAGE_COLOR_TARGET | SDL_GPU_TEXTUREUSAGE_SAMPLER, SDL_GPU_SAMPLECOUNT_1, TH);
     if (!g_rt.ms && g_msaa > 1)
-        g_rt.ms = make_texture(SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM, SDL_GPU_TEXTUREUSAGE_COLOR_TARGET, g_samples);
-    if (!g_rz.tex) g_rz.tex = make_texture(g_zfmt, SDL_GPU_TEXTUREUSAGE_DEPTH_STENCIL_TARGET, g_samples);
+        g_rt.ms = make_texture(SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM, SDL_GPU_TEXTUREUSAGE_COLOR_TARGET, g_samples, TH);
+    if (!g_rz.tex) g_rz.tex = make_texture(g_zfmt, SDL_GPU_TEXTUREUSAGE_DEPTH_STENCIL_TARGET, g_samples, TH);
+    g_rt.rows = g_rz.rows = TH;
     if (!g_rt.tex || !g_rz.tex || (g_msaa > 1 && !g_rt.ms)) return 0;
     float from[12], to[12], D[12];
     int cam = 0, lerp = 0;
@@ -1644,6 +1740,7 @@ static int redraw(const frame_rec *b, const frame_rec *a, int mode, float t) {
         const rec_prim *r = &b->p[i];
         if (r->d.t != b->t) continue;
         draw_rec d = r->d;
+        d.rows = TH;                    /* into g_rt */
         d.t = d.z = 0;
         psp_draw_state st = r->st;
         const psp_vertex *v = b->v + r->first;
@@ -1789,7 +1886,7 @@ static uint32_t *download(SDL_GPUTexture *tex, int rows) { return download_bytes
 static void check(const target *t) {
     static double sum, worst;
     static uint32_t frames, worst_frame, dumps;
-    static uint32_t sw[TW * TH], gq[TW * TH];
+    static uint32_t sw[TW * DRAW_ROWS], gq[TW * DRAW_ROWS];
     /* All the target covers: its stride (up to TW) by the rows it was drawn down to. */
     const int sc = g_scale, pw = TW * sc, w = t->stride < TW ? (int)t->stride : TW, h = t->h;
     uint32_t *gpu = download(t->tex, h);
@@ -1872,7 +1969,7 @@ static int g_redraw_check;
 static uint32_t *redraw_read(const frame_rec *b, const frame_rec *a, int mode, float t) {
     static SDL_GPUTexture *own;
     if (!own) own = make_texture(SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM,
-                                 SDL_GPU_TEXTUREUSAGE_COLOR_TARGET | SDL_GPU_TEXTUREUSAGE_SAMPLER, SDL_GPU_SAMPLECOUNT_1);
+                                 SDL_GPU_TEXTUREUSAGE_COLOR_TARGET | SDL_GPU_TEXTUREUSAGE_SAMPLER, SDL_GPU_SAMPLECOUNT_1, TH);
     if (!own) return NULL;
     SDL_GPUTexture *shown = g_rt.tex;
     g_rt.tex = own;
@@ -1938,12 +2035,12 @@ static int targets_fit(void) {
     int n = 0, ok = 1;
     for (int i = 0; i < FIT_TARGETS && ok; i++) {
         ok = (t[n++] = make_texture(SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM, SDL_GPU_TEXTUREUSAGE_COLOR_TARGET |
-                                    SDL_GPU_TEXTUREUSAGE_SAMPLER, SDL_GPU_SAMPLECOUNT_1)) != NULL;
+                                    SDL_GPU_TEXTUREUSAGE_SAMPLER, SDL_GPU_SAMPLECOUNT_1, TH)) != NULL;
         if (ok && g_msaa > 1)
-            ok = (t[n++] = make_texture(SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM, SDL_GPU_TEXTUREUSAGE_COLOR_TARGET, g_samples)) != NULL;
+            ok = (t[n++] = make_texture(SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM, SDL_GPU_TEXTUREUSAGE_COLOR_TARGET, g_samples, TH)) != NULL;
     }
     for (int i = 0; i < 2 && ok; i++)
-        ok = (t[n++] = make_texture(g_zfmt, SDL_GPU_TEXTUREUSAGE_DEPTH_STENCIL_TARGET, g_samples)) != NULL;
+        ok = (t[n++] = make_texture(g_zfmt, SDL_GPU_TEXTUREUSAGE_DEPTH_STENCIL_TARGET, g_samples, TH)) != NULL;
     for (int i = 0; i < n; i++)
         if (t[i]) SDL_ReleaseGPUTexture(g_dev, t[i]);
     return ok;
@@ -2031,8 +2128,10 @@ static int bpr_init(int width, int height) {
                                           .address_mode_v = SDL_GPU_SAMPLERADDRESSMODE_CLAMP_TO_EDGE,
                                           .address_mode_w = SDL_GPU_SAMPLERADDRESSMODE_CLAMP_TO_EDGE };
     g_dsamp = SDL_CreateGPUSampler(g_dev, &si);
-    g_dtex = make_texture(SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM, SDL_GPU_TEXTUREUSAGE_SAMPLER, SDL_GPU_SAMPLECOUNT_1);
-    g_rdtex = g_smooth ? make_texture(SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM, SDL_GPU_TEXTUREUSAGE_SAMPLER, SDL_GPU_SAMPLECOUNT_1)
+    g_dtex = make_texture(SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM, SDL_GPU_TEXTUREUSAGE_SAMPLER, SDL_GPU_SAMPLECOUNT_1, SH);
+    g_drows = SH;
+    g_rdtex = g_smooth ? make_texture(SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM, SDL_GPU_TEXTUREUSAGE_SAMPLER,
+                                      SDL_GPU_SAMPLECOUNT_1, TH)
                        : g_dtex;
     if (!g_dsamp || !g_dtex || !g_rdtex) {
         SDL_Log("bpr: init: %s", SDL_GetError());
@@ -2069,10 +2168,10 @@ static void bpr_set_target(uint32_t addr, uint32_t stride, int fmt) {
         if (g_nt == MAX_TARGETS) return;
         SDL_GPUTexture *tex = make_texture(SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM,
                                            SDL_GPU_TEXTUREUSAGE_COLOR_TARGET | SDL_GPU_TEXTUREUSAGE_SAMPLER,
-                                           SDL_GPU_SAMPLECOUNT_1);
+                                           SDL_GPU_SAMPLECOUNT_1, SH);
         SDL_GPUTexture *ms = g_msaa > 1 ? make_texture(SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM,
-                                                       SDL_GPU_TEXTUREUSAGE_COLOR_TARGET, g_samples) : NULL;
-        const SDL_GPUBufferCreateInfo bi = { .usage = SDL_GPU_BUFFERUSAGE_GRAPHICS_STORAGE_READ, .size = TW * TH * 4 };
+                                                       SDL_GPU_TEXTUREUSAGE_COLOR_TARGET, g_samples, SH) : NULL;
+        const SDL_GPUBufferCreateInfo bi = { .usage = SDL_GPU_BUFFERUSAGE_GRAPHICS_STORAGE_READ, .size = TW * DRAW_ROWS * 4 };
         SDL_GPUBuffer *snap = SDL_CreateGPUBuffer(g_dev, &bi);
         if (!tex || !snap || (g_msaa > 1 && !ms)) {    /* drawn in software: the window shows VRAM */
             static int told;
@@ -2084,7 +2183,7 @@ static void bpr_set_target(uint32_t addr, uint32_t stride, int fmt) {
         }
         i = g_nt++;
         g_t[i] = (target){ addr, stride, fmt, tex, ms, snap, 1 };
-        g_t[i].h = SH;
+        g_t[i].h = g_t[i].rows = SH;
     } else if (g_t[i].stride != stride || g_t[i].fmt != fmt) {
         if (g_t[i].stale && (!g_sw || g_check)) vram_sync(&g_t[i]);   /* the GPU's picture, in the old layout, before VRAM replaces it */
         g_t[i].stride = stride;
@@ -2117,6 +2216,11 @@ static void bpr_present(uint32_t addr, uint32_t stride, int fmt) {
         if (cut(t ? i : -1) && g_redraw_check) redraw_check(t, 0);
     }
     g_frame++;
+    int n = 0;
+    for (int k = 0; k < g_ndead; k++)
+        if (g_frame - g_dead[k].frame >= 3) SDL_ReleaseGPUTexture(g_dev, g_dead[k].tex);
+        else g_dead[n++] = g_dead[k];
+    g_ndead = n;
 }
 
 /* The GPU's picture of t into guest VRAM, at the PSP's size (a scale x scale block's mean
@@ -2192,7 +2296,7 @@ static void zsync(zbuf *zb) {
     if (!zb->stale || g_samples != SDL_GPU_SAMPLECOUNT_1) return;
     flush();
     const int d16 = g_zfmt == SDL_GPU_TEXTUREFORMAT_D16_UNORM, sc = g_scale, k = sc * 7 / 16, pw = TW * sc;
-    uint8_t *gpu = download_bytes(zb->tex, TH, d16 ? 2 : 4);
+    uint8_t *gpu = download_bytes(zb->tex, zb->rows, d16 ? 2 : 4);
     if (!gpu) return;                   /* still stale: the next read tries again */
     zb->stale = 0;
     g_zsyncs++;

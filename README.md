@@ -27,11 +27,13 @@ geometry, and hands each assembled primitive to a *backend* (`psprecomp/render.h
 
 A host calls `bpr_backend.init(480, 272)` and, if it succeeds, `psp_render_use(&bpr_backend)`.
 The backend draws every primitive on the GPU into a render target per VRAM framebuffer, up to
-512 x 512 pixels: the GE draws wherever its scissor reaches, not only the 480 x 272 a screen
-shows (a 512-wide target, a 512 x 512 texture drawn into). A target covers the VRAM rows it has
-been drawn down to (272 at first), so its picture, copy-backs and the CPU writes it watches stay
-within them, and the rows a primitive first reaches get VRAM's picture before the GPU draws
-there. Guest
+512 x 1024 pixels as the software draws: the GE draws wherever its scissor reaches, not only the
+480 x 272 a screen shows (a 512-wide target, a 512 x 512 texture drawn into). A target covers the
+VRAM rows it has been drawn down to (272 at first), so its picture, copy-backs and the CPU writes it
+watches stay within them, and the rows a primitive first reaches get VRAM's picture before the GPU
+draws there, depth included. Its textures are as tall as that needs (272, 512 or 1024 rows): grown,
+a target takes its picture back from VRAM, which gets the GPU's first (drawn larger, it loses its
+detail that once). Guest
 VRAM gets the GPU's picture, reduced to 1x, only when something reads a framebuffer: the game's
 CPU, a block transfer, a texture, a palette (CLUT) load, or a host screenshot (a host reports its own reads and writes
 with `psp_render_vram_access`, before they happen). Only the box the GPU drew into since is
