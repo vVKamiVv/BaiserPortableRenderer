@@ -54,9 +54,10 @@ vertex, near-plane cutting, and pieces for a primitive too long for one batch (`
 1/16 bilinear weights, alpha test, fog, dither and 16-bit framebuffer formats
 (`shaders/ge.hlsl`), as well as the colour test. Textures are decoded on the CPU by psprecomp and
 cached by address, format and CLUT contents; when the cache is half full, the textures not drawn
-in the last 60 frames are let go (all of them, if that frees too little). The game's mip levels are drawn on the GPU when each is half the
-size of the one before and they share one palette; the level, and the 1/16 step toward the next,
-is chosen per triangle as the software chooses it. A projected texture (texture projection) is
+in the last 60 frames are let go (all of them, if that frees too little). The game's mip levels are drawn on the GPU, each at its own size
+and a CLUT4 texture's levels with a palette each; the level, and the 1/16 step toward the next,
+is chosen per primitive as the software chooses it, and in slope mode per pixel from the pixel's
+w, as the software takes it on a triangle whose w varies. A projected texture (texture projection) is
 drawn on the GPU as well, its u and v divided by q at each vertex. Depth test and blending are fixed function; a source factor that needs no
 destination is applied in the shader with the software's rounding, and a dithered source term
 below 0 gets a second pass, since a colour target can't hold a negative value. A doubled source
@@ -77,8 +78,7 @@ in runs that don't, each copying the target again, so each pixel reads what the 
 left, as the software's do (counted in `bpr_backend_report`). With MSAA the copy would need its
 samples merged: there those primitives are drawn by the software and the blends approximated.
 
-Slope-mode mip levels, mip levels the GPU path doesn't draw (sizes that don't halve, a palette
-per level) and a projected vertex with q <= 0 are drawn by the software, one primitive at a time: the target's picture goes to
+A mip level past 1024 texels and a projected vertex with q <= 0 are drawn by the software, one primitive at a time: the target's picture goes to
 VRAM, the software draws the primitive there, and the box it can cover goes back to the GPU before
 the next GPU draw (counted in the same report). The GPU draws everything else. The GPU's depth
 goes to VRAM first too, so the software tests against it (with MSAA, VRAM's is what the software
@@ -199,7 +199,7 @@ camera hook moved it) half a frame later.
 5. The rest of the GE, for games that use it (done): stencil, colour test, logic ops, write
    masks, skinning, block transfers, mip levels, texture projection and environment mapping are
    in psprecomp's software rasterizer. The colour test, environment mapping, texture projection,
-   mip levels that halve with one palette, the stencil, logic ops and write masks are drawn on
+   mip levels (slope mode too), the stencil, logic ops and write masks are drawn on
    the GPU; the rest is drawn here through the software, a primitive at a time. Bezier and spline patches reach the backend as triangles, lines or points. Each was added to the
    software rasterizer first (its `docs/RENDERER.md`, "Later GE features"), then here.
 

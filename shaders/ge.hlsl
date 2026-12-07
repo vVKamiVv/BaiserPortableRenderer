@@ -16,6 +16,7 @@ struct VSIn {
     [[vk::location(0)]] float4 pos : TEXCOORD0;   // clip space
     [[vk::location(1)]] float4 col : TEXCOORD1;   // 0..255 per channel
     [[vk::location(2)]] float4 uvf : TEXCOORD2;   // u, v (texels), fog, bilinear
+    [[vk::location(3)]] float sw : TEXCOORD3;     // w, for slope mode's level per pixel
 };
 
 struct VSOut {
@@ -25,6 +26,7 @@ struct VSOut {
     [[vk::location(2)]] noperspective float fog : TEXCOORD2;
     [[vk::location(3)]] nointerpolation float lin : TEXCOORD3;  // the software's sampling choice (prims.h)
     [[vk::location(4)]] noperspective float z : TEXCOORD4;      // depth, 0..65535, screen-linear as the software's
+    [[vk::location(5)]] noperspective float sw : TEXCOORD5;     // w, screen-linear as the software takes it
 };
 
 VSOut vs_main(VSIn i) {
@@ -34,6 +36,7 @@ VSOut vs_main(VSIn i) {
     o.uv = i.uvf.xy;
     o.fog = i.uvf.z;
     o.lin = i.uvf.w;
+    o.sw = i.sw;
     o.z = i.pos.z / i.pos.w * 65535.0;
     return o;
 }
@@ -53,6 +56,8 @@ VSOut vs_main(VSIn i) {
     float4 u3;      // u and v scale: a pack's image over the texture's texels; its levels
     uint4 u4;       // colour test: function (0 never, 2 equal, 3 not equal), reference, mask
     uint4 u5;       // F_DREAD: blend and logic op, stencil, the bits kept (write mask), fixed destination colour
+    uint4 lsz[3];   // levels 1 on: width | height << 16 (level 0 is u1's)
+    uint4 u6;       // slope mode: TEXLODSLOPE's bits, TEXLEVEL's bias, the levels, min | mag << 1 | mip linear << 2
 };
 
 #define F_CLEAR     (1u << 0)
@@ -86,20 +91,35 @@ VSOut vs_main(VSIn i) {
 int4 unpack(uint c) { return int4(c & 255u, (c >> 8) & 255u, (c >> 16) & 255u, c >> 24); }
 int mul8(int a, int b) { return (a * b + 127) / 255; }
 
-// A level of the texels: lw x lh, from `off` on (a pack's levels follow level 0).
+// A level of the texels: lw x lh, from `off` on (the levels follow level 0).
 struct level { int w, h, off; };
+
+uint level_size(int l) { return l ? lsz[(l - 1) >> 2][(l - 1) & 3] : u1.x | u1.y << 16; }
 
 level level_of(int l) {
     level v;
-    v.w = (int)u1.x;
-    v.h = (int)u1.y;
     v.off = 0;
-    for (int i = 0; i < l; i++) {
-        v.off += v.w * v.h;
-        v.w = max(v.w >> 1, 1);
-        v.h = max(v.h >> 1, 1);
-    }
+    for (int i = 0; i < l; i++) v.off += (int)(level_size(i) & 0xFFFFu) * (int)(level_size(i) >> 16);
+    v.w = (int)(level_size(l) & 0xFFFFu);
+    v.h = (int)(level_size(l) >> 16);
     return v;
+}
+
+// Slope mode's choice for a pixel at w, as the software's psp_tex_select: the
+// filter (bit 0), the level (bits 1-3) and the 1/16 toward the next (bits 4-7).
+uint slope_sel(float w) {
+    // log2 in 1/16 steps from the float's bits, TEXLEVEL's bias added
+    int detail = (int)((asuint(2.0 * w * asfloat(u6.x)) >> 19) & 0xFFFu) - 127 * 16 + asint(u6.y);
+    int levels = (int)u6.z, l = 0, f = 0;
+    bool miplin = (u6.w & 4u) != 0;
+    if (detail > 0 && levels > 0) {
+        int level16 = min(detail, levels * 16);
+        if (!miplin) level16 += 8;      // rounds up at x.5
+        l = min(level16 >> 4, levels);
+        f = miplin ? level16 & 15 : 0;
+    }
+    uint lin = detail > 0 ? (u6.w & 1u) : ((u6.w >> 1) & 1u);
+    return lin | (uint)l << 1 | (uint)f << 4;
 }
 
 int4 texel_in(level lv, int x, int y) {
@@ -144,10 +164,10 @@ int4 bicubic(float2 uv) {
     return clamp(int4(round(acc)), 0, 255);
 }
 
-// Level l of a pack's image at level 0's (u, v).
+// Level l of the texture at level 0's (u, v).
 int4 sample_level(int l, float2 uv, bool lin) {
     level lv = level_of(l);
-    if (l > 0) uv *= float2(lv.w, lv.h) / u1.xy;
+    if (l > 0) uv = uv * float2(lv.w, lv.h) / u1.xy;     // u * lw / w, as the software
     return lin ? bilinear_in(lv, uv) : texel_in(lv, (int)floor(uv.x), (int)floor(uv.y));
 }
 
@@ -367,7 +387,8 @@ float4 shade(VSOut i) {
             if (abs(uv.x - g.x) < 1.0 / 1024.0) uv.x = g.x;
             if (abs(uv.y - g.y) < 1.0 / 1024.0) uv.y = g.y;
             int4 t;
-            const uint sel = (uint)i.lin;
+            uint sel = (uint)i.lin;
+            if (sel & 256u) sel = slope_sel(i.sw);      // slope mode on a triangle whose w varies
             const bool lin = (fl & F_LINEAR) != 0 || ((fl & F_NEAREST) == 0 && (sel & 1u) != 0);
             if (fl & F_VIDEO) {
                 t = bicubic(uv);
