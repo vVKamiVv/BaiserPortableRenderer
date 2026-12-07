@@ -107,7 +107,7 @@ uint T_at(int i) { return T.Load((uint)i * 4u); }
 #define F_DREAD     (1u << 28)   // the rest of the software's fragment() here, reading the target
 #define F_SFAIL     (1u << 29)   // F_DREAD's pass for pixels the stencil test fails...
 #define F_SZFAIL    (1u << 30)   // ...and for those it passes and depth fails (the compare negated)
-#define F_STEST     (1u << 31)   // the stencil test
+#define F_STEST     (1u << 31)   // the stencil test; without F_DREAD, one whose result is a constant
 
 int4 unpack(uint c) { return int4(c & 255u, (c >> 8) & 255u, (c >> 16) & 255u, c >> 24); }
 int mul8(int a, int b) { return (a * b + 127) / 255; }
@@ -543,6 +543,7 @@ float4 shade(VSOut i) {
         }
     }
     if (fl & F_DREAD) return dread(i.pos, c, d);
+    if (fl & F_STEST) c.a = stencil_op((u5.y >> 9) & 7u, 0);   // a fixed stencil (backend.c's stencil_fixed): zero or the reference
     c.rgb = clamp((fl & F_REST) ? -(c.rgb + d) : c.rgb + d, 0, 255);
     if (fl & F_QUANT) c = quantize(c, u0.w);
     if (fl & F_ADOUBLE) c.a = min(2 * c.a, 255);   // the target's alpha isn't written: the blend reads it

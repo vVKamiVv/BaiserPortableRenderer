@@ -1532,6 +1532,20 @@ static uint32_t gpu_keep_mask(const psp_draw_state *st) {
     return keep;
 }
 
+/* A stencil test whose stencil doesn't read the target's: every pixel passes, the pixels
+ * drawn keep theirs or take zero or the reference, and those depth fails (if it can) keep
+ * theirs. The shader writes the constant as alpha (F_STEST without F_DREAD). */
+static int stencil_fixed(const psp_draw_state *st) {
+    const int zp = st->sop_zpass & 7, zf = st->sop_zfail & 7;
+    const int zfails = st->ztest && st->zaddr && st->zbw > 0 && st->zfunc != 1;   /* as gpu_draw's key tests depth */
+    return st->stest_func == 1 && !(zp >= 3 && zp <= 5) && !(zfails && zf >= 1 && zf <= 5);
+}
+
+static int src_alpha(uint32_t f) {
+    return f == SDL_GPU_BLENDFACTOR_SRC_ALPHA || f == SDL_GPU_BLENDFACTOR_ONE_MINUS_SRC_ALPHA ||
+           f == SDL_GPU_BLENDFACTOR_SRC_ALPHA_SATURATE;
+}
+
 static void software_one(const psp_vertex *v, int count, const psp_draw_state *st, int x0, int y0, int x1, int y1);
 static void tex_written(uint32_t addr, uint32_t size);
 static void vram_sync(target *t);
@@ -1645,7 +1659,7 @@ static void gpu_draw(int prim, const psp_vertex *v, int count, const psp_draw_st
     const int ms = g_samples != SDL_GPU_SAMPLECOUNT_1;
     int soft = 0, dread = keep == ~0u;  /* a write mask keeping part of a channel */
     if (!st->clear) {
-        dread |= st->stest || (st->logic && st->logic_op != 3);
+        dread |= (st->stest && !stencil_fixed(st)) || (st->logic && st->logic_op != 3);
         /* 2 * Ad or 1 - 2 * Ad: no GPU factor, and the target's alpha can't be doubled in place
          * (565 has none: no_dst_alpha). */
         dread |= st->blend && st->blend_op <= 2 && g_t[g_cur].fmt != 0 &&
@@ -1785,6 +1799,15 @@ static void gpu_draw(int prim, const psp_vertex *v, int count, const psp_draw_st
             key |= 1u | (uint32_t)sf << 1 | (uint32_t)df << 5 | (uint32_t)OP[op < 5 ? op : 4] << 9;
         }
     }
+    /* A fixed stencil zeroed or replaced where drawn: alpha is the shader's, unless the GPU's
+     * blend takes the source alpha as a factor, or (with MSAA) blends on a 16-bit target, which
+     * leaves the alpha uncut (no F_QUANT). 565 keeps no stencil. */
+    const int zp = st->sop_zpass & 7;
+    if (!dread && st->stest && !st->clear && t->fmt != 0 && (zp == 1 || zp == 2)) {
+        if ((key & 1) && (src_alpha((key >> 1) & 15) || src_alpha((key >> 5) & 15) || (fl & F_ADOUBLE) ||
+                          (t->fmt != 3 && !g_full))) dread = 1;
+        else { fl |= F_STEST; key |= 8u << 12; }
+    }
     if (dread) {
         /* The shader does all the software's fragment() does after the depth test, the
          * target read (dread()), and writes all four channels as they come out. */
@@ -1840,14 +1863,15 @@ static void gpu_draw(int prim, const psp_vertex *v, int count, const psp_draw_st
     d.u.u2[0] = (uint32_t)st->minz;
     d.u.u2[1] = (uint32_t)st->maxz;
     d.u.u2[2] = (uint32_t)g_scale;      /* the dither matrix steps by PSP pixels */
+    if (fl & (F_DREAD | F_STEST))
+        d.u.u5[1] = (uint32_t)(st->stest_func & 7) | (uint32_t)(st->sop_fail & 7) << 3 | (uint32_t)(st->sop_zfail & 7) << 6 |
+                    (uint32_t)(st->sop_zpass & 7) << 9 | (uint32_t)(st->stest_ref & 0xFF) << 16 |
+                    (uint32_t)(st->stest_mask & 0xFF) << 24;
     if (dread) {
         if (blend)
             d.u.u5[0] = (uint32_t)(st->blend_src & 15) | (uint32_t)(st->blend_dst & 15) << 4 |
                         (uint32_t)(st->blend_op & 7) << 8 | 1u << 11;
         if (st->logic && st->logic_op != 3 && !st->clear) d.u.u5[0] |= (uint32_t)(st->logic_op & 15) << 12 | 1u << 16;
-        d.u.u5[1] = (uint32_t)(st->stest_func & 7) | (uint32_t)(st->sop_fail & 7) << 3 | (uint32_t)(st->sop_zfail & 7) << 6 |
-                    (uint32_t)(st->sop_zpass & 7) << 9 | (uint32_t)(st->stest_ref & 0xFF) << 16 |
-                    (uint32_t)(st->stest_mask & 0xFF) << 24;
         /* The bits a pixel keeps: the write mask's, and what the draw doesn't write (the
          * stencil byte without the stencil test; a clear's channels it doesn't name). */
         d.u.u5[2] = st->write_mask | (st->clear ? (st->clear_color ? 0u : 0xFFFFFFu) | (st->clear_alpha && t->fmt ? 0u : 0xFF000000u)
