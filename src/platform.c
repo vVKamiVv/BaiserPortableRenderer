@@ -191,6 +191,10 @@ int bpr_window_open(const char *title, int scale) {
     SDL_SetBooleanProperty(pr, SDL_PROP_GPU_DEVICE_CREATE_PREFERLOWPOWER_BOOLEAN,
                            SDL_getenv("BPR_LOW_POWER") && SDL_getenv("BPR_LOW_POWER")[0] == '1');
     g_dev = g_win ? SDL_CreateGPUDeviceWithProperties(pr) : NULL;
+    if (g_win && !g_dev && !SDL_getenv("SDL_GPU_DRIVER")) {    /* as in backend.c: Vulkan when D3D12 fails */
+        SDL_SetStringProperty(pr, SDL_PROP_GPU_DEVICE_CREATE_NAME_STRING, "vulkan");
+        g_dev = SDL_CreateGPUDeviceWithProperties(pr);
+    }
     SDL_DestroyProperties(pr);
     if (g_dev && SDL_ClaimWindowForGPUDevice(g_dev, g_win)) {
         SDL_SetGPUSwapchainParameters(g_dev, g_win, SDL_GPU_SWAPCHAINCOMPOSITION_SDR, SDL_GPU_PRESENTMODE_VSYNC);

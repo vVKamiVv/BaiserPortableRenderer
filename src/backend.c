@@ -2594,6 +2594,12 @@ static int bpr_init(int width, int height) {
         SDL_SetBooleanProperty(pr, SDL_PROP_GPU_DEVICE_CREATE_PREFERLOWPOWER_BOOLEAN,
                                SDL_getenv("BPR_LOW_POWER") && SDL_getenv("BPR_LOW_POWER")[0] == '1');
         dev = SDL_CreateGPUDeviceWithProperties(pr);
+        /* A D3D12 device can fail beside a Vulkan device the host already made on the same GPU. */
+        if (!dev && !SDL_getenv("SDL_GPU_DRIVER")) {
+            SDL_Log("bpr: %s; trying Vulkan", SDL_GetError());
+            SDL_SetStringProperty(pr, SDL_PROP_GPU_DEVICE_CREATE_NAME_STRING, "vulkan");
+            dev = SDL_CreateGPUDeviceWithProperties(pr);
+        }
         SDL_DestroyProperties(pr);
         if (!dev) { SDL_Log("bpr: no GPU device: %s", SDL_GetError()); return -1; }
     }
