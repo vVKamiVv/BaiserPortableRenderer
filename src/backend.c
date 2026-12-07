@@ -304,7 +304,6 @@ static int drawn_into(int t) {
 
 static SDL_GPUTexture *make_texture(SDL_GPUTextureFormat fmt, SDL_GPUTextureUsageFlags usage, SDL_GPUSampleCount n,
                                    int rows);
-static void let_go(SDL_GPUTexture *tex);
 
 /* Smoothing, before the frame's first primitive into target ti: a copy of its picture,
  * so a frame that paints over only part of what the buffer held (a game that doesn't
@@ -452,9 +451,11 @@ static int zmake(zbuf *zb, int rows) {
         }
     }
     if (!tex) return 0;
-    let_go(zb->tex);
-    let_go(zb->zc);
-    let_go(zb->zr);
+    /* Released now, not through let_go: no window frame reads them, and let_go's list keeps
+     * the pictures it does (SDL waits for the GPU's work). */
+    if (zb->tex) SDL_ReleaseGPUTexture(g_dev, zb->tex);
+    if (zb->zc) SDL_ReleaseGPUTexture(g_dev, zb->zc);
+    if (zb->zr) SDL_ReleaseGPUTexture(g_dev, zb->zr);
     zb->tex = tex;
     zb->zc = zc;
     zb->zr = zr;
@@ -1231,7 +1232,7 @@ static void written(target *t, int x0, int x1, int y0, int y1);
 
 /* Textures let go of: released a few presents on, when the window, which takes the shown
  * picture without a lock, has moved to the new one. */
-#define MAX_DEAD 16
+#define MAX_DEAD 64     /* 8 targets growing twice, two textures each, with room */
 static struct { SDL_GPUTexture *tex; uint32_t frame; } g_dead[MAX_DEAD];
 static int g_ndead;
 static void zsync(zbuf *zb);
@@ -1316,7 +1317,8 @@ static void gpu_draw(int prim, const psp_vertex *v, int count, const psp_draw_st
         right = v[i].behind ? x1 : SDL_max(right, SDL_min(x, x1));
     }
     const int stride = (int)g_t[g_cur].stride, wrap = right >= stride;
-    reach(&g_t[g_cur], bottom + 1 + (wrap ? right / stride : 0));
+    /* At most DRAW_ROWS: snapshot's buffer and check()'s are that tall. */
+    reach(&g_t[g_cur], SDL_min(bottom + 1 + (wrap ? right / stride : 0), DRAW_ROWS));
     /* Nothing is drawn below or right of it: the box a copy-back writes stays within the rows
      * the target covers. Wrapping, the software draws it (below). */
     x1 = right;
@@ -1335,7 +1337,7 @@ static void gpu_draw(int prim, const psp_vertex *v, int count, const psp_draw_st
     /* A texture read from a framebuffer the GPU drew: VRAM gets its picture first, before texture() decodes it. */
     if (st->tex_enable && !st->clear) vram_read(st->tex_addr, (uint32_t)st->tex_bw * (uint32_t)st->tex_h * 4u);
     /* What the fixed function can't draw reads the target in the shader (F_DREAD); with MSAA
-     * the software draws it, as a copy would need its samples merged. */
+     * it reads the samples resolved (copy_dst). */
     const int ms = g_samples != SDL_GPU_SAMPLECOUNT_1;
     int soft = 0, dread = keep == ~0u;  /* a write mask keeping part of a channel */
     if (!st->clear) {
@@ -2134,6 +2136,7 @@ static int blend_rounds(void) {
             for (int x = 0; x < pw; x++)
                 d[y * pw + x] = (uint32_t)(x & 255) | (uint32_t)(255 - (x & 255)) << 8 | (uint32_t)((x * 3) & 255) << 16;
         SDL_UnmapGPUTransferBuffer(g_dev, tb);
+        m = NULL;                       /* mapped again after the draw; a break leaves it unmapped */
         const uint32_t key = 1u | (uint32_t)(pass ? ge_factor(2, 1) : SDL_GPU_BLENDFACTOR_ONE) << 1 |
                              (uint32_t)(pass ? SDL_GPU_BLENDFACTOR_ONE : ge_factor(3, 0)) << 5 |
                              (uint32_t)SDL_GPU_BLENDOP_ADD << 9 | 7u << 12;
@@ -2202,7 +2205,8 @@ static int bpr_init(int width, int height) {
         const SDL_PropertiesID pr = SDL_CreateProperties();
         SDL_SetBooleanProperty(pr, SDL_PROP_GPU_DEVICE_CREATE_SHADERS_DXIL_BOOLEAN, true);
         SDL_SetBooleanProperty(pr, SDL_PROP_GPU_DEVICE_CREATE_SHADERS_SPIRV_BOOLEAN, true);
-        SDL_SetBooleanProperty(pr, SDL_PROP_GPU_DEVICE_CREATE_PREFERLOWPOWER_BOOLEAN, SDL_getenv("BPR_LOW_POWER") != NULL);
+        SDL_SetBooleanProperty(pr, SDL_PROP_GPU_DEVICE_CREATE_PREFERLOWPOWER_BOOLEAN,
+                               SDL_getenv("BPR_LOW_POWER") && SDL_getenv("BPR_LOW_POWER")[0] == '1');
         dev = SDL_CreateGPUDeviceWithProperties(pr);
         SDL_DestroyProperties(pr);
         if (!dev) { SDL_Log("bpr: no GPU device: %s", SDL_GetError()); return -1; }
@@ -2261,7 +2265,10 @@ static int bpr_init(int width, int height) {
     }
     for (; g_msaa > 1; g_msaa /= 2) {
         g_samples = g_msaa == 8 ? SDL_GPU_SAMPLECOUNT_8 : g_msaa == 4 ? SDL_GPU_SAMPLECOUNT_4 : SDL_GPU_SAMPLECOUNT_2;
-        g_zcfmt = SDL_GPUTextureSupportsSampleCount(g_dev, SDL_GPU_TEXTUREFORMAT_R16_UNORM, g_samples)
+        /* Vulkan's sample count check ignores the format: R16 as a colour target is optional there. */
+        g_zcfmt = SDL_GPUTextureSupportsFormat(g_dev, SDL_GPU_TEXTUREFORMAT_R16_UNORM, SDL_GPU_TEXTURETYPE_2D,
+                                               SDL_GPU_TEXTUREUSAGE_COLOR_TARGET) &&
+                          SDL_GPUTextureSupportsSampleCount(g_dev, SDL_GPU_TEXTUREFORMAT_R16_UNORM, g_samples)
                       ? SDL_GPU_TEXTUREFORMAT_R16_UNORM : SDL_GPU_TEXTUREFORMAT_R32_FLOAT;
         if (SDL_GPUTextureSupportsSampleCount(g_dev, SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM, g_samples) &&
             SDL_GPUTextureSupportsSampleCount(g_dev, g_zfmt, g_samples) &&
@@ -2533,8 +2540,8 @@ static void written(target *t, int x0, int x1, int y0, int y1) {
     t->wx0 = x0; t->wx1 = x1; t->wy0 = y0; t->wy1 = y1;
 }
 
-/* A primitive this path leaves to the software (slope mode or mip levels it can't,
- * q <= 0; with MSAA also what reads the target): the target's picture and depth go to
+/* A primitive this path leaves to the software (mip levels past 1024 texels, q <= 0,
+ * past the target's stride): the target's picture and depth go to
  * VRAM, the software draws the primitive into it (bpr_draw), and the box it can cover
  * goes back to the GPU before the next GPU draw, at the PSP's size there. The GPU draws
  * everything else on. */
