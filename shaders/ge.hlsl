@@ -64,8 +64,10 @@ VSOut vs_main(VSIn i) {
 [[vk::combinedImageSampler]][[vk::binding(0, 2)]] Texture2D<float4> D : register(t0, space2);
 [[vk::combinedImageSampler]][[vk::binding(0, 2)]] SamplerState DS : register(s0, space2);
 
-// Decoded texels, 0xAABBGGRR, tex_w x tex_h.
-[[vk::binding(1, 2)]] StructuredBuffer<uint> T : register(t1, space2);
+// Decoded texels, 0xAABBGGRR, tex_w x tex_h. Raw, as SDL's Direct3D 12 views a storage
+// buffer (a StructuredBuffer read through that view gave AMD's GPUs one texel for all).
+[[vk::binding(1, 2)]] ByteAddressBuffer T : register(t1, space2);
+uint T_at(int i) { return T.Load((uint)i * 4u); }
 
 [[vk::binding(0, 3)]] cbuffer U : register(b0, space3) {
     uint4 u0;       // flags, texture environment colour, fog colour, framebuffer format
@@ -144,7 +146,7 @@ uint slope_sel(float w) {
 int4 texel_in(level lv, int x, int y) {
     x = (u0.x & F_CLAMPU) ? clamp(x, 0, lv.w - 1) : ((x % lv.w) + lv.w) % lv.w;     // a pack's image needn't be a power of two
     y = (u0.x & F_CLAMPV) ? clamp(y, 0, lv.h - 1) : ((y % lv.h) + lv.h) % lv.h;
-    return unpack(T[lv.off + y * lv.w + x]);
+    return unpack(T_at(lv.off + y * lv.w + x));
 }
 
 int4 texel(int x, int y) { return texel_in(level_of(0), x, y); }
@@ -547,14 +549,19 @@ float4 ps_main(VSOut i, out float depth : SV_Depth) : SV_Target0 {
     return shade(i);
 }
 
-// With MSAA the GPU's own depth, per sample, so surfaces that cross stay smooth.
-float4 ps_msaa(VSOut i) : SV_Target0 { return shade(i); }
+// With MSAA the GPU's own depth, per sample, so surfaces that cross stay smooth; the
+// depth as the software's goes to a second target, which is what reads it back.
+float4 ps_msaa(VSOut i, out float zc : SV_Target1) : SV_Target0 {
+    zc = zround(i.z) / 65535.0;
+    return shade(i);
+}
 
 // The guest's depth buffer over the GPU's, after a primitive the software drew
 // (it wrote depth into VRAM only): T holds one 16-bit depth per PSP pixel of a
 // u1.x-wide target. Colour is left alone (the pipeline writes no channels).
-float4 ps_depth(VSOut i, out float depth : SV_Depth) : SV_Target0 {
+float4 ps_depth(VSOut i, out float depth : SV_Depth, out float zc : SV_Target1) : SV_Target0 {
     int2 p = int2(floor(i.uv));
-    depth = float(T[p.y * (int)u1.x + p.x] & 0xFFFFu) / 65535.0;
+    depth = float(T_at(p.y * (int)u1.x + p.x) & 0xFFFFu) / 65535.0;
+    zc = depth;                         // with MSAA, the depth as colour too
     return float4(0, 0, 0, 0);
 }

@@ -42,8 +42,11 @@ one box at a time; a write that covers part of a pixel, or rows begun or ended p
 gets the GPU's picture into VRAM, and so does a change of a framebuffer's stride or format. Depth
 goes back the same way: a read of a depth buffer (the CPU, a block transfer, a texture, as a game
 reads its depth through VRAM's mirror at 0x04600000) first gets the GPU's depth into VRAM, in the
-box the GPU wrote since, and so does a CPU write there before VRAM's depth replaces the GPU's
-(not with MSAA, whose samples can't be read back). `BPR_SOFTWARE=1` has psprecomp's software rasterizer draw every primitive into VRAM as
+box the GPU wrote since, and so does a CPU write there before VRAM's depth replaces the GPU's.
+A multisampled depth buffer can't be read back, so with MSAA every pass also writes the depth as
+the software's at each pixel's centre into a colour target beside the picture, and that is
+resolved and read instead (at an edge, its samples' mean). Headless, `BPR_LOW_POWER=1` takes the
+low-power GPU where there are two, to test on another vendor's. `BPR_SOFTWARE=1` has psprecomp's software rasterizer draw every primitive into VRAM as
 well, so VRAM stays exact, at the cost of drawing everything twice; `BPR_CHECK=1` does that and
 checks every GPU frame against the software one over all the target covers (its stride by
 the rows drawn), logging the difference, and compares each picture and depth buffer copied back
@@ -78,7 +81,9 @@ the draw's box of the target is copied, and the shader does the rest of the soft
 from the depth test on. That covers a blend on a 16-bit framebuffer (each cut to 16 bits before
 the next reads it), dither under a blend whose source term isn't made in the shader, the
 absolute-difference op, two fixed colours, a doubled destination alpha (2 * Ad, 1 - 2 * Ad), a
-blend whose two terms the GPU would round together where the software rounds each, the stencil
+blend whose two terms the GPU would round together where the software rounds each (or one term,
+on a GPU whose blend unit rounds a product unlike the software: `init` draws two blends to find
+out, and AMD's integrated Radeon rounds some a step low where NVIDIA's don't), the stencil
 test and its operations (the alpha byte is the stencil; the pixels the stencil test fails, and
 those it passes where depth fails, get passes of their own before the draw), logic ops and a
 write mask that keeps part of a channel. A primitive whose triangles overlap each other is drawn
@@ -92,16 +97,15 @@ its target's stride (on the PSP it goes on into the next rows, which no GPU colu
 drawn by the software, one primitive at a time: the target's picture goes to
 VRAM, the software draws the primitive there, and the box it can cover goes back to the GPU before
 the next GPU draw (counted in the same report). The GPU draws everything else. The GPU's depth
-goes to VRAM first too, so the software tests against it (with MSAA, VRAM's is what the software
-last left there, so until the game clears its depth buffer a depth-tested primitive drawn this
-way may be off). The depth buffer is loaded from VRAM the same way:
+goes to VRAM first too, so the software tests against it. The depth buffer is loaded from VRAM
+the same way (with MSAA, one depth for all of a pixel's samples):
 when it is new, after such a primitive wrote depth, and after the CPU wrote there.
 The depth tested and written is the software's: z interpolated screen-linear and rounded to 16
 bits in the shader (at the PSP's size, from the software's barycentrics). The GPU's own depth
 interpolation is coarser (about a tenth of a unit off), which turned strict tests (GREATER, LESS)
 between near-equal depths, as along an edge two primitives share, the other way on single pixels.
 With MSAA the GPU's own depth is kept, per
-sample, so primitives that cross stay smooth. Each
+sample, so primitives that cross stay smooth; what is read back is the rounded one beside it. Each
 flush's vertices and uploads go through one transfer buffer kept from flush to flush, and a draw
 sets only the scissor, blend constants, uniforms and texture that differ from the draw before;
 together these made a headless walk through Persona's dungeon, GPU only, about 12% faster.
