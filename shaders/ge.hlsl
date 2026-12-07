@@ -17,6 +17,15 @@ struct VSIn {
     [[vk::location(1)]] float4 col : TEXCOORD1;   // 0..255 per channel
     [[vk::location(2)]] float4 uvf : TEXCOORD2;   // u, v (texels), fog, bilinear
     [[vk::location(3)]] float sw : TEXCOORD3;     // w, for slope mode's level per pixel
+    // A triangle as the software takes it (prims.h's bpr_exact), the same at its three vertices.
+    [[vk::location(4)]] uint4 e0 : TEXCOORD4;     // a.x, a.y, b.x, b.y (12.4)
+    [[vk::location(5)]] uint4 e1 : TEXCOORD5;     // c.x, c.y, 1 / area, flags
+    [[vk::location(6)]] uint4 e2 : TEXCOORD6;     // colours, texture projection's q of a
+    [[vk::location(7)]] float4 e3 : TEXCOORD7;    // depth, w of a
+    [[vk::location(8)]] float4 e4 : TEXCOORD8;    // fog, w of b
+    [[vk::location(9)]] float4 e5 : TEXCOORD9;    // u, w of c
+    [[vk::location(10)]] float4 e6 : TEXCOORD10;  // v, q of b
+    [[vk::location(11)]] float4 e7 : TEXCOORD11;  // 1 / w, q of c
 };
 
 struct VSOut {
@@ -27,6 +36,14 @@ struct VSOut {
     [[vk::location(3)]] nointerpolation float lin : TEXCOORD3;  // the software's sampling choice (prims.h)
     [[vk::location(4)]] noperspective float z : TEXCOORD4;      // depth, 0..65535, screen-linear as the software's
     [[vk::location(5)]] noperspective float sw : TEXCOORD5;     // w, screen-linear as the software takes it
+    [[vk::location(6)]] nointerpolation uint4 e0 : TEXCOORD6;
+    [[vk::location(7)]] nointerpolation uint4 e1 : TEXCOORD7;
+    [[vk::location(8)]] nointerpolation uint4 e2 : TEXCOORD8;
+    [[vk::location(9)]] nointerpolation float4 e3 : TEXCOORD9;
+    [[vk::location(10)]] nointerpolation float4 e4 : TEXCOORD10;
+    [[vk::location(11)]] nointerpolation float4 e5 : TEXCOORD11;
+    [[vk::location(12)]] nointerpolation float4 e6 : TEXCOORD12;
+    [[vk::location(13)]] nointerpolation float4 e7 : TEXCOORD13;
 };
 
 VSOut vs_main(VSIn i) {
@@ -37,6 +54,8 @@ VSOut vs_main(VSIn i) {
     o.fog = i.uvf.z;
     o.lin = i.uvf.w;
     o.sw = i.sw;
+    o.e0 = i.e0; o.e1 = i.e1; o.e2 = i.e2; o.e3 = i.e3;
+    o.e4 = i.e4; o.e5 = i.e5; o.e6 = i.e6; o.e7 = i.e7;
     o.z = i.pos.z / i.pos.w * 65535.0;
     return o;
 }
@@ -359,6 +378,98 @@ float4 dread(float4 pos, int4 c, int dth) {
     return store(c, raw, keep);
 }
 
+static bool g_exact_uv = false;     // u and v as the software's to the bit: no snapping
+
+// Edge function p->q at (x, y), 12.4, in 32-bit wrapping arithmetic: right whenever the result
+// fits, which bpr_exact's area makes so for pixels inside.
+int edge_fn(int2 p, int2 q, int x, int y) {
+    return asint((uint)(q.x - p.x) * (uint)(y - p.y) - (uint)(q.y - p.y) * (uint)(x - p.x));
+}
+
+// a * b - p exactly, p being a * b rounded (Dekker's product, Veltkamp's split).
+float prod_err(float a, float b, float p) {
+    precise float ca = 4097.0 * a, cb = 4097.0 * b;
+    precise float ah = ca - (ca - a), bh = cb - (cb - b);
+    precise float al = a - ah, bl = b - bh;
+    precise float e = ((ah * bh - p) + ah * bl + al * bh) + al * bl;
+    return e;
+}
+
+// n / d rounded to nearest, as the CPU divides (the GPU's division is only within 2.5 ulp):
+// of the GPU's quotient and its neighbours, the one that leaves the least remainder.
+float div_rn(float n, float d) {
+    const float q = n / d;
+    if (q == 0.0 || isinf(q) || isnan(q)) return q;
+    float best = q, least = asfloat(0x7F800000u);
+    for (int k = -2; k <= 2; k++) {
+        const float c = asfloat(asint(q) + k);
+        precise float p = c * d;
+        precise float r = abs((n - p) - prod_err(c, d, p));
+        if (r < least) { least = r; best = c; }
+    }
+    return best;
+}
+
+// The software's attributes for this pixel of a triangle (sw_tri), from its barycentrics as it
+// takes them, or a sprite's u and v (DrawRectangle): drawn at the PSP's size without MSAA
+// (u6.w bit 3), in place of the GPU's.
+VSOut exact(VSOut i) {
+    if (!(u6.w & 8u)) return i;
+    if (i.e1.w & 16u) {
+        const int2 p = int2(i.pos.xy), a = asint(i.e0.xy);
+        precise float2 t = float2(p * 16 + 8 - a) / 16.0;
+        precise float2 uv = float2(i.e5.y, i.e6.y) * t;
+        i.uv = float2(i.e5.x, i.e6.x) + uv;
+        g_exact_uv = true;
+        return i;
+    }
+    if (!(i.e1.w & 1u)) return i;
+    const int2 a = asint(i.e0.xy), b = asint(i.e0.zw), c = asint(i.e1.xy);
+    const int2 p = int2(i.pos.xy);
+    const int sx = p.x * 16 + 7, sy = p.y * 16 + 7;
+    const float inv = asfloat(i.e1.z);
+    precise float la = (float)edge_fn(b, c, sx, sy) * inv;
+    precise float lb = (float)edge_fn(c, a, sx, sy) * inv;
+    precise float lc = (float)edge_fn(a, b, sx, sy) * inv;
+    if (i.e1.w & 2u) {
+        const int4 ca = unpack(i.e2.x), cb = unpack(i.e2.y), cc = unpack(i.e2.z);
+        precise float4 s = (float4)ca * la + (float4)cb * lb;
+        s = s + (float4)cc * lc;
+        s = s + 0.5;
+        i.col = (float4)clamp((int4)s, 0, 255);
+    }
+    precise float zf = i.e3.x * la + i.e3.y * lb;
+    zf = zf + i.e3.z * lc;
+    i.z = zf < 0.0 ? 0.0 : (zf > 65535.0 ? 65535.0 : (float)(int)(zf + 0.5));
+    precise float fog = i.e4.x * la + i.e4.y * lb;
+    i.fog = fog + i.e4.z * lc;
+    precise float2 num = float2(i.e5.x, i.e6.x) * la + float2(i.e5.y, i.e6.y) * lb;
+    num = num + float2(i.e5.z, i.e6.z) * lc;
+    const float qa = asfloat(i.e2.w), qb = i.e6.w, qc = i.e7.w;     // texture projection
+    if (i.e1.w & 4u) {          // perspective: over w, as the GPU does, but the software's sums
+        precise float pa = la * i.e7.x, pb = lb * i.e7.y, pc = lc * i.e7.z;
+        precise float q = pa + pb;
+        q = q + pc;
+        precise float d = qa * pa + qb * pb;
+        d = (i.e1.w & 8u) ? d + qc * pc : q;
+        precise float2 n = float2(i.e5.x, i.e6.x) * pa + float2(i.e5.y, i.e6.y) * pb;
+        n = n + float2(i.e5.z, i.e6.z) * pc;
+        i.uv = float2(div_rn(n.x, d), div_rn(n.y, d));
+        g_exact_uv = true;
+        precise float w = i.e3.w * la + i.e4.w * lb;
+        i.sw = w + i.e5.w * lc;
+    } else if (i.e1.w & 8u) {
+        precise float d = qa * la + qb * lb;
+        d = d + qc * lc;
+        i.uv = float2(div_rn(num.x, d), div_rn(num.y, d));
+        g_exact_uv = true;
+    } else {
+        i.uv = num;
+        g_exact_uv = true;
+    }
+    return i;
+}
+
 // The depth the software tests and writes: the interpolated z rounded. The
 // GPU's own interpolation is coarser (a tenth of a unit off), which turned
 // strict tests between near-equal depths, as where surfaces meet, the other way.
@@ -384,8 +495,8 @@ float4 shade(VSOut i) {
             // Interpolation lands a hair either side of a 1/16 texel step the
             // software hits exactly (1:1 sprites and UI); that close, take the step.
             float2 uv = i.uv * u3.xy, g = round(uv * 16.0) / 16.0;
-            if (abs(uv.x - g.x) < 1.0 / 1024.0) uv.x = g.x;
-            if (abs(uv.y - g.y) < 1.0 / 1024.0) uv.y = g.y;
+            if (!g_exact_uv && abs(uv.x - g.x) < 1.0 / 1024.0) uv.x = g.x;
+            if (!g_exact_uv && abs(uv.y - g.y) < 1.0 / 1024.0) uv.y = g.y;
             int4 t;
             uint sel = (uint)i.lin;
             if (sel & 256u) sel = slope_sel(i.sw);      // slope mode on a triangle whose w varies
@@ -431,6 +542,7 @@ float4 shade(VSOut i) {
 }
 
 float4 ps_main(VSOut i, out float depth : SV_Depth) : SV_Target0 {
+    i = exact(i);
     depth = zround(i.z) / 65535.0;
     return shade(i);
 }

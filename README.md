@@ -52,7 +52,13 @@ The GPU side follows the software rasterizer's rules rather than the GPU's own: 
 sample point, its sprite and line coverage, culling on 12.4 positions, flat shading from the last
 vertex, near-plane cutting, and pieces for a primitive too long for one batch (`src/prims.c`), and per-pixel integer maths for the texture function,
 1/16 bilinear weights, alpha test, fog, dither and 16-bit framebuffer formats
-(`shaders/ge.hlsl`), as well as the colour test. Textures are decoded on the CPU by psprecomp and
+(`shaders/ge.hlsl`), as well as the colour test. At the PSP's size without MSAA a pixel is the
+software's to the bit: each triangle's vertices carry the triangle as the software takes it, and
+the shader computes its barycentrics the same way (integer edge functions at the sample point, times
+1 / area in float) and colour, depth, fog, u, v and w from them in the software's order; a sprite's u
+and v are its sums from the corner, and a division (perspective, texture projection) is rounded to
+nearest as the CPU's, where the GPU's is only within 2.5 ulp. Drawn larger, the GPU interpolates.
+Textures are decoded on the CPU by psprecomp and
 cached by address, format and CLUT contents; when the cache is half full, the textures not drawn
 in the last 60 frames are let go (all of them, if that frees too little). The game's mip levels are drawn on the GPU, each at its own size
 and a CLUT4 texture's levels with a palette each; the level, and the 1/16 step toward the next,
@@ -86,10 +92,10 @@ last left there, so until the game clears its depth buffer a depth-tested primit
 way may be off). The depth buffer is loaded from VRAM the same way:
 when it is new, after such a primitive wrote depth, and after the CPU wrote there.
 The depth tested and written is the software's: z interpolated screen-linear and rounded to 16
-bits in the shader. The GPU's own depth interpolation is coarser (about a tenth of a unit off), which
-turned strict tests (GREATER, LESS) between near-equal depths, as along an edge two primitives
-share, the other way on single pixels; what is left is a depth within float rounding of a step,
-which the software itself only gets to float precision. With MSAA the GPU's own depth is kept, per
+bits in the shader (at the PSP's size, from the software's barycentrics). The GPU's own depth
+interpolation is coarser (about a tenth of a unit off), which turned strict tests (GREATER, LESS)
+between near-equal depths, as along an edge two primitives share, the other way on single pixels.
+With MSAA the GPU's own depth is kept, per
 sample, so primitives that cross stay smooth. Each
 flush's vertices and uploads go through one transfer buffer kept from flush to flush, and a draw
 sets only the scissor, blend constants, uniforms and texture that differ from the draw before;
