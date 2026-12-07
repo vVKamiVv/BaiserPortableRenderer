@@ -83,10 +83,13 @@ test and its operations (the alpha byte is the stencil; the pixels the stencil t
 those it passes where depth fails, get passes of their own before the draw), logic ops and a
 write mask that keeps part of a channel. A primitive whose triangles overlap each other is drawn
 in runs that don't, each copying the target again, so each pixel reads what the triangle before
-left, as the software's do (counted in `bpr_backend_report`). With MSAA the copy would need its
-samples merged: there those primitives are drawn by the software and the blends approximated.
+left, as the software's do (counted in `bpr_backend_report`). With MSAA the samples are resolved
+into the picture first and the shader reads that, so at an edge it reads their mean; the rounding
+refinements (16-bit cuts, dither, two terms rounded apart) are left to the fixed function there.
 
-A mip level past 1024 texels and a projected vertex with q <= 0 are drawn by the software, one primitive at a time: the target's picture goes to
+A mip level past 1024 texels, a projected vertex with q <= 0 and a primitive that reaches past
+its target's stride (on the PSP it goes on into the next rows, which no GPU column maps to) are
+drawn by the software, one primitive at a time: the target's picture goes to
 VRAM, the software draws the primitive there, and the box it can cover goes back to the GPU before
 the next GPU draw (counted in the same report). The GPU draws everything else. The GPU's depth
 goes to VRAM first too, so the software tests against it (with MSAA, VRAM's is what the software
