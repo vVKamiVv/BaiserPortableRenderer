@@ -26,7 +26,12 @@ typedef struct {
 } bpr_exact;
 /* BPR_EX_SPRITE: a sprite's u and v as DrawRectangle's, from a's position (pos[0], pos[1]),
  * u[0] and v[0], and the steps per 16 subpixels in u[1] and v[1]. */
-enum { BPR_EX_ON = 1, BPR_EX_GOURAUD = 2, BPR_EX_PERSP = 4, BPR_EX_PROJ = 8, BPR_EX_SPRITE = 16 };
+/* BPR_EX_COVER: drawn as its pixel box, the shader keeping the pixels the software's edge
+ * tests pass, with its three "sample on this edge is left out" bits (a-b, b-c, c-a) at
+ * BPR_EX_EDGES: for a sliver where the software's rounded right-side test and the GPU's
+ * exact top-left rule disagree. */
+enum { BPR_EX_ON = 1, BPR_EX_GOURAUD = 2, BPR_EX_PERSP = 4, BPR_EX_PROJ = 8, BPR_EX_SPRITE = 16,
+       BPR_EX_COVER = 32, BPR_EX_EDGES = 6 };
 
 /* One GPU vertex, 180 bytes, as shaders/ge.hlsl reads it. */
 typedef struct {
@@ -42,7 +47,11 @@ typedef struct {
 } bpr_vert;
 
 /* Most vertices bpr_triangles can write for `count` input vertices. */
-#define BPR_TRIS_MAX(count) (6 * (count) + 6)
+#define BPR_TRIS_MAX(count) (12 * (count) + 12)    /* a covered triangle is a box: 6 */
+
+/* Set by the backend: the shader takes the software's attributes and can test coverage
+ * (drawing at 1x without MSAA), so BPR_EX_COVER may be used. */
+extern int bpr_prims_cover;
 
 /* Appends the triangles of one primitive to `out` (room for
  * BPR_TRIS_MAX(count)) and returns how many vertices it wrote, a multiple of

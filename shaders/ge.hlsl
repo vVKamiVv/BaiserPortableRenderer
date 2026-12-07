@@ -430,9 +430,15 @@ VSOut exact(VSOut i) {
     const int2 p = int2(i.pos.xy);
     const int sx = p.x * 16 + 7, sy = p.y * 16 + 7;
     const float inv = asfloat(i.e1.z);
-    precise float la = (float)edge_fn(b, c, sx, sy) * inv;
-    precise float lb = (float)edge_fn(c, a, sx, sy) * inv;
-    precise float lc = (float)edge_fn(a, b, sx, sy) * inv;
+    const int ea = edge_fn(b, c, sx, sy), eb = edge_fn(c, a, sx, sy), ec = edge_fn(a, b, sx, sy);
+    if (i.e1.w & 32u) {         // drawn as its box (BPR_EX_COVER): the software's edge tests
+        const uint x = i.e1.w >> 6;
+        if (ea < 0 || eb < 0 || ec < 0 || (ec == 0 && (x & 1u)) || (ea == 0 && (x & 2u)) || (eb == 0 && (x & 4u)))
+            discard;
+    }
+    precise float la = (float)ea * inv;
+    precise float lb = (float)eb * inv;
+    precise float lc = (float)ec * inv;
     if (i.e1.w & 2u) {
         const int4 ca = unpack(i.e2.x), cb = unpack(i.e2.y), cc = unpack(i.e2.z);
         precise float4 s = (float4)ca * la + (float4)cb * lb;

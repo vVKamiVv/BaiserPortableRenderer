@@ -9,6 +9,8 @@
 #include <string.h>
 
 #define SUB 16      /* 12.4 positions: 16 subpixels per pixel */
+#define MIN3(a, b, c) ((a) < (b) ? ((a) < (c) ? (a) : (c)) : ((b) < (c) ? (b) : (c)))
+#define MAX3(a, b, c) ((a) > (b) ? ((a) > (c) ? (a) : (c)) : ((b) > (c) ? (b) : (c)))
 
 /* 64-bit: a vertex projected far off screen overflows a 32-bit product. */
 static int64_t edge(const psp_vertex *p, const psp_vertex *q, int64_t x, int64_t y) {
@@ -69,6 +71,40 @@ static void exact(const psp_vertex *a, const psp_vertex *b, const psp_vertex *c,
     e->pq_a = a->q; e->pq_b = b->q; e->pq_c = c->q;
 }
 
+int bpr_prims_cover;
+
+static int floor16(int v) { return v >= 0 ? v / SUB : -((SUB - 1 - v) / SUB); }
+
+/* The software's IsRightSideOrFlatBottomLine (psprecomp render.c's right_or_bottom), its
+ * division truncated: seen from r, p-q is a right side or a flat bottom. */
+static int right_side(const psp_vertex *r, const psp_vertex *p, const psp_vertex *q) {
+    if (p->y == q->y) return r->y < p->y;
+    return r->x < p->x + ((int64_t)q->x - p->x) * ((int64_t)r->y - p->y) / ((int64_t)q->y - p->y);
+}
+
+/* The same without the rounding: what the GPU's top-left rule sees. */
+static int right_side_exact(const psp_vertex *r, const psp_vertex *p, const psp_vertex *q) {
+    if (p->y == q->y) return r->y < p->y;
+    const int64_t dy = (int64_t)q->y - p->y, lhs = ((int64_t)r->x - p->x) * dy, rhs = ((int64_t)q->x - p->x) * ((int64_t)r->y - p->y);
+    return dy > 0 ? lhs < rhs : lhs > rhs;
+}
+
+/* A sliver whose sample points on an edge the software and the GPU give to different sides
+ * (a vertex within a subpixel of the opposite edge, where the software's division rounds):
+ * BPR_EX_COVER and its edge bits, or 0. Only for a box small enough that the shader's 32-bit
+ * edge functions hold over all of it. */
+static uint32_t cover(const psp_vertex *a, const psp_vertex *b, const psp_vertex *c, int64_t area) {
+    if (!bpr_prims_cover) return 0;
+    if (area < 0) { const psp_vertex *t = b; b = c; c = t; }     /* the winding sw_tri takes */
+    const int x0 = right_side(c, a, b), x1 = right_side(a, b, c), x2 = right_side(b, c, a);
+    if (x0 == right_side_exact(c, a, b) && x1 == right_side_exact(a, b, c) && x2 == right_side_exact(b, c, a))
+        return 0;
+    const int w = MAX3(a->x, b->x, c->x) - MIN3(a->x, b->x, c->x);
+    const int h = MAX3(a->y, b->y, c->y) - MIN3(a->y, b->y, c->y);
+    if (w > 2048 || h > 2048) return 0;
+    return BPR_EX_COVER | (uint32_t)(x0 | x1 << 1 | x2 << 2) << BPR_EX_EDGES;
+}
+
 /* The software samples a pixel 7/16 into it, a GPU at its centre: moving the
  * triangle a sixteenth right and down makes the two the same point, and the
  * top-left rule then leaves right edges and flat bottoms to the neighbour, as
@@ -90,6 +126,19 @@ static int tri(const psp_vertex *a, const psp_vertex *b, const psp_vertex *c, co
                       (per_pixel ? 256.0f : 0.0f);
     bpr_exact ex;
     exact(a, b, c, area, st, &ex);
+    const uint32_t cv = (ex.flags & BPR_EX_ON) ? cover(a, b, c, area) : 0;
+    if (cv) {           /* its pixel box; the shader keeps what the software draws */
+        ex.flags |= cv;
+        const int x0 = floor16(MIN3(a->x, b->x, c->x)), x1 = floor16(MAX3(a->x, b->x, c->x)) + 1;
+        const int y0 = floor16(MIN3(a->y, b->y, c->y)), y1 = floor16(MAX3(a->y, b->y, c->y)) + 1;
+        const int qx[6] = { x0, x1, x0, x0, x1, x1 }, qy[6] = { y0, y0, y1, y1, y0, y1 };
+        for (int i = 0; i < 6; i++) {
+            put(&out[i], (float)qx[i], (float)qy[i], a->z, 1.0f, c->rgba, a->u, a->v, a->fog, lin, tw, th);
+            out[i].sw = a->w;
+            out[i].ex = ex;
+        }
+        return 6;
+    }
     const psp_vertex *p[3] = { a, b, c };
     for (int i = 0; i < 3; i++) {
         const psp_vertex *q = p[i];
@@ -250,7 +299,6 @@ static float lerp_uv(float ua, float ub, const psp_vertex *a, const psp_vertex *
     return ua + (ub - ua) * t;
 }
 
-static int floor16(int v) { return v >= 0 ? v / SUB : -((SUB - 1 - v) / SUB); }
 
 /* The software's sw_line (PPSSPP's DrawLine): max(|dx|, |dy|) / 16 steps
  * from a, the end pixel left out; a line running left or up starts one

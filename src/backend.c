@@ -40,7 +40,7 @@
 #define MAX_PIPES   256
 #define MAX_TEX     1024    /* a power of two: the texture cache is open-addressed */
 #define MAX_UPLOADS 64
-#define PIECE       ((MAX_VERTS - 6) / 36 * 6)  /* input vertices whose triangles fit a batch: longer primitives are split */
+#define PIECE       ((MAX_VERTS - 12) / 72 * 6) /* input vertices whose triangles fit a batch (BPR_TRIS_MAX): longer primitives are split */
 
 /* shaders/ge.hlsl's cbuffer U, and its flag bits. */
 typedef struct { uint32_t u0[4], u1[4]; int32_t dith[16]; uint32_t u2[4]; float u3[4]; uint32_t u4[4], u5[4], lsz[12], u6[4]; } frag_u;
@@ -1043,12 +1043,20 @@ static const SDL_GPUCompareOp ZFUNC[8] = {
 
 /* ---- drawing ------------------------------------------------------------- */
 
-/* A triangle's corners, x / w and y / w: the target's pixels up to scale and offset. */
+/* A triangle's corners, x / w and y / w: the target's pixels up to scale and offset. One
+ * with a corner not finite or far off (a vertex projected far out, a w of 0) is taken as
+ * one over the whole target: it overlaps every triangle there, its box the whole target. */
 static void tri_xy(const bpr_vert *v, double p[6]) {
     for (int k = 0; k < 3; k++) {
         p[2 * k] = (double)v[k].pos[0] / v[k].pos[3];
         p[2 * k + 1] = (double)v[k].pos[1] / v[k].pos[3];
     }
+    for (int i = 0; i < 6; i++)
+        if (!(SDL_fabs(p[i]) < 1e4)) {  /* NaN too */
+            static const double all[6] = { -1, -1, 3, -1, -1, 3 };
+            memcpy(p, all, sizeof all);
+            return;
+        }
 }
 
 /* Whether triangles a and b share pixels: no axis, x, y or an edge's normal,
@@ -1086,8 +1094,10 @@ static void add_run(batch *b, const draw_rec *proto, int first, int count, const
         }
     const double w = TW * g_scale * 0.5, h = proto->rows * g_scale * 0.5;     /* x / w and y / w to pixels, a pixel's margin */
     const SDL_Rect *sc = &proto->sc;
-    const int bx0 = (int)SDL_max(SDL_floor((x0 + 1) * w) - 1, (double)sc->x), bx1 = (int)SDL_min(SDL_ceil((x1 + 1) * w) + 1, (double)(sc->x + sc->w));
-    const int by0 = (int)SDL_max(SDL_floor((1 - y1) * h) - 1, (double)sc->y), by1 = (int)SDL_min(SDL_ceil((1 - y0) * h) + 1, (double)(sc->y + sc->h));
+    /* Clamped to the scissor before the conversion, so an edge far out can't overflow it. */
+    const double sx0 = sc->x, sx1 = sc->x + sc->w, sy0 = sc->y, sy1 = sc->y + sc->h;
+    const int bx0 = (int)SDL_clamp(SDL_floor((x0 + 1) * w) - 1, sx0, sx1), bx1 = (int)SDL_clamp(SDL_ceil((x1 + 1) * w) + 1, sx0, sx1);
+    const int by0 = (int)SDL_clamp(SDL_floor((1 - y1) * h) - 1, sy0, sy1), by1 = (int)SDL_clamp(SDL_ceil((1 - y0) * h) + 1, sy0, sy1);
     if (bx1 <= bx0 || by1 <= by0) return;     /* outside the scissor */
     draw_rec d = *proto;
     d.first = first;
@@ -2303,6 +2313,7 @@ static int bpr_init(int width, int height) {
     }
     g_blend_rounds = blend_rounds();
     if (!g_blend_rounds) SDL_Log("bpr: the GPU's blending rounds unlike the software's: those blends read the target");
+    bpr_prims_cover = g_scale == 1 && g_samples == SDL_GPU_SAMPLECOUNT_1;  /* the shader's exact path (u6.w bit 3) */
     if (g_pack_dir && SDL_GetPathInfo(g_pack_dir, NULL)) {     /* no folder: no pack, nothing said */
         int n = 0;
         char **files = SDL_GlobDirectory(g_pack_dir, "*", 0, &n);
