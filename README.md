@@ -53,8 +53,9 @@ low-power GPU where there are two (headless and in the window), to test on anoth
 well, so VRAM stays exact, at the cost of drawing everything twice; `BPR_CHECK=1` does that and
 checks every GPU frame against the software one over all the target covers (its stride by
 the rows drawn), logging the difference, and compares each picture and depth buffer copied back
-with VRAM, the software's, instead of writing it (counted in `bpr_backend_report`, with the time
-spent waiting on read-backs, the check's own included); `BPR_CHECK_DIR`
+with VRAM, the software's, instead of writing it, as well as each picture taken into the GPU's copy
+of VRAM (counted in `bpr_backend_report`, with the time spent waiting on read-backs, the check's
+own included); `BPR_CHECK_DIR`
 saves frames that differ (`bpr/bpr.h`).
 
 The GPU side follows the software rasterizer's rules rather than the GPU's own: the GE's 7/16
@@ -74,7 +75,17 @@ the pixels the software's edge tests pass. Drawn larger, the GPU interpolates.
 Textures are decoded on the CPU by psprecomp and
 cached by address, format and CLUT contents, their bytes hashed at a frame's first use and again
 after VRAM under them changes (a picture copied back, a reported write), as when a game draws into
-a buffer and textures from it twice in a frame; when the cache is half full, the textures not drawn
+a buffer and textures from it twice in a frame. What reads a picture the GPU drew without the CPU
+looking takes it from a copy of VRAM on the GPU instead of waiting on a copy-back
+(`shaders/texels.hlsl`): a texture in one of the four direct formats over such a picture, and a
+target given a new format or stride, as games reuse one buffer for passes in different formats.
+The picture is packed into the copy as a copy-back writes it, the texture's texels (in its own
+format, which may differ from the picture's: Kingdom Hearts Birth by Sleep reads its 16-bit
+pictures as 32-bit texels) or the target's new layout are decoded from there, and the copy's pages
+it went into go to guest VRAM only before something on the CPU side reads or writes there (a
+reported access, a snapshot, a texture decoded on the CPU, the software drawing), so what lands in
+VRAM is in the copy-backs' order. Swizzled, indexed and mip-mapped textures over such pictures are
+still read back. When the cache is half full, the textures not drawn
 in the last 60 frames are let go (all of them, if that frees too little). The game's mip levels are drawn on the GPU, each at its own size
 and a CLUT4 texture's levels with a palette each; the level, and the 1/16 step toward the next,
 is chosen per primitive as the software chooses it, and in slope mode per pixel from the pixel's

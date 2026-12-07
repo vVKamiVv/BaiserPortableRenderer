@@ -70,6 +70,7 @@ typedef struct {
     int unresolved;                 /* MSAA: ms has draws tex doesn't yet (resolve) */
     int h;                          /* rows of VRAM it covers: SH, or as far down as it was drawn */
     int rows;                       /* its textures' rows: SH, 512 or DRAW_ROWS, grown with h (fit) */
+    uint32_t gen;                   /* counts changes to its picture: a texture taken from it is current while it holds */
 } target;
 /* dirty: VRAM holds depth the GPU buffer lacks -- a new buffer, a primitive the
  * software drew, or the CPU writing there -- so VRAM (zbw wide) replaces the
@@ -94,6 +95,7 @@ typedef struct {
     uint64_t key, hash;
     uint32_t checked;
     uint32_t lo, hi;                /* the guest bytes its levels span, for tex_written */
+    uint64_t src;                   /* built on the GPU (gpu_texels): what it was built from; 0: decoded */
     SDL_GPUBuffer *own, *buf;
     int w, h, filter, nlev, seen;
     float sx, sy;
@@ -121,6 +123,16 @@ typedef struct {
 typedef struct { void *data; uint32_t size; SDL_GPUBuffer *buf; } upload;
 
 static SDL_GPUDevice *g_dev;
+/* Decoded texels and VRAM snapshots: the shader reads them, texels.hlsl writes a texture's from a target. */
+#define TEXEL_USAGE (SDL_GPU_BUFFERUSAGE_GRAPHICS_STORAGE_READ | SDL_GPU_BUFFERUSAGE_COMPUTE_STORAGE_WRITE)
+static SDL_GPUComputePipeline *g_pack, *g_decode;  /* texels.hlsl: textures over GPU pictures (gpu_texels) */
+static SDL_GPUBuffer *g_vm;             /* guest VRAM as copy-backs would have left it (vm_flush) */
+#define VM_PAGE 4096u
+#define VM_PAGES (0x00200000u / VM_PAGE)
+static void vm_flush(uint32_t addr, uint32_t size);
+static void tex_written(uint32_t addr, uint32_t size);
+static void vram_sync(target *t);
+static void *download_buffer(SDL_GPUBuffer *buf, uint32_t off, uint32_t n);
 static SDL_GPUShader *g_vs, *g_ps, *g_pz, *g_pm;   /* g_pz: VRAM depth over a depth buffer; g_pm: g_ps for MSAA */
 static SDL_GPUTextureFormat g_zfmt, g_zcfmt;     /* depth, and with MSAA depth as colour (zbuf zc) */
 static SDL_GPUBuffer *g_dummy;
@@ -170,7 +182,7 @@ static int g_check;
 static int g_sw;
 static int g_one;                       /* the software draws this primitive (software_one) */
 static int g_blend_rounds = 1;          /* the GPU's blend unit rounds a product as mul8 (blend_rounds) */
-static uint64_t g_untextured, g_soft, g_syncs, g_cmiss, g_dreads, g_zsyncs, g_zmiss;
+static uint64_t g_untextured, g_soft, g_syncs, g_cmiss, g_dreads, g_zsyncs, g_zmiss, g_from_gpu, g_relaid;
 
 SDL_GPUTexture *bpr_backend_picture(int *scale) {
     SDL_GPUTexture *t = (SDL_GPUTexture *)SDL_GetAtomicPointer(&g_picture);
@@ -407,7 +419,7 @@ static int cut(int t) {
  * buffer and the old one is released by cut(). Without, old is written in place. */
 static SDL_GPUBuffer *renew(SDL_GPUBuffer *old, uint32_t size) {
     if (!g_smooth || !old) return old;
-    const SDL_GPUBufferCreateInfo bi = { .usage = SDL_GPU_BUFFERUSAGE_GRAPHICS_STORAGE_READ, .size = size };
+    const SDL_GPUBufferCreateInfo bi = { .usage = TEXEL_USAGE, .size = size };
     SDL_GPUBuffer *b = SDL_CreateGPUBuffer(g_dev, &bi);
     retired *r = b ? grow(g_ret, &g_cret, g_nret + 1, sizeof *g_ret) : NULL;
     if (!r) {                           /* out of memory: in place, as without smoothing */
@@ -486,8 +498,11 @@ static void push(batch *b, void (*full)(void), const draw_rec *proto, uint32_t r
  * wrote it. A draw rather than a copy, so it scales and lands in an MSAA
  * target too. z: any depth buffer (not tested); the next draw's keeps them in one pass. */
 static void zfit(zbuf *zb, const target *t);
+static void snap_draw(target *t, int z, int x0, int y0, int x1, int y1);
 static void snapshot(target *t, int z) {
+    vm_flush(t->addr, t->stride * (uint32_t)t->h * (t->fmt == 3 ? 4u : 2u));   /* VRAM as copy-backs left it */
     if (z < 0) return;
+    t->gen++;
     zfit(&g_z[z], t);
     take_base((int)(t - g_t));
     /* t->snap is uploaded before a flush's draws: one queued snapshot of t at a time. */
@@ -515,6 +530,11 @@ static void snapshot(target *t, int z) {
     t->dirty = 0;
     t->snap = renew(t->snap, TW * DRAW_ROWS * 4);
     queue_upload(px, TW * (uint32_t)t->h * 4, t->snap);
+    snap_draw(t, z, x0, y0, x1, y1);
+}
+
+/* t->snap (TW texels a row, t->h rows) drawn over t in x0..x1, y0..y1. */
+static void snap_draw(target *t, int z, int x0, int y0, int x1, int y1) {
     psp_vertex c[2];
     memset(c, 0, sizeof c);
     c[0].x = x0 * 16;
@@ -541,6 +561,7 @@ static void snapshot(target *t, int z) {
  * full-target sprite through ps_depth, depth test ALWAYS, no colour written. */
 static void zsnapshot(target *t, int z) {
     zbuf *zb = &g_z[z];
+    vm_flush(zb->addr, zb->zbw * (uint32_t)zb->h * 2);
     zfit(zb, t);
     for (int i = 0; i < g_b.nd; i++)
         if (g_b.d[i].z == z) { flush(); break; }
@@ -816,6 +837,275 @@ static int gpu_levels(const psp_draw_state *st) {
     return st->tex_levels;
 }
 
+static void zsync(zbuf *zb);
+static void resolve(target *t);
+static void vram_read(uint32_t addr, uint32_t size);
+static uint32_t vram_addr(uint32_t a);
+
+/* The bytes a texture's levels span in guest memory. */
+static void tex_span(const psp_draw_state *st, int levels, uint32_t *lo, uint32_t *hi) {
+    *lo = vram_addr(st->tex_addr);
+    *hi = *lo + tex_bytes(st);
+    for (int l = 1; l <= levels; l++) {
+        const psp_draw_state lv = level_state(st, l);
+        *lo = SDL_min(*lo, vram_addr(lv.tex_addr));
+        *hi = SDL_max(*hi, vram_addr(lv.tex_addr) + tex_bytes(&lv));
+    }
+}
+
+/* A pass of texels.hlsl: pipeline p over x by y thread groups, with uniforms u. */
+static void texels_pass(SDL_GPUCommandBuffer *cmd, SDL_GPUComputePipeline *p, const int32_t u[8],
+                        const SDL_GPUStorageBufferReadWriteBinding *bb, int nb, SDL_GPUTexture *pic, uint32_t x, uint32_t y) {
+    SDL_PushGPUComputeUniformData(cmd, 0, u, 32);
+    SDL_GPUComputePass *cp = SDL_BeginGPUComputePass(cmd, NULL, 0, bb, (Uint32)nb);
+    SDL_BindGPUComputePipeline(cp, p);
+    if (pic) {
+        const SDL_GPUTextureSamplerBinding sb = { pic, g_dsamp };
+        SDL_BindGPUComputeSamplers(cp, 0, &sb, 1);
+    }
+    SDL_DispatchGPUCompute(cp, x, y, 1);
+    SDL_EndGPUComputePass(cp);
+}
+
+/* g_vm: guest VRAM as copy-backs would have left it, on the GPU (texels.hlsl), for what
+ * reads a picture the GPU drew without the CPU looking (gpu_texels, gpu_relayout): instead of
+ * a copy-back, which waits for the GPU, a target's picture is packed into g_vm as a copy-back
+ * writes it, and the pages it lands in are newer there than in guest VRAM (g_vm_newer). Guest
+ * VRAM gets those pages (vm_flush) before anything on the CPU side reads or writes there: the
+ * order of what lands in VRAM is the copy-backs' own. */
+static uint8_t g_vm_newer[VM_PAGES];
+static uint32_t g_vm_gen[VM_PAGES];     /* counts what was packed into a page */
+static uint64_t g_vm_read;              /* pages read back from g_vm */
+
+/* g_vm's pages over addr..addr + size into guest VRAM (under BPR_CHECK, where the software
+ * keeps VRAM exact, only let go of: the packs were compared already). */
+static void vm_flush(uint32_t addr, uint32_t size) {
+    addr = vram_addr(addr);
+    if (!g_vm || !size || addr - 0x04000000u >= 0x00200000u) return;
+    const uint32_t end = addr + size < 0x04200000u ? addr + size : 0x04200000u;
+    uint32_t p0 = (addr - 0x04000000u) / VM_PAGE, p1 = (end - 0x04000000u + VM_PAGE - 1) / VM_PAGE;
+    while (p0 < p1 && !g_vm_newer[p0]) p0++;
+    while (p1 > p0 && !g_vm_newer[p1 - 1]) p1--;
+    if (p0 >= p1) return;
+    const uint32_t off = p0 * VM_PAGE, n = (p1 - p0) * VM_PAGE;
+    uint8_t *got = g_sw ? NULL : download_buffer(g_vm, off, n);
+    for (uint32_t p = p0; p < p1; p++) {
+        if (!g_vm_newer[p]) continue;
+        if (got) {
+            uint8_t *dst = psp_mem_ptr(0x04000000u + p * VM_PAGE, VM_PAGE);
+            if (dst) memcpy(dst, got + (p - p0) * VM_PAGE, VM_PAGE);
+            g_vm_read++;
+        } else if (!g_sw) {
+            continue;                   /* not read back: still newer there */
+        }
+        g_vm_newer[p] = 0;
+    }
+    free(got);
+    tex_written(0x04000000u + off, n);
+}
+
+/* The stale targets over lo..hi, after the CPU's writes into them went to the GPU (-1: one
+ * can't be packed, and the caller copies back). */
+static int vm_targets(uint32_t lo, uint32_t hi, int *over) {
+    if (!g_pack || !g_decode || lo - 0x04000000u >= 0x00200000u || hi > 0x04200000u || hi <= lo) return -1;
+    int n = 0, dirty = 0;
+    for (int i = 0; i < g_nt; i++) {
+        const target *t = &g_t[i];
+        const uint32_t bytes = t->fmt == 3 ? 4u : 2u;
+        if (!t->stale || t->addr >= hi || t->addr + t->stride * (uint32_t)t->h * bytes <= lo) continue;
+        if (t->stride % 2 || t->addr % 4 || t->addr - 0x04000000u >= 0x00200000u) return -1;
+        dirty |= t->dirty;
+        over[n++] = i;
+    }
+    /* A copy-back takes the CPU's writes into its picture first, from VRAM after the copy-backs
+     * before it: with another picture there too, those copy-backs do it. */
+    if (dirty && n > 1) return -1;
+    for (int k = 0; k < n; k++) {
+        target *t = &g_t[over[k]];
+        if (t->dirty) snapshot(t, zbuf_for(0));
+        if (t->dirty) return -1;        /* the CPU's writes not taken */
+    }
+    return n;
+}
+
+static int vm_newer(uint32_t lo, uint32_t hi) {
+    for (uint32_t p = (lo - 0x04000000u) / VM_PAGE; p < (hi - 0x04000000u + VM_PAGE - 1) / VM_PAGE; p++)
+        if (g_vm_newer[p]) return 1;
+    return 0;
+}
+
+/* A command buffer with g_vm current over lo..hi: guest VRAM's bytes where g_vm isn't newer,
+ * then the n targets in over packed in, as copy-backs in that order would write them (no
+ * longer stale; under BPR_CHECK compared with the software's VRAM first, as a copy-back is). */
+static SDL_GPUCommandBuffer *vm_cmd(uint32_t lo, uint32_t hi, const int *over, int n) {
+    if (!g_vm) {
+        const SDL_GPUBufferCreateInfo bi = { .usage = SDL_GPU_BUFFERUSAGE_COMPUTE_STORAGE_WRITE, .size = 0x00200000u };
+        if (!(g_vm = SDL_CreateGPUBuffer(g_dev, &bi))) return NULL;
+        SDL_memset(g_vm_newer, 0, sizeof g_vm_newer);
+    }
+    for (int k = 0; k < n; k++) {
+        target *t = &g_t[over[k]];
+        if (g_check) {
+            const int dx0 = t->dx0, dy0 = t->dy0, dx1 = t->dx1, dy1 = t->dy1;
+            vram_sync(t);
+            t->dx0 = dx0;
+            t->dy0 = dy0;
+            t->dx1 = dx1;
+            t->dy1 = dy1;
+        }
+        resolve(t);
+    }
+    flush();                            /* the draws into the pictures first */
+    /* Guest bytes for every page a pack lands in as well: a newer page is current all over. */
+    uint32_t ulo = lo, uhi = hi;
+    for (int k = 0; k < n; k++) {
+        const target *t = &g_t[over[k]];
+        const uint32_t rowb = t->stride * (t->fmt == 3 ? 4u : 2u);
+        if (t->dy1 <= t->dy0) continue;
+        ulo = SDL_min(ulo, t->addr + (uint32_t)t->dy0 * rowb);
+        uhi = SDL_max(uhi, SDL_min(t->addr + (uint32_t)t->dy1 * rowb, 0x04200000u));
+    }
+    const uint32_t p0 = (ulo - 0x04000000u) / VM_PAGE, p1 = (uhi - 0x04000000u + VM_PAGE - 1) / VM_PAGE;
+    const SDL_GPUTransferBufferCreateInfo ti = { .usage = SDL_GPU_TRANSFERBUFFERUSAGE_UPLOAD, .size = (p1 - p0) * VM_PAGE };
+    SDL_GPUTransferBuffer *tb = SDL_CreateGPUTransferBuffer(g_dev, &ti);
+    uint8_t *m = tb ? SDL_MapGPUTransferBuffer(g_dev, tb, false) : NULL;
+    SDL_GPUCommandBuffer *cmd = m ? SDL_AcquireGPUCommandBuffer(g_dev) : NULL;
+    if (!cmd) {
+        if (m) SDL_UnmapGPUTransferBuffer(g_dev, tb);
+        if (tb) SDL_ReleaseGPUTransferBuffer(g_dev, tb);
+        return NULL;
+    }
+    for (uint32_t p = p0; p < p1; p++) {
+        const uint8_t *src = g_vm_newer[p] ? NULL : psp_mem_ptr(0x04000000u + p * VM_PAGE, VM_PAGE);
+        if (src) memcpy(m + (p - p0) * VM_PAGE, src, VM_PAGE);
+    }
+    SDL_UnmapGPUTransferBuffer(g_dev, tb);
+    SDL_GPUCopyPass *copy = SDL_BeginGPUCopyPass(cmd);
+    for (uint32_t p = p0; p < p1;) {    /* each run of pages g_vm isn't newer in */
+        if (g_vm_newer[p]) { p++; continue; }
+        uint32_t q = p;
+        while (q < p1 && !g_vm_newer[q]) q++;
+        const SDL_GPUTransferBufferLocation from = { tb, (p - p0) * VM_PAGE };
+        const SDL_GPUBufferRegion to = { g_vm, p * VM_PAGE, (q - p) * VM_PAGE };
+        SDL_UploadToGPUBuffer(copy, &from, &to, false);
+        p = q;
+    }
+    SDL_EndGPUCopyPass(copy);
+    SDL_ReleaseGPUTransferBuffer(g_dev, tb);
+    const SDL_GPUStorageBufferReadWriteBinding bb = { .buffer = g_vm };
+    for (int k = 0; k < n; k++) {
+        target *t = &g_t[over[k]];
+        const int32_t xe = t->dx1 < (int)t->stride ? t->dx1 : (int)t->stride;     /* the pixels vram_sync writes */
+        t->stale = 0;
+        if (t->dy1 <= t->dy0 || xe <= t->dx0) continue;
+        const uint32_t bytes = t->fmt == 3 ? 4u : 2u, rowb = t->stride * bytes;
+        const uint32_t words = t->stride * (uint32_t)(t->dy1 - t->dy0) / (4 / bytes);
+        const int32_t u[8] = { (int32_t)(t->addr - 0x04000000u), (int32_t)t->stride, t->fmt | g_scale << 4, 0x00200000,
+                               t->dx0, t->dy0, xe, t->dy1 };
+        texels_pass(cmd, g_pack, u, &bb, 1, t->tex, (words + 63) / 64, 1);
+        const uint32_t a0 = t->addr + (uint32_t)t->dy0 * rowb - 0x04000000u;
+        const uint32_t a1 = SDL_min(t->addr + (uint32_t)t->dy1 * rowb - 0x04000000u, 0x00200000u);
+        for (uint32_t p = a0 / VM_PAGE; p < (a1 + VM_PAGE - 1) / VM_PAGE; p++) {
+            g_vm_newer[p] = 1;
+            g_vm_gen[p]++;
+        }
+    }
+    return cmd;
+}
+
+/* A texture over pictures the GPU drew, or over g_vm's newer pages, decoded on the GPU from
+ * g_vm in its own format, which may differ from the pictures' (a game reading a 16-bit
+ * picture as 32-bit texels), as the CPU decodes it after copy-backs. 0: not built this way
+ * (swizzled, indexed, mip-mapped, outside VRAM, nothing the GPU drew under it), and the caller
+ * reads VRAM. */
+static int gpu_texels(texent *e, const psp_draw_state *st, uint64_t key) {
+    if (st->tex_fmt > 3 || st->tex_swizzle || gpu_levels(st) > 0) return 0;
+    const uint32_t a = vram_addr(st->tex_addr), lo = a & ~3u, hi = (a + tex_bytes(st) + 3) & ~3u;
+    int over[MAX_TARGETS];
+    const int n = vm_targets(lo, hi, over);
+    if (n < 0 || (!n && !vm_newer(lo, hi))) return 0;
+    for (int i = 0; i < g_nz; i++) {    /* depth the GPU wrote there: into VRAM, as vram_read puts it */
+        const zbuf *z = &g_z[i];
+        if (z->stale && z->addr && vram_addr(z->addr) < hi && vram_addr(z->addr) + z->zbw * (uint32_t)z->h * 2 > lo) zsync(&g_z[i]);
+    }
+    const uint8_t *guest = psp_mem_ptr(lo, hi - lo);
+    if (!guest) return 0;
+    uint64_t sig = hash_bytes(key, guest, hi - lo);
+    for (int k = 0; k < n; k++) {
+        const uint32_t id[2] = { (uint32_t)over[k], g_t[over[k]].gen };
+        sig = hash_bytes(sig, (const uint8_t *)id, sizeof id);
+    }
+    for (uint32_t p = (lo - 0x04000000u) / VM_PAGE; p < (hi - 0x04000000u + VM_PAGE - 1) / VM_PAGE; p++) {
+        const uint32_t id[2] = { g_vm_newer[p], g_vm_gen[p] };
+        sig = hash_bytes(sig, (const uint8_t *)id, sizeof id);
+    }
+    if (e->buf && e->buf == e->own && e->src == sig) return 1;     /* nothing it is built from has changed */
+    const uint32_t size = (uint32_t)st->tex_w * (uint32_t)st->tex_h * 4;
+    SDL_GPUBuffer *own = e->own ? renew(e->own, size) : NULL;   /* the same key: the same size */
+    if (!own) {
+        const SDL_GPUBufferCreateInfo bi = { .usage = TEXEL_USAGE, .size = size };
+        if (!(own = SDL_CreateGPUBuffer(g_dev, &bi))) return 0;
+    }
+    if (!e->key) g_ntex++;
+    e->key = key;
+    e->own = e->buf = own;
+    e->hash = 0;                        /* decoded again when read from guest VRAM */
+    e->checked = g_frame - 1;
+    e->filter = e->nlev = 0;
+    e->w = st->tex_w;
+    e->h = st->tex_h;
+    e->sx = e->sy = 1.0f;
+    e->lo = a;
+    e->hi = a + tex_bytes(st);
+    e->src = 0;
+    SDL_GPUCommandBuffer *cmd = vm_cmd(lo, hi, over, n);
+    if (!cmd) return 0;
+    const SDL_GPUStorageBufferReadWriteBinding bb[2] = { { .buffer = g_vm }, { .buffer = own, .cycle = !g_smooth } };
+    const int32_t u[8] = { (int32_t)(a - 0x04000000u), st->tex_bw | st->tex_fmt << 16, st->tex_w | st->tex_h << 16, st->tex_w };
+    texels_pass(cmd, g_decode, u, bb, 2, NULL, ((uint32_t)st->tex_w + 7) / 8, ((uint32_t)st->tex_h + 7) / 8);
+    SDL_SubmitGPUCommandBuffer(cmd);
+    /* what was packed changed the pages' counts: the signature as the next use will see it */
+    sig = hash_bytes(key, guest, hi - lo);
+    for (uint32_t p = (lo - 0x04000000u) / VM_PAGE; p < (hi - 0x04000000u + VM_PAGE - 1) / VM_PAGE; p++) {
+        const uint32_t id[2] = { g_vm_newer[p], g_vm_gen[p] };
+        sig = hash_bytes(sig, (const uint8_t *)id, sizeof id);
+    }
+    e->src = sig;
+    g_from_gpu++;
+    return 1;
+}
+
+/* A target given a new format or stride while its picture is newer than guest VRAM, as games
+ * reuse one buffer for passes in different formats: where a copy-back and a snapshot would
+ * take the picture through VRAM, it is packed into g_vm and the new layout decoded from there
+ * into t->snap, drawn over t. 0: not done, and the caller copies back. */
+static int gpu_relayout(target *t, int fmt, uint32_t stride) {
+    if (!stride || stride % 2 || stride > TW || t->h <= 0 || t->addr % 4) return 0;
+    const uint32_t ob = t->stride * (t->fmt == 3 ? 4u : 2u), nb = stride * (fmt == 3 ? 4u : 2u);
+    const uint32_t lo = t->addr, hi = lo + (ob > nb ? ob : nb) * (uint32_t)t->h;
+    if (!g_pack || !g_decode || lo - 0x04000000u >= 0x00200000u || hi > 0x04200000u) return 0;
+    if (t->dirty) snapshot(t, zbuf_for(0));
+    const int z = zbuf_for(0);
+    if (t->dirty || z < 0 || (!t->stale && !vm_newer(lo, hi))) return 0;
+    const int self = (int)(t - g_t);
+    take_base(self);
+    SDL_GPUCommandBuffer *cmd = vm_cmd(lo, hi, &self, t->stale ? 1 : 0);   /* the copy-back was of t alone */
+    if (!cmd) return 0;
+    t->snap = renew(t->snap, TW * DRAW_ROWS * 4);
+    const SDL_GPUStorageBufferReadWriteBinding bb[2] = { { .buffer = g_vm }, { .buffer = t->snap, .cycle = !g_smooth } };
+    const int32_t u[8] = { (int32_t)(lo - 0x04000000u), (int32_t)stride | fmt << 16, TW | t->h << 16, (int32_t)stride };
+    texels_pass(cmd, g_decode, u, bb, 2, NULL, TW / 8, ((uint32_t)t->h + 7) / 8);
+    SDL_SubmitGPUCommandBuffer(cmd);
+    t->stride = stride;
+    t->fmt = fmt;
+    t->wx0 = t->wy0 = t->wx1 = t->wy1 = 0;
+    t->gen++;
+    zfit(&g_z[z], t);
+    snap_draw(t, z, 0, 0, TW, t->h);
+    g_relaid++;
+    return 1;
+}
+
 static const texent *texture(const psp_draw_state *st, int max_v) {
     if (st->tex_fmt > PSP_TPSM_DXT5 || st->tex_w <= 0 || st->tex_h <= 0 || st->tex_bw <= 0 ||
         st->tex_w > 1024 || st->tex_h > 1024) return NULL;
@@ -852,19 +1142,22 @@ static const texent *texture(const psp_draw_state *st, int max_v) {
         else if (max_v > seen) seen = 512;
         if (seen != e->seen) { e->seen = seen; e->hash = 0; e->checked = g_frame - 1; }    /* this frame too */
     }
+    if (gpu_texels(e, st, key)) return e;
+    uint32_t lo, hi;
+    tex_span(st, levels, &lo, &hi);
+    vram_read(lo, hi - lo);             /* a texture over a framebuffer the GPU drew: its picture in VRAM first */
     if (e->buf && e->checked == g_frame) return e;
+    e->src = 0;
     const uint32_t n = tex_bytes(st);
     const uint8_t *src = psp_mem_ptr(st->tex_addr, n);
     uint64_t h = hash_bytes(0x84222325CBF29CE4ull, src ? src : (const uint8_t *)"", src ? n : 0);
-    e->lo = vram_addr(st->tex_addr);
-    e->hi = e->lo + n;
+    e->lo = lo;
+    e->hi = hi;
     for (int l = 1; l <= levels; l++) {
         const psp_draw_state lv = level_state(st, l);
         const uint32_t ln = tex_bytes(&lv);
         const uint8_t *ls = psp_mem_ptr(lv.tex_addr, ln);
         h = hash_bytes(h, ls ? ls : (const uint8_t *)"", ls ? ln : 0);
-        e->lo = SDL_min(e->lo, vram_addr(lv.tex_addr));
-        e->hi = SDL_max(e->hi, vram_addr(lv.tex_addr) + ln);
     }
     if (e->buf && e->hash == h) { e->checked = g_frame; return e; }
     e->filter = e->nlev = 0;
@@ -899,7 +1192,7 @@ static const texent *texture(const psp_draw_state *st, int max_v) {
     uint32_t size = 0;
     for (int l = 0; l <= levels; l++) size += (uint32_t)level_state(st, l).tex_w * (uint32_t)level_state(st, l).tex_h * 4;
     if (!e->own) {
-        const SDL_GPUBufferCreateInfo bi = { .usage = SDL_GPU_BUFFERUSAGE_GRAPHICS_STORAGE_READ, .size = size };
+        const SDL_GPUBufferCreateInfo bi = { .usage = TEXEL_USAGE, .size = size };
         e->own = SDL_CreateGPUBuffer(g_dev, &bi);
         if (!e->own) return NULL;
         if (!e->key) g_ntex++;
@@ -1240,9 +1533,7 @@ static uint32_t gpu_keep_mask(const psp_draw_state *st) {
 }
 
 static void software_one(const psp_vertex *v, int count, const psp_draw_state *st, int x0, int y0, int x1, int y1);
-static void vram_read(uint32_t addr, uint32_t size);
 static void tex_written(uint32_t addr, uint32_t size);
-static uint32_t vram_addr(uint32_t a);
 static void vram_sync(target *t);
 static void written(target *t, int x0, int x1, int y0, int y1);
 
@@ -1251,7 +1542,6 @@ static void written(target *t, int x0, int x1, int y0, int y1);
 #define MAX_DEAD 64     /* 8 targets growing twice, two textures each, with room */
 static struct { SDL_GPUTexture *tex; uint32_t frame; } g_dead[MAX_DEAD];
 static int g_ndead;
-static void zsync(zbuf *zb);
 
 static void let_go(SDL_GPUTexture *tex) {
     if (!tex) return;
@@ -1350,8 +1640,6 @@ static void gpu_draw(int prim, const psp_vertex *v, int count, const psp_draw_st
         for (int i = 0; i < count; i++)
             if (v[i].v > (float)max_v) max_v = v[i].v < 65535.0f ? (int)v[i].v : 65535;
     }
-    /* A texture read from a framebuffer the GPU drew: VRAM gets its picture first, before texture() decodes it. */
-    if (st->tex_enable && !st->clear) vram_read(st->tex_addr, (uint32_t)st->tex_bw * (uint32_t)st->tex_h * 4u);
     /* What the fixed function can't draw reads the target in the shader (F_DREAD); with MSAA
      * it reads the samples resolved (copy_dst). */
     const int ms = g_samples != SDL_GPU_SAMPLECOUNT_1;
@@ -1391,6 +1679,7 @@ static void gpu_draw(int prim, const psp_vertex *v, int count, const psp_draw_st
         if (y1 + 1 > t->dy1) t->dy1 = y1 + 1;
     }
     t->stale = 1;
+    t->gen++;
     if (t->dirty) snapshot(t, z);       /* before the software draws this primitive into VRAM */
     if (have_z) g_z[z].zbw = (uint32_t)st->zbw;
     zfit(&g_z[z], t);
@@ -1412,6 +1701,14 @@ static void gpu_draw(int prim, const psp_vertex *v, int count, const psp_draw_st
     if (st->tex_enable && !st->clear) {
         te = texture(st, max_v);
         if (!te) g_untextured++;
+        if (!t->stale) {                /* the texture took t's picture into VRAM before this primitive */
+            t->stale = 1;
+            t->gen++;
+            t->dx0 = x0;
+            t->dy0 = y0;
+            t->dx1 = x1 + 1;
+            t->dy1 = y1 + 1;
+        }
     }
     SDL_GPUBuffer *tex = te ? te->buf : NULL;
 
@@ -1949,6 +2246,37 @@ static void *download_bytes(SDL_GPUTexture *tex, int rows, int bpp) {
 
 static uint32_t *download(SDL_GPUTexture *tex, int rows) { return download_bytes(tex, rows, 4); }
 
+/* n bytes of buf from off read back, waiting for the GPU; free() it. */
+static void *download_buffer(SDL_GPUBuffer *buf, uint32_t off, uint32_t n) {
+    const Uint64 t0 = SDL_GetTicksNS();
+    const SDL_GPUTransferBufferCreateInfo ti = { .usage = SDL_GPU_TRANSFERBUFFERUSAGE_DOWNLOAD, .size = n };
+    SDL_GPUTransferBuffer *tb = SDL_CreateGPUTransferBuffer(g_dev, &ti);
+    SDL_GPUCommandBuffer *cmd = tb ? SDL_AcquireGPUCommandBuffer(g_dev) : NULL;
+    uint8_t *got = cmd ? malloc(n) : NULL;
+    if (got) {
+        SDL_GPUCopyPass *copy = SDL_BeginGPUCopyPass(cmd);
+        const SDL_GPUBufferRegion from = { buf, off, n };
+        const SDL_GPUTransferBufferLocation to = { tb, 0 };
+        SDL_DownloadFromGPUBuffer(copy, &from, &to);
+        SDL_EndGPUCopyPass(copy);
+        SDL_GPUFence *fence = SDL_SubmitGPUCommandBufferAndAcquireFence(cmd);
+        if (fence) { SDL_WaitForGPUFences(g_dev, true, &fence, 1); SDL_ReleaseGPUFence(g_dev, fence); }
+        const uint8_t *m = SDL_MapGPUTransferBuffer(g_dev, tb, false);
+        if (m) {
+            memcpy(got, m, n);
+            SDL_UnmapGPUTransferBuffer(g_dev, tb);
+        } else {
+            free(got);
+            got = NULL;
+        }
+    } else if (cmd) {
+        SDL_CancelGPUCommandBuffer(cmd);
+    }
+    if (tb) SDL_ReleaseGPUTransferBuffer(g_dev, tb);
+    g_dl_ns += SDL_GetTicksNS() - t0;
+    return got;
+}
+
 static void check(const target *t) {
     static double sum, worst;
     static uint32_t frames, worst_frame, dumps;
@@ -2254,6 +2582,19 @@ static int bpr_init(int width, int height) {
     pm.code = dxil ? ge_pm_dxil : ge_pm_spirv;
     pm.entrypoint = "ps_msaa";
     g_pm = SDL_CreateGPUShader(g_dev, &pm);
+    SDL_GPUComputePipelineCreateInfo ci = {
+        .code_size = dxil ? sizeof ge_ck_dxil : sizeof ge_ck_spirv, .code = dxil ? ge_ck_dxil : ge_ck_spirv,
+        .entrypoint = "cs_pack", .format = vs.format, .num_samplers = 1, .num_readwrite_storage_buffers = 1,
+        .num_uniform_buffers = 1, .threadcount_x = 64, .threadcount_y = 1, .threadcount_z = 1 };
+    g_pack = SDL_CreateGPUComputePipeline(g_dev, &ci);
+    ci.code_size = dxil ? sizeof ge_cd_dxil : sizeof ge_cd_spirv;
+    ci.code = dxil ? ge_cd_dxil : ge_cd_spirv;
+    ci.entrypoint = "cs_decode";
+    ci.num_samplers = 0;
+    ci.num_readwrite_storage_buffers = 2;
+    ci.threadcount_x = ci.threadcount_y = 8;
+    g_decode = SDL_CreateGPUComputePipeline(g_dev, &ci);
+    if (!g_pack || !g_decode) SDL_Log("bpr: no compute pipeline (%s): textures over GPU pictures are read back", SDL_GetError());
     g_zfmt = SDL_GPUTextureSupportsFormat(g_dev, SDL_GPU_TEXTUREFORMAT_D16_UNORM, SDL_GPU_TEXTURETYPE_2D,
                                           SDL_GPU_TEXTUREUSAGE_DEPTH_STENCIL_TARGET)
                  ? SDL_GPU_TEXTUREFORMAT_D16_UNORM : SDL_GPU_TEXTUREFORMAT_D32_FLOAT;
@@ -2357,7 +2698,7 @@ static void bpr_set_target(uint32_t addr, uint32_t stride, int fmt) {
                                            SDL_GPU_SAMPLECOUNT_1, SH);
         SDL_GPUTexture *ms = g_msaa > 1 ? make_texture(SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM,
                                                        SDL_GPU_TEXTUREUSAGE_COLOR_TARGET, g_samples, SH) : NULL;
-        const SDL_GPUBufferCreateInfo bi = { .usage = SDL_GPU_BUFFERUSAGE_GRAPHICS_STORAGE_READ, .size = TW * DRAW_ROWS * 4 };
+        const SDL_GPUBufferCreateInfo bi = { .usage = TEXEL_USAGE, .size = TW * DRAW_ROWS * 4 };
         SDL_GPUBuffer *snap = SDL_CreateGPUBuffer(g_dev, &bi);
         if (!tex || !snap || (g_msaa > 1 && !ms)) {    /* drawn in software: the window shows VRAM */
             static int told;
@@ -2370,7 +2711,8 @@ static void bpr_set_target(uint32_t addr, uint32_t stride, int fmt) {
         i = g_nt++;
         g_t[i] = (target){ addr, stride, fmt, tex, ms, snap, 1 };
         g_t[i].h = g_t[i].rows = SH;
-    } else if (g_t[i].stride != stride || g_t[i].fmt != fmt) {
+    } else if ((g_t[i].stride != stride || g_t[i].fmt != fmt) &&
+               !((!g_sw || g_check) && gpu_relayout(&g_t[i], fmt, stride))) {
         if (g_t[i].stale && (!g_sw || g_check)) vram_sync(&g_t[i]);   /* the GPU's picture, in the old layout, before VRAM replaces it */
         g_t[i].stride = stride;
         g_t[i].fmt = fmt;
@@ -2383,6 +2725,7 @@ static void bpr_set_target(uint32_t addr, uint32_t stride, int fmt) {
 static void bpr_draw(int prim, const psp_vertex *v, int count, const psp_draw_state *st) {
     gpu_draw(prim, v, count, st);       /* first: it may snapshot VRAM as it was before this primitive */
     if (g_sw || g_cur < 0 || g_one) {   /* < 0: no GPU target, VRAM is shown */
+        if (g_cur < 0 || g_one) vm_flush(0x04000000u, 0x00200000u);    /* the software draws over VRAM */
         psp_render_software.draw(prim, v, count, st);
         if (g_cur < 0) tex_written(0x04000000u, 0x00200000u);
         else if (g_one) tex_written(g_t[g_cur].addr, g_t[g_cur].stride * (uint32_t)g_t[g_cur].h * (g_t[g_cur].fmt == 3 ? 4u : 2u));
@@ -2397,6 +2740,7 @@ static void bpr_present(uint32_t addr, uint32_t stride, int fmt) {
     const int i = find_target(vram_addr(addr));    /* targets are at 0x04..., a game may show 0x44... */
     target *t = i >= 0 && g_t[i].stride == stride && g_t[i].fmt == fmt ? &g_t[i] : NULL;
     if (t && t->dirty) snapshot(t, zbuf_for(0));    /* the CPU wrote it: a movie frame, say */
+    if (!t) vm_flush(addr, stride * SH * (fmt == 3 ? 4u : 2u));     /* the window shows VRAM */
     flush();
     if (t) resolve(t);                  /* the window, check and kept frames read the picture */
     if (t && g_check) check(t);
@@ -2420,6 +2764,7 @@ static void bpr_present(uint32_t addr, uint32_t stride, int fmt) {
  * BPR_CHECK, where the software keeps VRAM exact, it is compared with VRAM instead: pixels
  * off by more than 8 in a colour channel are counted (g_cmiss), as check() counts them. */
 static void vram_sync(target *t) {
+    if (!g_sw) vm_flush(t->addr, t->stride * (uint32_t)t->h * (t->fmt == 3 ? 4u : 2u));    /* older than the picture: in VRAM first */
     if (t->dirty) snapshot(t, zbuf_for(0));
     if (t->dirty) return;               /* not taken (no memory): the download would cover what the CPU wrote */
     flush();
@@ -2485,6 +2830,7 @@ static uint32_t vram_addr(uint32_t a) {
  * (at an edge, their mean). */
 static void zsync(zbuf *zb) {
     if (!zb->stale) return;
+    vm_flush(zb->addr, zb->zbw * (uint32_t)zb->h * 2);     /* older than the depth: in VRAM first */
     flush();
     SDL_GPUTexture *from = zb->tex;
     int d16 = g_zfmt == SDL_GPU_TEXTUREFORMAT_D16_UNORM;
@@ -2544,6 +2890,7 @@ static void tex_written(uint32_t addr, uint32_t size) {
  * exact), but with BPR_CHECK both are compared with it (vram_sync, zsync). */
 static void vram_read(uint32_t addr, uint32_t size) {
     if (g_sw && !g_check) return;
+    vm_flush(addr, size);
     addr = vram_addr(addr);
     for (int i = 0; i < g_nt; i++) {
         const uint32_t len = g_t[i].stride * (uint32_t)g_t[i].h * (g_t[i].fmt == 3 ? 4u : 2u);
@@ -2624,6 +2971,7 @@ static void software_one(const psp_vertex *v, int count, const psp_draw_state *s
  * has stale. A read first gets the GPU's picture into VRAM (vram_read). */
 static void bpr_vram_access(uint32_t addr, uint32_t size, int write) {
     if (!write) { vram_read(addr, size); return; }
+    vm_flush(addr, size);               /* the write lands over what copy-backs left there */
     tex_written(addr, size);
     addr = vram_addr(addr);             /* the CPU writes VRAM through its uncached mirror too */
     for (int i = 0; i < g_nt; i++) {
@@ -2666,13 +3014,14 @@ void bpr_backend_report(void) {
     if (!g_dev) return;
     fprintf(stderr, "bpr: %d targets, %d pipelines; not drawn: %llu textures; "
             "%llu primitives drawn in software (mip levels past 1024 texels, q <= 0, past a target's stride); "
-            "%llu runs read their target; "
-            "%llu pictures copied back to VRAM (%llu pixels unlike the software's); %llu depth buffers copied back "
-            "(%llu pixels unlike the software's); "
+            "%llu runs read their target; %llu pictures copied back to VRAM (%llu pixels unlike the software's); "
+            "%llu depth buffers copied back (%llu pixels unlike the software's); "
+            "%llu textures and %llu new layouts taken from pictures on the GPU instead, %llu VRAM pages read back after; "
             "%llu pack images let go for the budget; %.1f s waiting on read-backs\n",
             g_nt, g_npipes, (unsigned long long)g_untextured, (unsigned long long)g_soft,
             (unsigned long long)g_dreads, (unsigned long long)g_syncs, (unsigned long long)g_cmiss, (unsigned long long)g_zsyncs,
-            (unsigned long long)g_zmiss, (unsigned long long)g_img_evicted, (double)g_dl_ns / 1e9);
+            (unsigned long long)g_zmiss, (unsigned long long)g_from_gpu, (unsigned long long)g_relaid, (unsigned long long)g_vm_read,
+            (unsigned long long)g_img_evicted, (double)g_dl_ns / 1e9);
     if (g_smooth)
         fprintf(stderr, "bpr: frames in between: %u frames kept, %u of them repaint only part, "
                 "%u drawn again from the picture before; %u buffers renewed\n", g_cuts, g_part, g_from_base, g_renewed);
