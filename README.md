@@ -115,7 +115,7 @@ times the PSP's, or 0 for enough to cover the display's height), multisample ant
 or 8 samples, fewer if the GPU can't; if a game's worth of targets doesn't fit in GPU memory, `init`
 lowers MSAA, then the scale, and says so) and full colour (no dithering or 16-bit rounding). With
 MSAA the samples are resolved into the picture once, when something reads it (the window, a
-check, a copy-back), not after every batch. VRAM
+check, a copy-back, a draw that reads its target), not after every batch. VRAM
 stays at 1x; VRAM the CPU wrote is drawn into the scaled target nearest-neighbour. Above 1x a line is one straight quad, a PSP pixel wide across its minor
 axis, rather than PSP-sized steps (`bpr_line_smooth`); points stay one PSP pixel. When scaled, `BPR_CHECK` compares each scale x scale block's mean with
 the software pixel, so edges differ (a mean of about 0.7 in Persona's dungeon at 2x and 4x).
