@@ -843,6 +843,8 @@ static int gpu_levels(const psp_draw_state *st) {
 static void zsync(zbuf *zb);
 static void resolve(target *t);
 static void vram_read(uint32_t addr, uint32_t size);
+static void sync_older(uint32_t addr, uint32_t size, uint64_t before);
+static int newer_over(uint32_t a, uint64_t seq);
 static uint32_t vram_addr(uint32_t a);
 
 /* The bytes a texture's levels span in guest memory. */
@@ -2810,6 +2812,7 @@ static void bpr_present(uint32_t addr, uint32_t stride, int fmt) {
  * off by more than 8 in a colour channel are counted (g_cmiss), as check() counts them. */
 static void vram_sync(target *t) {
     if (!g_sw) vm_flush(t->addr, t->stride * (uint32_t)t->h * (t->fmt == 3 ? 4u : 2u));    /* older than the picture: in VRAM first */
+    sync_older(t->addr, t->stride * (uint32_t)t->dy1 * (t->fmt == 3 ? 4u : 2u), t->seq);
     if (t->dirty) snapshot(t, zbuf_for(0));
     if (t->dirty) return;               /* not taken (no memory): the download would cover what the CPU wrote */
     flush();
@@ -2843,6 +2846,7 @@ static void vram_sync(target *t) {
             if (g_sw) {
                 uint32_t v = 0;
                 memcpy(&v, row + x * bytes, bytes);
+                if (newer_over(t->addr + ((uint32_t)y * t->stride + x) * bytes, t->seq)) continue;
                 const uint32_t ce = bytes == 2 ? psp_color_expand(c, t->fmt) : c;
                 if (bytes == 2) v = psp_color_expand(v, t->fmt);
                 int off = 0;
@@ -2868,6 +2872,27 @@ static uint32_t vram_addr(uint32_t a) {
     return a - 0x04000000u < 0x00800000u ? 0x04000000u + (a & 0x001FFFFFu) : a;
 }
 
+/* Under BPR_CHECK: the byte at a is in the box of a picture or depth the GPU drew after draw
+ * seq and has yet to sync, so VRAM there (the software's) holds that newer one's. */
+static int newer_over(uint32_t a, uint64_t seq) {
+    a = vram_addr(a);
+    for (int i = 0; i < g_nt; i++) {
+        const target *t = &g_t[i];
+        if (!t->stride) continue;
+        const uint32_t b = t->fmt == 3 ? 4u : 2u, o = a - vram_addr(t->addr), x = o % (t->stride * b) / b, y = o / (t->stride * b);
+        if (t->stale && t->seq > seq && a >= vram_addr(t->addr) && (int)y >= t->dy0 && (int)y < t->dy1 &&
+            (int)x >= t->dx0 && (int)x < t->dx1) return 1;
+    }
+    for (int i = 0; i < g_nz; i++) {
+        const zbuf *z = &g_z[i];
+        if (!z->addr || !z->zbw) continue;
+        const uint32_t o = a - vram_addr(z->addr), x = o % (z->zbw * 2) / 2, y = o / (z->zbw * 2);
+        if (z->stale && z->seq > seq && a >= vram_addr(z->addr) && (int)y >= z->dy0 && (int)y < z->dy1 &&
+            (int)x >= z->dx0 && (int)x < z->dx1) return 1;
+    }
+    return 0;
+}
+
 /* The GPU's depth in zb into guest VRAM, for something about to read it while the software
  * doesn't draw: the box the GPU wrote, the depth at each PSP pixel's sample point. With
  * BPR_CHECK, where the software keeps VRAM exact, it is compared with VRAM instead and the
@@ -2876,6 +2901,7 @@ static uint32_t vram_addr(uint32_t a) {
 static void zsync(zbuf *zb) {
     if (!zb->stale) return;
     vm_flush(zb->addr, zb->zbw * (uint32_t)zb->h * 2);     /* older than the depth: in VRAM first */
+    sync_older(vram_addr(zb->addr), zb->zbw * (uint32_t)zb->dy1 * 2, zb->seq);
     flush();
     SDL_GPUTexture *from = zb->tex;
     int d16 = g_zfmt == SDL_GPU_TEXTUREFORMAT_D16_UNORM;
@@ -2908,6 +2934,7 @@ static void zsync(zbuf *zb) {
             if (g_sw) {
                 uint16_t v;
                 memcpy(&v, row + x * 2, 2);
+                if (newer_over(zb->addr + ((uint32_t)y * zb->zbw + (uint32_t)x) * 2, zb->seq)) continue;
                 miss += v != z;
             } else {
                 memcpy(row + x * 2, &z, 2);
@@ -2936,19 +2963,24 @@ static void tex_written(uint32_t addr, uint32_t size) {
 static void vram_read(uint32_t addr, uint32_t size) {
     if (g_sw && !g_check) return;
     vm_flush(addr, size);
-    addr = vram_addr(addr);
-    /* Pictures and depth over the same bytes go in the order they were drawn, the last on top. */
+    sync_older(vram_addr(addr), size, UINT64_MAX);
+}
+
+/* Stale pictures and depth over addr..addr + size drawn before draw `before`, in the order
+ * they were drawn, the last on top: before a newer one over the same bytes goes to VRAM, so
+ * an older one synced later does not land on it. */
+static void sync_older(uint32_t addr, uint32_t size, uint64_t before) {
     int done[MAX_TARGETS] = { 0 }, zdone[MAX_ZBUFS] = { 0 };    /* each once: a sync that fails leaves it stale */
     for (;;) {
         int t = -1, z = -1;
         for (int i = 0; i < g_nt; i++) {
             const uint32_t len = g_t[i].stride * (uint32_t)g_t[i].h * (g_t[i].fmt == 3 ? 4u : 2u);
-            if (!done[i] && g_t[i].stale && addr < g_t[i].addr + len && addr + size > g_t[i].addr &&
+            if (!done[i] && g_t[i].stale && g_t[i].seq < before && addr < g_t[i].addr + len && addr + size > g_t[i].addr &&
                 (t < 0 || g_t[i].seq < g_t[t].seq)) t = i;
         }
         for (int i = 0; i < g_nz; i++) {
             const uint32_t len = g_z[i].zbw * (uint32_t)g_z[i].h * 2;
-            if (!zdone[i] && g_z[i].stale && g_z[i].addr && addr < g_z[i].addr + len && addr + size > g_z[i].addr &&
+            if (!zdone[i] && g_z[i].stale && g_z[i].seq < before && g_z[i].addr && addr < g_z[i].addr + len && addr + size > g_z[i].addr &&
                 (z < 0 || g_z[i].seq < g_z[z].seq)) z = i;
         }
         if (z >= 0 && (t < 0 || g_z[z].seq < g_t[t].seq)) { zdone[z] = 1; zsync(&g_z[z]); }  /* a tie, one draw's: the picture first */
