@@ -45,8 +45,8 @@ reads its depth through VRAM's mirror at 0x04600000) first gets the GPU's depth 
 box the GPU wrote since, and so does a CPU write there before VRAM's depth replaces the GPU's.
 A multisampled depth buffer can't be read back, so with MSAA every pass also writes the depth as
 the software's at each pixel's centre into a colour target beside the picture, and that is
-resolved and read instead (at an edge, its samples' mean). Headless, `BPR_LOW_POWER=1` takes the
-low-power GPU where there are two, to test on another vendor's. `BPR_SOFTWARE=1` has psprecomp's software rasterizer draw every primitive into VRAM as
+resolved and read instead (at an edge, its samples' mean). `BPR_LOW_POWER=1` takes the
+low-power GPU where there are two (headless and in the window), to test on another vendor's. `BPR_SOFTWARE=1` has psprecomp's software rasterizer draw every primitive into VRAM as
 well, so VRAM stays exact, at the cost of drawing everything twice; `BPR_CHECK=1` does that and
 checks every GPU frame against the software one over all the target covers (its stride by
 the rows drawn), logging the difference, and compares each picture and depth buffer copied back
@@ -62,7 +62,11 @@ software's to the bit: each triangle's vertices carry the triangle as the softwa
 the shader computes its barycentrics the same way (integer edge functions at the sample point, times
 1 / area in float) and colour, depth, fog, u, v and w from them in the software's order; a sprite's u
 and v are its sums from the corner, and a division (perspective, texture projection) is rounded to
-nearest as the CPU's, where the GPU's is only within 2.5 ulp. Drawn larger, the GPU interpolates.
+nearest as the CPU's, where the GPU's is only within 2.5 ulp. Which pixels a triangle covers is the
+GPU's top-left rule, the same as the software's except in a sliver: the software decides an edge is
+a right side with a truncated division, so a sample on an edge whose opposite vertex lies within a
+subpixel of it can go the other way. Such a triangle is drawn as its pixel box, and the shader keeps
+the pixels the software's edge tests pass. Drawn larger, the GPU interpolates.
 Textures are decoded on the CPU by psprecomp and
 cached by address, format and CLUT contents; when the cache is half full, the textures not drawn
 in the last 60 frames are let go (all of them, if that frees too little). The game's mip levels are drawn on the GPU, each at its own size

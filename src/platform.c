@@ -183,8 +183,15 @@ int bpr_window_open(const char *title, int scale) {
     }
     g_win = SDL_CreateWindow(title ? title : "psprecomp", W * scale, H * scale,
                              SDL_WINDOW_RESIZABLE | SDL_WINDOW_HIGH_PIXEL_DENSITY);
-    g_dev = g_win ? SDL_CreateGPUDevice(SDL_GPU_SHADERFORMAT_SPIRV | SDL_GPU_SHADERFORMAT_DXIL | SDL_GPU_SHADERFORMAT_MSL,
-                                        false, NULL) : NULL;
+    /* BPR_LOW_POWER=1: the low-power GPU where there are two, as the backend's own device. */
+    const SDL_PropertiesID pr = SDL_CreateProperties();
+    SDL_SetBooleanProperty(pr, SDL_PROP_GPU_DEVICE_CREATE_SHADERS_SPIRV_BOOLEAN, true);
+    SDL_SetBooleanProperty(pr, SDL_PROP_GPU_DEVICE_CREATE_SHADERS_DXIL_BOOLEAN, true);
+    SDL_SetBooleanProperty(pr, SDL_PROP_GPU_DEVICE_CREATE_SHADERS_MSL_BOOLEAN, true);
+    SDL_SetBooleanProperty(pr, SDL_PROP_GPU_DEVICE_CREATE_PREFERLOWPOWER_BOOLEAN,
+                           SDL_getenv("BPR_LOW_POWER") && SDL_getenv("BPR_LOW_POWER")[0] == '1');
+    g_dev = g_win ? SDL_CreateGPUDeviceWithProperties(pr) : NULL;
+    SDL_DestroyProperties(pr);
     if (g_dev && SDL_ClaimWindowForGPUDevice(g_dev, g_win)) {
         SDL_SetGPUSwapchainParameters(g_dev, g_win, SDL_GPU_SWAPCHAINCOMPOSITION_SDR, SDL_GPU_PRESENTMODE_VSYNC);
         const SDL_GPUTextureCreateInfo ti = { .type = SDL_GPU_TEXTURETYPE_2D, .format = SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM,

@@ -103,6 +103,24 @@ int main(void) {
     psp_vertex flat[3] = { vx(0, 0, 0), vx(10, 0, 0), vx(20, 0, 0) };
     CHECK(bpr_triangles(PSP_PRIM_TRIANGLES, flat, 3, &st, TW, TH, out, &skipped) == 0, "zero area draws nothing");
 
+    /* A sliver (MHFU) whose vertex (3047, 839) is a sample point: the software's truncated
+     * right-side test keeps the edge to it, the GPU's exact top-left rule leaves it out. With
+     * the shader testing coverage it goes as its pixel box with the software's edge bits. */
+    psp_vertex sl[3] = { vx(0, 0, 0), vx(0, 0, 0), vx(0, 0, 0) };
+    sl[0].x = 3071; sl[0].y = 888; sl[1].x = 3071; sl[1].y = 890; sl[2].x = 3047; sl[2].y = 839;
+    n = bpr_triangles(PSP_PRIM_TRIANGLES, sl, 3, &st, TW, TH, out, &skipped);
+    CHECK(n == 3 && !(out[0].ex.flags & BPR_EX_COVER), "without the shader's test, the triangle as it is: %d", n);
+    bpr_prims_cover = 1;
+    n = bpr_triangles(PSP_PRIM_TRIANGLES, sl, 3, &st, TW, TH, out, &skipped);
+    CHECK(n == 6 && (out[0].ex.flags & BPR_EX_COVER) && (out[5].ex.flags >> BPR_EX_EDGES & 7u) == 1u,
+          "the sliver as its box, edge a-b left out: %d, flags 0x%X", n, out[0].ex.flags);
+    CHECK(fabsf(px_x(&out[0]) - 190.0f) < 1e-3f && fabsf(px_x(&out[1]) - 192.0f) < 1e-3f &&
+          fabsf(px_y(&out[0]) - 52.0f) < 1e-3f && fabsf(px_y(&out[2]) - 56.0f) < 1e-3f,
+          "box over pixels 190..191, 52..55: %f %f %f %f", px_x(&out[0]), px_x(&out[1]), px_y(&out[0]), px_y(&out[2]));
+    n = bpr_triangles(PSP_PRIM_TRIANGLES, t, 3, &st, TW, TH, out, &skipped);
+    CHECK(n == 3 && !(out[0].ex.flags & BPR_EX_COVER), "where the rules agree, the triangle as it is: %d", n);
+    bpr_prims_cover = 0;
+
     /* Sprites: corners at whole pixels 2..6 cover pixel centres 2.5..5.5, so
      * the far edge sits half a subpixel past 6. Colour and depth are the
      * second vertex's. */
