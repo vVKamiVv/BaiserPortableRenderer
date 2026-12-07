@@ -31,6 +31,7 @@
 #define TW 512              /* every render target's texture: the widest PSP framebuffer */
 #define TH 512              /* a redrawn frame's pictures (smoothing) */
 #define DRAW_ROWS 1024      /* the rows a target or depth buffer grows to, as the software draws */
+#define DRAW_COLS 1024      /* the columns the software draws to: past a stride, into the next rows */
 #define SH 272              /* the rows a picture shows */
 #define MAX_VERTS   (1 << 16)
 #define MAX_DRAWS   8192
@@ -164,7 +165,7 @@ static int g_check;
  * when something reads it (vram_sync). */
 static int g_sw;
 static int g_one;                       /* the software draws this primitive (software_one) */
-static uint64_t g_inexact, g_untextured, g_soft, g_syncs, g_cmiss, g_dreads, g_zsyncs, g_zmiss;
+static uint64_t g_untextured, g_soft, g_syncs, g_cmiss, g_dreads, g_zsyncs, g_zmiss;
 
 SDL_GPUTexture *bpr_backend_picture(int *scale) {
     SDL_GPUTexture *t = (SDL_GPUTexture *)SDL_GetAtomicPointer(&g_picture);
@@ -1272,18 +1273,24 @@ static void gpu_draw(int prim, const psp_vertex *v, int count, const psp_draw_st
     const int lines = prim == PSP_PRIM_POINTS || prim == PSP_PRIM_LINES || prim == PSP_PRIM_LINE_STRIP;
     const int room = lines ? BPR_LINE_MAX : BPR_TRIS_MAX(count < PIECE ? count : PIECE);
     const int x0 = st->sc_x0 < 0 ? 0 : st->sc_x0, y0 = st->sc_y0 < 0 ? 0 : st->sc_y0;
-    const int x1 = st->sc_x1 > TW - 1 ? TW - 1 : st->sc_x1;
+    int x1 = st->sc_x1 > DRAW_COLS - 1 ? DRAW_COLS - 1 : st->sc_x1;
     int y1 = st->sc_y1 > DRAW_ROWS - 1 ? DRAW_ROWS - 1 : st->sc_y1;
     if (x1 < x0 || y1 < y0) return;
-    /* The lowest row it can reach, within the scissor: a target covers VRAM that far down. */
-    int bottom = y0;
-    for (int i = 0; i < count && bottom < y1; i++) {
+    /* The lowest row and the rightmost column it can reach, within the scissor: a target covers
+     * VRAM that far down, and past its stride a pixel lands in the next rows, as on the PSP. */
+    int bottom = y0, right = x0;
+    for (int i = 0; i < count; i++) {
         const int y = lines ? v[i].y >> 4 : (v[i].y - 1) >> 4;      /* an edge on a row's top leaves it */
+        const int x = lines ? v[i].x >> 4 : (v[i].x - 1) >> 4;
         bottom = v[i].behind ? y1 : SDL_max(bottom, SDL_min(y, y1));
+        right = v[i].behind ? x1 : SDL_max(right, SDL_min(x, x1));
     }
-    reach(&g_t[g_cur], bottom + 1);
-    /* Nothing is drawn below: the box a copy-back writes stays within the rows the target covers. */
-    y1 = SDL_min(bottom, g_t[g_cur].rows - 1);
+    const int stride = (int)g_t[g_cur].stride, wrap = right >= stride;
+    reach(&g_t[g_cur], bottom + 1 + (wrap ? right / stride : 0));
+    /* Nothing is drawn below or right of it: the box a copy-back writes stays within the rows
+     * the target covers. Wrapping, the software draws it (below). */
+    x1 = right;
+    y1 = wrap ? bottom : SDL_min(bottom, g_t[g_cur].rows - 1);
     if (y1 < y0) return;
     /* GE features this path doesn't draw yet: the software draws the
      * primitive into VRAM, which replaces the target before the next GPU draw. */
@@ -1312,7 +1319,7 @@ static void gpu_draw(int prim, const psp_vertex *v, int count, const psp_draw_st
             for (int i = 0; st->tex_proj && i < count; i++) soft |= !(v[i].q > 0.0f);   /* q > 0: prims.c's w / q */
         }
     }
-    if (ms) { soft |= dread; dread = 0; }
+    soft |= wrap;                       /* past the stride, into the next rows as the PSP */
     if (soft) {
         software_one(v, count, st, x0, y0, x1, y1);    /* bpr_draw then draws it, into VRAM made current */
         return;
@@ -1424,10 +1431,8 @@ static void gpu_draw(int prim, const psp_vertex *v, int count, const psp_draw_st
              * rounds once together where the software rounds each (mul8). */
             const int rounded = (!(fl & F_PREMUL) && sf != SDL_GPU_BLENDFACTOR_ONE && sf != SDL_GPU_BLENDFACTOR_ZERO) +
                                 (df != SDL_GPU_BLENDFACTOR_ONE && df != SDL_GPU_BLENDFACTOR_ZERO);
-            if (!exact && op != 3 && op != 4) {     /* min and max read no factor */
-                if (ms) g_inexact++;
-                else dread = 1;
-            }
+            if (!exact && op != 3 && op != 4) dread = 1;    /* min and max read no factor */
+            /* Rounding as the software's: not with MSAA, whose edges aren't the software's anyway. */
             if (!ms && ((t->fmt != 3 && !g_full) || (st->dither && !g_full && !(fl & F_PREMUL)) ||
                         (op <= 2 && rounded == 2)))
                 dread = 1;
@@ -1569,11 +1574,16 @@ static void upload_all(SDL_GPUCommandBuffer *cmd, batch *b, const upload *up, in
 
 /* t's pixels in box copied into dst, for the F_DREAD draws after to read. */
 static void copy_dst(SDL_GPUCommandBuffer *cmd, target *t, SDL_Rect box, SDL_GPUTexture *dst) {
-    if (t->fresh) {                     /* cleared first, as the next pass would */
-        const SDL_GPUColorTargetInfo ci = { .texture = t->tex, .load_op = SDL_GPU_LOADOP_CLEAR,
-                                            .store_op = SDL_GPU_STOREOP_STORE };
+    /* Cleared first, as the next pass would; with MSAA the samples resolved into the picture,
+     * which is what the shader reads (at an edge, their mean). */
+    if (t->fresh || t->ms) {
+        const SDL_GPUColorTargetInfo ci = {
+            .texture = t->ms ? t->ms : t->tex, .load_op = t->fresh ? SDL_GPU_LOADOP_CLEAR : SDL_GPU_LOADOP_LOAD,
+            .store_op = t->ms ? SDL_GPU_STOREOP_RESOLVE_AND_STORE : SDL_GPU_STOREOP_STORE,
+            .resolve_texture = t->ms ? t->tex : NULL };
         SDL_EndGPURenderPass(SDL_BeginGPURenderPass(cmd, &ci, 1, NULL));
         t->fresh = 0;
+        t->unresolved = 0;
     }
     SDL_GPUCopyPass *copy = SDL_BeginGPUCopyPass(cmd);
     const SDL_GPUTextureLocation from = { .texture = t->tex, .x = (Uint32)box.x, .y = (Uint32)box.y },
@@ -1584,7 +1594,7 @@ static void copy_dst(SDL_GPUCommandBuffer *cmd, target *t, SDL_Rect box, SDL_GPU
 
 /* b's draws in order, one render pass per run of draws into the same target
  * and depth buffer, ended where an F_DREAD draw copies the target into dst
- * (without MSAA); a draw's t and z index tg and zb. */
+ * (with MSAA, the samples resolved first); a draw's t and z index tg and zb. */
 static void draw_all(SDL_GPUCommandBuffer *cmd, const batch *b, target *tg, zbuf *zb, int resolve_late,
                      SDL_GPUTexture *dst) {
     for (int i = 0; i < b->nd; ) {
@@ -2384,7 +2394,11 @@ static void software_one(const psp_vertex *v, int count, const psp_draw_state *s
     }
     bx0 = bx0 < x0 ? x0 : bx0; by0 = by0 < y0 ? y0 : by0;
     bx1 = bx1 > x1 ? x1 : bx1; by1 = by1 > y1 ? y1 : by1;
-    if (bx1 >= bx0 && by1 >= by0) written(t, bx0, bx1 + 1, by0, by1 + 1);
+    const int stride = (int)t->stride;
+    if (bx1 >= stride && by1 >= by0)    /* past the stride: whole rows, as far as it wraps */
+        written(t, 0, stride, by0, SDL_min(by1 + 1 + bx1 / stride, t->h));
+    else if (bx1 >= bx0 && by1 >= by0)
+        written(t, bx0, bx1 + 1, by0, by1 + 1);
     /* Its depth: VRAM gets the GPU's first, so the software tests against it, and the
      * GPU's buffer then takes VRAM's. With MSAA, which can't be read back, only a clear's
      * or all the software draws: else VRAM's would replace the GPU's this frame. */
@@ -2445,13 +2459,13 @@ static void bpr_video(uint32_t addr, uint32_t size) {
 
 void bpr_backend_report(void) {
     if (!g_dev) return;
-    fprintf(stderr, "bpr: %d targets, %d pipelines; not drawn: %llu textures; %llu blends approximated; "
-            "%llu primitives drawn in software (mip levels past 1024 texels, q <= 0; with MSAA stencil, logic op, "
-            "a partial write mask, doubled destination alpha); %llu runs read their target; "
+    fprintf(stderr, "bpr: %d targets, %d pipelines; not drawn: %llu textures; "
+            "%llu primitives drawn in software (mip levels past 1024 texels, q <= 0, past a target's stride); "
+            "%llu runs read their target; "
             "%llu pictures copied back to VRAM (%llu pixels unlike the software's); %llu depth buffers copied back "
             "(%llu pixels unlike the software's); "
             "%llu pack images let go for the budget\n",
-            g_nt, g_npipes, (unsigned long long)g_untextured, (unsigned long long)g_inexact, (unsigned long long)g_soft,
+            g_nt, g_npipes, (unsigned long long)g_untextured, (unsigned long long)g_soft,
             (unsigned long long)g_dreads, (unsigned long long)g_syncs, (unsigned long long)g_cmiss, (unsigned long long)g_zsyncs,
             (unsigned long long)g_zmiss, (unsigned long long)g_img_evicted);
     if (g_smooth)
