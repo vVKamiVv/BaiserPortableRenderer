@@ -65,7 +65,8 @@ vertex, near-plane cutting, and pieces for a primitive too long for one batch (`
 (`shaders/ge.hlsl`), as well as the colour test. At the PSP's size without MSAA a pixel is the
 software's to the bit: each triangle's vertices carry the triangle as the software takes it, and
 the shader computes its barycentrics the same way (integer edge functions at the sample point, times
-1 / area in float) and colour, depth, fog, u, v and w from them in the software's order; a sprite's u
+1 / area in float; in 64 bits, made of two 32-bit words, for a triangle large enough to need them, as
+a quad reaching far past the screen does) and colour, depth, fog, u, v and w from them in the software's order; a sprite's u
 and v are its sums from the corner, and a division (perspective, texture projection) is rounded to
 nearest as the CPU's, where the GPU's is only within 2.5 ulp. Which pixels a triangle covers is the
 GPU's top-left rule, the same as the software's except in a sliver: the software decides an edge is
@@ -85,7 +86,8 @@ pictures as 32-bit texels) or the target's new layout are decoded from there, an
 it went into go to guest VRAM only before something on the CPU side reads or writes there (a
 reported access, a snapshot, a texture decoded on the CPU, the software drawing), so what lands in
 VRAM is in the copy-backs' order. Swizzled, indexed and mip-mapped textures over such pictures are
-still read back. When the cache is half full, the textures not drawn
+still read back. Where a picture and a depth buffer share bytes, the one drawn last ends on top.
+When the cache is half full, the textures not drawn
 in the last 60 frames are let go (all of them, if that frees too little). The game's mip levels are drawn on the GPU, each at its own size
 and a CLUT4 texture's levels with a palette each; the level, and the 1/16 step toward the next,
 is chosen per primitive as the software chooses it, and in slope mode per pixel from the pixel's

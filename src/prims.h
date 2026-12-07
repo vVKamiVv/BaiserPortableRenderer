@@ -31,7 +31,7 @@ typedef struct {
  * BPR_EX_EDGES: for a sliver where the software's rounded right-side test and the GPU's
  * exact top-left rule disagree. */
 enum { BPR_EX_ON = 1, BPR_EX_GOURAUD = 2, BPR_EX_PERSP = 4, BPR_EX_PROJ = 8, BPR_EX_SPRITE = 16,
-       BPR_EX_COVER = 32, BPR_EX_EDGES = 6 };
+       BPR_EX_COVER = 32, BPR_EX_EDGES = 6, BPR_EX_WIDE = 512 };
 
 /* One GPU vertex, 180 bytes, as shaders/ge.hlsl reads it. */
 typedef struct {

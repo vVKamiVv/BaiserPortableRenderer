@@ -121,6 +121,16 @@ int main(void) {
     CHECK(n == 3 && !(out[0].ex.flags & BPR_EX_COVER), "where the rules agree, the triangle as it is: %d", n);
     bpr_prims_cover = 0;
 
+    /* A glow quad's half far past the screen (KH BBS): its edge functions pass 32 bits, so the
+     * shader takes them in 64 (BPR_EX_WIDE); a small triangle's stay in 32. */
+    psp_vertex big[3] = { vx(0, 0, 0), vx(0, 0, 0), vx(0, 0, 0) };
+    big[0].x = -43403; big[0].y = 51461; big[1].x = -29740; big[1].y = -16980; big[2].x = 25036; big[2].y = 65124;
+    n = bpr_triangles(PSP_PRIM_TRIANGLES, big, 3, &st, TW, TH, out, &skipped);
+    CHECK(n == 3 && (out[0].ex.flags & (BPR_EX_ON | BPR_EX_WIDE)) == (BPR_EX_ON | BPR_EX_WIDE),
+          "a triangle past 32 bits keeps the software's sums, in 64: flags 0x%X", out[0].ex.flags);
+    n = bpr_triangles(PSP_PRIM_TRIANGLES, t, 3, &st, TW, TH, out, &skipped);
+    CHECK(n == 3 && (out[0].ex.flags & BPR_EX_ON) && !(out[0].ex.flags & BPR_EX_WIDE), "a small one in 32: 0x%X", out[0].ex.flags);
+
     /* Sprites: corners at whole pixels 2..6 cover pixel centres 2.5..5.5, so
      * the far edge sits half a subpixel past 6. Colour and depth are the
      * second vertex's. */
