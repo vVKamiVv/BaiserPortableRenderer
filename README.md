@@ -65,35 +65,16 @@ and hands each assembled primitive to a *backend* (`psprecomp/render.h`):
 | GPU backend, window, input, audio, presenter (SDL3) | this repository (`baiser`) |
 
 A host calls `bpr_backend.init(480, 272)` and, if it succeeds, `psp_render_use(&bpr_backend)`;
-`init` fails, and the host keeps the software backend, when no GPU takes DXIL or SPIR-V. Before
-`init` a host can set:
+`init` fails, and the host keeps the software backend, when no GPU takes DXIL or SPIR-V. The
+window runs on the main thread (`bpr_window_open`, `bpr_window_run`) with the game on a thread of
+its own, and host code that reads or writes VRAM itself reports it with `psp_render_vram_access`.
+The options (resolution, MSAA, texture packs, frames in between) are set before `init`, and
+`BPR_CHECK=1` compares every frame with the software rasterizer's.
 
-| Call | What it sets |
-|---|---|
-| `bpr_backend_options(scale, msaa, full_colour)` | Resolution (1 to 8 times the PSP's, 0 for the display's height), MSAA samples, and dithering and 16-bit rounding left out |
-| `bpr_backend_textures(pack, dump)` | A texture pack to draw with, and a folder to dump decoded textures into |
-| `bpr_backend_game(disc_id)` | The disc ID, which picks a pack's per-game file |
-| `bpr_backend_smooth(on)` | Frames in between the game's |
-| `bpr_backend_camera(capture, move)` | A camera hook for frames in between |
-
-`bpr_backend_report` prints what the backend couldn't draw exactly, what it copied back or took on
-the GPU instead, and the time spent waiting on read-backs (all of it, depth's share and the worst
-frame's). The API is in `include/bpr/bpr.h` and `include/bpr/platform.h`.
-
-Environment variables, for testing:
-
-| Variable | Effect |
-|---|---|
-| `BPR_CHECK=1` | Draws every primitive in the software too, compares every frame and every copy-back with it, and logs the difference (0 or empty: off) |
-| `BPR_CHECK_DIR=<folder>` | Saves the first 20 frames that differ, as PPM pairs |
-| `BPR_CHECK_MIN` | The mean difference a saved frame needs (default 1) |
-| `BPR_CHECK_FROM=<frame>` | The first frame to save |
-| `BPR_SOFTWARE=1` | Draws every primitive in the software too, so VRAM stays exact, without the comparison |
-| `BPR_REDRAW_CHECK=1` | Turns on frames in between and checks them headless |
-| `BPR_REDRAW_DIR=<folder>` | Saves 40 redrawn frames as PPM (from `BPR_CHECK_FROM`; the folder must exist) |
-| `BPR_LOW_POWER=1` | Takes the low-power GPU where there are two, to test on another vendor's |
-| `BPR_PACK_MB` | The GPU memory budget for texture-pack images (default 512, 0 for no limit) |
-| `BPR_PACING=1` | On closing the window, prints the time between presents and the vblanks with no picture |
+**[docs/usage.md](docs/usage.md)** covers it all in detail: linking with CMake, starting the
+renderer, the window and the game's thread, VRAM the host touches, every option, the camera hook,
+bringing up a new game with the check, reading `bpr_backend_report`'s line, and the environment
+variables.
 
 ## How it works
 
