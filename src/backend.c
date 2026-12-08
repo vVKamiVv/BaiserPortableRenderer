@@ -2359,6 +2359,21 @@ static void *download_bytes(SDL_GPUTexture *tex, int rows, int bpp) {
 
 static uint32_t *download(SDL_GPUTexture *tex, int rows) { return download_bytes(tex, rows, 4); }
 
+uint32_t *bpr_backend_screenshot(int *w, int *h) {
+    int sc = 1;
+    SDL_GPUTexture *tex = g_dev ? bpr_backend_picture(&sc) : NULL;
+    uint32_t *px = tex ? download(tex, SH) : NULL;     /* TW * sc wide: the visible 480 * sc of each row kept */
+    if (!px) return NULL;
+    const int pw = TW * sc, ow = 480 * sc, oh = SH * sc;
+    for (int y = 0; y < oh; y++) {
+        SDL_memmove(px + (size_t)y * ow, px + (size_t)y * pw, (size_t)ow * 4);
+        for (int x = 0; x < ow; x++) px[(size_t)y * ow + x] |= 0xFF000000u;    /* alpha is the stencil's */
+    }
+    *w = ow;
+    *h = oh;
+    return px;
+}
+
 /* n bytes of buf from off read back, waiting for the GPU; free() it. */
 static void *download_buffer(SDL_GPUBuffer *buf, uint32_t off, uint32_t n) {
     const Uint64 t0 = SDL_GetTicksNS();
