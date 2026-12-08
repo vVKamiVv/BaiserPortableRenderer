@@ -2252,6 +2252,7 @@ static uint32_t as_stored(uint32_t c, int fmt) {
 /* A picture's first `rows` rows (TW wide, times the scale) of `bpp` bytes a pixel read back,
  * waiting for the GPU; free() it. A depth buffer only whole (Direct3D 12 copies no less). */
 static uint64_t g_dl_ns;            /* time spent in download_bytes: the GPU caught up and read back */
+static uint64_t g_zdl_ns, g_dl_frame, g_dl_worst;  /* of it, depth's; the most in one frame (bpr_present) */
 static void *download_bytes(SDL_GPUTexture *tex, int rows, int bpp) {
     const Uint64 t0 = SDL_GetTicksNS();
     const int pw = TW * g_scale, ph = rows * g_scale;
@@ -2783,6 +2784,8 @@ static void bpr_draw(int prim, const psp_vertex *v, int count, const psp_draw_st
 static void bpr_finish(void) { psp_render_software.finish(); }
 
 static void bpr_present(uint32_t addr, uint32_t stride, int fmt) {
+    g_dl_worst = SDL_max(g_dl_worst, g_dl_ns - g_dl_frame);   /* the frame just ended's read-back waits */
+    g_dl_frame = g_dl_ns;
     psp_render_software.present(addr, stride, fmt);
     const int i = find_target(vram_addr(addr));    /* targets are at 0x04..., a game may show 0x44... */
     target *t = i >= 0 && g_t[i].stride == stride && g_t[i].fmt == fmt ? &g_t[i] : NULL;
@@ -2916,7 +2919,9 @@ static void zsync(zbuf *zb) {
         d16 = g_zcfmt == SDL_GPU_TEXTUREFORMAT_R16_UNORM;
     }
     const int sc = g_scale, k = sc * 7 / 16, pw = TW * sc;
+    const uint64_t dl0 = g_dl_ns;
     uint8_t *gpu = download_bytes(from, zb->rows, d16 ? 2 : 4);
+    g_zdl_ns += g_dl_ns - dl0;
     if (!gpu) return;                   /* still stale: the next read tries again */
     zb->stale = 0;
     g_zsyncs++;
@@ -3104,11 +3109,11 @@ void bpr_backend_report(void) {
             "%llu runs read their target; %llu pictures copied back to VRAM (%llu pixels unlike the software's); "
             "%llu depth buffers copied back (%llu pixels unlike the software's); "
             "%llu textures and %llu new layouts taken from pictures on the GPU instead, %llu VRAM pages read back after; "
-            "%llu pack images let go for the budget; %.1f s waiting on read-backs\n",
+            "%llu pack images let go for the budget; %.1f s waiting on read-backs (%.1f s for depth; %.1f ms in the worst frame)\n",
             g_nt, g_npipes, (unsigned long long)g_untextured, (unsigned long long)g_soft,
             (unsigned long long)g_dreads, (unsigned long long)g_syncs, (unsigned long long)g_cmiss, (unsigned long long)g_zsyncs,
             (unsigned long long)g_zmiss, (unsigned long long)g_from_gpu, (unsigned long long)g_relaid, (unsigned long long)g_vm_read,
-            (unsigned long long)g_img_evicted, (double)g_dl_ns / 1e9);
+            (unsigned long long)g_img_evicted, (double)g_dl_ns / 1e9, (double)g_zdl_ns / 1e9, (double)g_dl_worst / 1e6);
     if (g_smooth)
         fprintf(stderr, "bpr: frames in between: %u frames kept, %u of them repaint only part, "
                 "%u drawn again from the picture before; %u buffers renewed\n", g_cuts, g_part, g_from_base, g_renewed);
