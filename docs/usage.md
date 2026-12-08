@@ -128,6 +128,10 @@ or rows begun or ended part way, first gets the GPU's picture into VRAM, so the 
 top of it. A host that only learns of a write afterwards (by comparing VRAM with a copy, say) can
 put the old bytes back, report the write, then write the new bytes.
 
+A screenshot at the scale it was drawn at, rather than VRAM's 480 x 272, comes from
+`bpr_backend_screenshot(&w, &h)`: the picture last presented as the GPU drew it, RGBA8, which
+the caller frees. Call it on the game's thread after a present; it waits for the GPU.
+
 A missed report shows as a stale picture: a screenshot of an old frame, a movie frame under the
 game's last picture, a texture with old contents. `BPR_CHECK` (below) finds them, since the
 software rasterizer's VRAM is then compared with the GPU's.

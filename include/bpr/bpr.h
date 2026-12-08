@@ -82,6 +82,12 @@ typedef int (*bpr_camera_move)(const void *state, float t, float from[12], float
 /* Before init: the host's camera hook, for bpr_backend_smooth. */
 void bpr_backend_camera(bpr_camera_capture capture, bpr_camera_move move);
 
+/* The picture the game last presented, as the GPU drew it: *w x *h (480 x 272
+ * times the scale) RGBA8 pixels, row by row, alpha opaque; free() it. NULL when
+ * the GPU did not draw the buffer shown, or with no GPU or a failed read. On
+ * the game's thread, after a present: it waits for the GPU. */
+uint32_t *bpr_backend_screenshot(int *w, int *h);
+
 /* Prints to stderr what the backend could not draw exactly, what it copied back
  * to VRAM or took on the GPU instead, and the time spent waiting on read-backs. */
 void bpr_backend_report(void);

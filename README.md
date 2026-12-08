@@ -13,6 +13,25 @@ and checks itself frame by frame against psprecomp's software rasterizer.
 **No game data is in this repository.** The renderer draws what a host's recomp hands it; its
 tests use no game files.
 
+## Demo
+
+`bpr_demo` (in [demo/](demo/)) is an original scene drawn the way a recomp draws: GE primitives,
+draw states and matrices handed to the backend, with psprecomp's software rasterizer running
+beside it under `BPR_CHECK`. Stone floor with mip levels and fog, lit cubes, a see-through
+crystal and additive particles; the camera makes one turn round it.
+
+| | |
+|---|---|
+| ![The demo zoomed from the whole frame to single pixels at 3840 x 2176](docs/media/4k.gif) | ![The demo at 4x with 4x MSAA](docs/media/demo.gif) |
+| **4K**: 3840 x 2176 (8x) with 4x MSAA, zoomed in to the frame's own pixels | The scene at 4x with 4x MSAA |
+| ![The PSP's resolution against 4x with MSAA, magnified](docs/media/resolution.gif) | ![Original textures against a texture pack](docs/media/texture-pack.gif) |
+| The PSP's 480 x 272 against 4x with 4x MSAA, magnified | Original textures against a texture pack in PPSSPP's format with 8 times the texels |
+
+![The GPU's frames, the software rasterizer's and their difference](docs/media/exact.gif)
+
+At the PSP's resolution the GPU's frames equal the software rasterizer's pixel for pixel: the
+difference, times 32, stays black for the whole turn.
+
 ## Status
 
 | Area | State |
@@ -358,6 +377,18 @@ The option `BPR_SDL3` (on by default) builds `baiser`. The first configure fetch
 (release-3.4.22) from [libsdl-org/SDL](https://github.com/libsdl-org/SDL) and links it
 statically, so it needs internet; so do miniz, bcdec and Basis Universal, which every build
 fetches. `-DBPR_SDL3=OFF` builds `baiser_prims` alone.
+
+`-DBPR_BUILD_DEMO=ON` builds `bpr_demo`, which runs without a window and saves each frame:
+
+```
+cmake -S BaiserPortableRenderer -B build-demo -DBPR_BUILD_DEMO=ON
+cmake --build build-demo --config Release --target bpr_demo
+bpr_demo <folder> [--frames N] [--scale N] [--msaa N] [--full] [--pack DIR] [--dump DIR]
+```
+
+The folder must exist. Each frame is saved as `gNNNN.ppm`; with `BPR_CHECK=1`, the software
+rasterizer's is saved beside it as `sNNNN.ppm`. `tools/demo_pack.py` makes the texture pack
+shown above from the demo's own textures at 8 times their size (its header gives the steps).
 
 | Test | Covers |
 |---|---|
