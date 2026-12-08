@@ -18,17 +18,20 @@ extern "C" {
 
 /* The backend. A host calls bpr_backend.init(480, 272) and, if it returns 0,
  * psp_render_use(&bpr_backend). init fails, and the host keeps the software
- * backend, when no GPU takes DXIL or SPIR-V.
+ * backend, when no GPU takes DXIL or SPIR-V; where a Direct3D 12 device can't be
+ * made, it takes Vulkan.
  *
  * The GPU draws every primitive into a render target per VRAM framebuffer,
  * and the SDL3 window (bpr/platform.h) shows that. Guest VRAM gets the GPU's
  * picture (at 1x) when something reads a framebuffer (psp_render_vram_access
  * with write 0: the CPU through psp_read, a block transfer, a host screenshot;
  * reported before it happens), within the box the GPU drew into since, and what
- * the CPU writes there goes back to the GPU. Depth is not copied back. BPR_SOFTWARE=1 has
+ * the CPU writes there goes back to the GPU. Depth goes to VRAM the same way. A
+ * texture over pictures or depth the GPU drew is built from a copy of VRAM on
+ * the GPU where it can be, with no read-back. BPR_SOFTWARE=1 has
  * psprecomp's software rasterizer draw every primitive into VRAM as well, so
  * VRAM stays exact; it also starts at the first primitive the GPU path leaves
- * to it. BPR_CHECK=1 turns it on and compares the two pictures every frame,
+ * to it. BPR_CHECK=1 turns it on (0 or empty: off) and compares the two pictures every frame,
  * logging the difference; BPR_CHECK_DIR=<folder> saves the
  * first 20 frames that differ by at least BPR_CHECK_MIN (mean absolute
  * difference, default 1) from frame BPR_CHECK_FROM on, as PPM pairs. */
@@ -79,7 +82,8 @@ typedef int (*bpr_camera_move)(const void *state, float t, float from[12], float
 /* Before init: the host's camera hook, for bpr_backend_smooth. */
 void bpr_backend_camera(bpr_camera_capture capture, bpr_camera_move move);
 
-/* Prints to stderr what the backend could not draw exactly. */
+/* Prints to stderr what the backend could not draw exactly, what it copied back
+ * to VRAM or took on the GPU instead, and the time spent waiting on read-backs. */
 void bpr_backend_report(void);
 
 #ifdef __cplusplus

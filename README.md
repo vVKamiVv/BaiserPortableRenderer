@@ -13,10 +13,28 @@ without the PSP's dithering (`bpr_backend_options`), and draw frames in between 
 (`bpr_backend_smooth`): in Persona's dungeon a frame drawn again matches the game's exactly, and
 one moved on by the camera hook differs from the game's next by a mean of 0.1 to 0.8.
 
-It has also been checked frame by frame against the software rasterizer in other games'
-recomps: Kingdom Hearts Birth by Sleep, Monster Hunter Freedom Unite, Valkyria Chronicles II
-and Valkyria Chronicles 3, through their 3D scenes. Every checked frame matched (runs of about
-5,000 to 22,000 frames each).
+## Tested with other games
+
+The aim is a renderer any PSP recomp can use, with the GE covered rather than any one game's
+needs. Beyond Persona, it has been run in other games' recomps, each through a small adapter
+kept outside this repository, with `BPR_CHECK` comparing every frame with the software
+rasterizer's:
+
+| Game | Recomp | Checked |
+|---|---|---|
+| Kingdom Hearts Birth by Sleep | [kh-bbs-recomp](https://github.com/dguillot-gh/kh-bbs-recomp) | 3D scenes: every frame matched |
+| Monster Hunter Freedom Unite | [FreedomUniteRecomp](https://github.com/PateeerQ/FreedomUniteRecomp) | 3D scenes: every frame matched |
+| Valkyria Chronicles II | [gallian-chronicles](https://github.com/amritadyne/gallian-chronicles) | into a battle: every frame matched |
+| Valkyria Chronicles 3 | [gallian-chronicles](https://github.com/amritadyne/gallian-chronicles) | 3D scenes: every frame matched |
+
+Runs went from about 5,000 to 22,000 frames each. What they found was fixed in the renderer, for
+every game: the Vulkan fallback when a Direct3D 12 device can't be made, pictures and depth over
+the same bytes copied back in draw order, a target's new layout handled on the GPU when its old
+one ran past VRAM's end, and depth under a texture packed on the GPU. In Valkyria Chronicles II's
+battles the GPU path now waits on no read-backs (the worst frame took 12 ms).
+
+**Next:** [Phantasy Star Portable 2 Infinity's recomp](https://github.com/zmbkilla/PSP2I_Recomp),
+built on psprecomp with Direct3D 11 and OpenGL renderers of its own, is the next game to be tested.
 
 ## How it fits
 
@@ -31,6 +49,8 @@ geometry, and hands each assembled primitive to a *backend* (`psprecomp/render.h
 | GPU backend, window, input, audio, presenter (SDL3) | this repository (`baiser`) |
 
 A host calls `bpr_backend.init(480, 272)` and, if it succeeds, `psp_render_use(&bpr_backend)`.
+Where a Direct3D 12 device can't be made (as beside a host's own Vulkan device on the same GPU),
+`init` takes Vulkan.
 The backend draws every primitive on the GPU into a render target per VRAM framebuffer, up to
 512 x 1024 pixels as the software draws: the GE draws wherever its scissor reaches, not only the
 480 x 272 a screen shows (a 512-wide target, a 512 x 512 texture drawn into). A target covers the
@@ -55,12 +75,13 @@ A multisampled depth buffer can't be read back, so with MSAA every pass also wri
 the software's at each pixel's centre into a colour target beside the picture, and that is
 resolved and read instead (at an edge, its samples' mean). `BPR_LOW_POWER=1` takes the
 low-power GPU where there are two (headless and in the window), to test on another vendor's. `BPR_SOFTWARE=1` has psprecomp's software rasterizer draw every primitive into VRAM as
-well, so VRAM stays exact, at the cost of drawing everything twice; `BPR_CHECK=1` does that and
-checks every GPU frame against the software one over all the target covers (its stride by
+well, so VRAM stays exact, at the cost of drawing everything twice; `BPR_CHECK=1` does that (0 or empty
+leaves it off) and checks every GPU frame against the software one over all the target covers (its stride by
 the rows drawn), logging the difference, and compares each picture and depth buffer copied back
 with VRAM, the software's, instead of writing it, as well as each picture taken into the GPU's copy
-of VRAM (counted in `bpr_backend_report`, with the time spent waiting on read-backs, the check's
-own included); `BPR_CHECK_DIR`
+of VRAM (counted in `bpr_backend_report`, with the pictures, new layouts and depth buffers taken
+on the GPU instead and the time spent waiting on read-backs: depth's share and the worst frame's,
+the check's own included); `BPR_CHECK_DIR`
 saves frames that differ (`bpr/bpr.h`).
 
 The GPU side follows the software rasterizer's rules rather than the GPU's own: the GE's 7/16
@@ -273,9 +294,10 @@ hashes, keys, `textures.ini` and `textures.zip` lookups, levels, `[games]`, DDS 
 again through other matrices, pairing primitives across frames) and, with SDL3, `test_platform`
 (letterbox maths and stick mapping; it opens no window).
 
-The compiled shaders are checked in (`src/shaders/`). After changing `shaders/ge.hlsl`,
-regenerate them with `python tools/shaders.py dxil` (DXC from the Windows SDK) and
-`python tools/shaders.py spirv` (glslangValidator); `--dxc` and `--glslang` give a tool's path.
+The compiled shaders are checked in (`src/shaders/`). After changing `shaders/ge.hlsl` or
+`shaders/texels.hlsl`, regenerate them with `python tools/shaders.py dxil` (DXC from the Windows
+SDK) and `python tools/shaders.py spirv` (glslangValidator, which newer glslang releases ship as
+`glslang`); `--dxc` and `--glslang` give a tool's path.
 
 CI (`.github/workflows/ci.yml`) builds and runs the tests on Windows and Ubuntu runners. A macOS
 runner passed once (commit dd253e0) and is left out for now.
