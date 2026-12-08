@@ -21,7 +21,8 @@ TEXELS = os.path.join(ROOT, "shaders", "texels.hlsl")
 OUT = os.path.join(ROOT, "src", "shaders")
 STAGES = [("vs", "vs_main", "vs_6_0", "vert", GE), ("ps", "ps_main", "ps_6_0", "frag", GE),
           ("pz", "ps_depth", "ps_6_0", "frag", GE), ("pm", "ps_msaa", "ps_6_0", "frag", GE),
-          ("ck", "cs_pack", "cs_6_0", "comp", TEXELS), ("cd", "cs_decode", "cs_6_0", "comp", TEXELS)]
+          ("ck", "cs_pack", "cs_6_0", "comp", TEXELS), ("cd", "cs_decode", "cs_6_0", "comp", TEXELS),
+          ("cz", "cs_zpack", "cs_6_0", "comp", TEXELS)]
 
 
 def find(tool, given):

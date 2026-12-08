@@ -1,6 +1,7 @@
 // A texture over framebuffers the GPU drew, built on the GPU as a copy-back to VRAM and
 // psp_tex_fetch would build it (backend.c, gpu_texels), with no read-back: guest VRAM's bytes
-// over the texture's span are uploaded to S, cs_pack writes each such target's picture over
+// over the texture's span are uploaded to S, cs_zpack writes the depth the GPU drew there
+// (older than the pictures) as zsync would, cs_pack writes each such target's picture over
 // them as VRAM stores it (its format and stride: a 1x pixel, with a scale its scale x scale
 // block's mean, rounded, as vram_sync takes it), and cs_decode reads the texels from those
 // bytes in the texture's own format -- which may differ from the target's, as when a game reads
@@ -43,6 +44,28 @@ void cs_pack(uint3 id : SV_DispatchThreadID) {
     if (per == 1) { S.Store((uint)at, stored(x, y, fmt, sc)); return; }
     const uint old = S.Load((uint)at);
     const uint lo = in0 ? stored(x, y, fmt, sc) : old & 0xFFFF, hi = in1 ? stored(x + 1, y, fmt, sc) : old >> 16;
+    S.Store((uint)at, lo | hi << 16);
+}
+
+// cs_zpack, a thread a 32-bit word (two depths) of a depth buffer's rows r.y..r.w, from P (the
+// depth texture, or its resolved colour copy with MSAA): c.x its first byte in S, c.y its width,
+// c.z the scale, c.w S's bytes. Each depth as zsync stores it: the sample at x * sc + k,
+// y * sc + k (k = sc * 7 / 16), in 16 bits; only r's columns are written.
+uint zstored(uint x, uint y, uint sc) {
+    const uint k = sc * 7 / 16;
+    return (uint)(saturate(P.Load(int3(x * sc + k, y * sc + k, 0)).r) * 65535.0 + 0.5);
+}
+
+[numthreads(64, 1, 1)]
+void cs_zpack(uint3 id : SV_DispatchThreadID) {
+    const uint zbw = (uint)c.y, sc = (uint)c.z, wpr = zbw / 2;
+    const uint y = (uint)r.y + id.x / wpr, x = id.x % wpr * 2;
+    const bool in0 = x >= (uint)r.x && x < (uint)r.z, in1 = x + 1 >= (uint)r.x && x + 1 < (uint)r.z;
+    if (y >= (uint)r.w || !(in0 || in1)) return;
+    const int at = c.x + (int)((y * zbw + x) * 2);
+    if (at < 0 || at + 4 > c.w) return;
+    const uint old = S.Load((uint)at);
+    const uint lo = in0 ? zstored(x, y, sc) : old & 0xFFFF, hi = in1 ? zstored(x + 1, y, sc) : old >> 16;
     S.Store((uint)at, lo | hi << 16);
 }
 
