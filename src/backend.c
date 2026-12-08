@@ -1096,8 +1096,10 @@ static int gpu_texels(texent *e, const psp_draw_state *st, uint64_t key) {
 static int gpu_relayout(target *t, int fmt, uint32_t stride) {
     if (!stride || stride % 2 || stride > TW || t->h <= 0 || t->addr % 4) return 0;
     const uint32_t ob = t->stride * (t->fmt == 3 ? 4u : 2u), nb = stride * (fmt == 3 ? 4u : 2u);
-    const uint32_t lo = t->addr, hi = lo + (ob > nb ? ob : nb) * (uint32_t)t->h;
-    if (!g_pack || !g_decode || lo - 0x04000000u >= 0x00200000u || hi > 0x04200000u) return 0;
+    const uint32_t lo = t->addr, hi = SDL_min(lo + (ob > nb ? ob : nb) * (uint32_t)t->h, 0x04200000u);
+    if (!g_pack || !g_decode || lo - 0x04000000u >= 0x00200000u) return 0;
+    const int rows = SDL_min(t->h, (int)((hi - lo) / nb));   /* rows past VRAM's end: not there to decode */
+    if (rows <= 0) return 0;
     if (t->dirty) snapshot(t, zbuf_for(0));
     const int z = zbuf_for(0);
     if (t->dirty || z < 0 || (!t->stale && !vm_newer(lo, hi))) return 0;
@@ -1107,15 +1109,15 @@ static int gpu_relayout(target *t, int fmt, uint32_t stride) {
     if (!cmd) return 0;
     t->snap = renew(t->snap, TW * DRAW_ROWS * 4);
     const SDL_GPUStorageBufferReadWriteBinding bb[2] = { { .buffer = g_vm }, { .buffer = t->snap, .cycle = !g_smooth } };
-    const int32_t u[8] = { (int32_t)(lo - 0x04000000u), (int32_t)stride | fmt << 16, TW | t->h << 16, (int32_t)stride };
-    texels_pass(cmd, g_decode, u, bb, 2, NULL, TW / 8, ((uint32_t)t->h + 7) / 8);
+    const int32_t u[8] = { (int32_t)(lo - 0x04000000u), (int32_t)stride | fmt << 16, TW | rows << 16, (int32_t)stride };
+    texels_pass(cmd, g_decode, u, bb, 2, NULL, TW / 8, ((uint32_t)rows + 7) / 8);
     SDL_SubmitGPUCommandBuffer(cmd);
     t->stride = stride;
     t->fmt = fmt;
     t->wx0 = t->wy0 = t->wx1 = t->wy1 = 0;
     t->gen++;
     zfit(&g_z[z], t);
-    snap_draw(t, z, 0, 0, TW, t->h);
+    snap_draw(t, z, 0, 0, TW, rows);
     g_relaid++;
     return 1;
 }
@@ -2654,7 +2656,8 @@ static int bpr_init(int width, int height) {
     g_b.d = malloc(MAX_DRAWS * sizeof(draw_rec));
     g_mu = SDL_CreateMutex();
     g_pipe_mu = SDL_CreateMutex();
-    g_redraw_check = SDL_getenv("BPR_REDRAW_CHECK") != NULL;
+    const char *rc = SDL_getenv("BPR_REDRAW_CHECK");
+    g_redraw_check = rc && rc[0] && SDL_strcmp(rc, "0") != 0;
     if (g_redraw_check) g_smooth = 1;
     if (g_smooth) {
         g_rb.vbuf = SDL_CreateGPUBuffer(g_dev, &vb);
@@ -2722,7 +2725,8 @@ static int bpr_init(int width, int height) {
             SDL_Log("bpr: texture pack %s not used: %s", g_pack_dir, err);
         SDL_free(files);
     }
-    g_check = SDL_getenv("BPR_CHECK") != NULL;
+    const char *chk = SDL_getenv("BPR_CHECK");
+    g_check = chk && chk[0] && SDL_strcmp(chk, "0") != 0;   /* BPR_CHECK=0 is off */
     const char *sw = SDL_getenv("BPR_SOFTWARE");
     g_sw = g_check || (sw && sw[0] == '1');
     SDL_Log("bpr: GPU backend on %s (%s), %dx, MSAA %dx%s%s%s", SDL_GetGPUDeviceDriver(g_dev),

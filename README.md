@@ -13,6 +13,11 @@ without the PSP's dithering (`bpr_backend_options`), and draw frames in between 
 (`bpr_backend_smooth`): in Persona's dungeon a frame drawn again matches the game's exactly, and
 one moved on by the camera hook differs from the game's next by a mean of 0.1 to 0.8.
 
+It has also been checked frame by frame against the software rasterizer in other games'
+recomps: Kingdom Hearts Birth by Sleep, Monster Hunter Freedom Unite, Valkyria Chronicles II
+and Valkyria Chronicles 3, through their 3D scenes. Every checked frame matched (runs of about
+5,000 to 22,000 frames each).
+
 ## How it fits
 
 psprecomp walks a game's display lists, tracks the GE's state, transforms and clips the
