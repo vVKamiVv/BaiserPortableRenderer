@@ -45,8 +45,8 @@ with `psp_render_vram_access`, before they happen). Only the box the GPU drew in
 written, so VRAM elsewhere keeps what the CPU put there. What the CPU writes goes back to the GPU,
 one box at a time; a write that covers part of a pixel, or rows begun or ended part way, first
 gets the GPU's picture into VRAM, and so does a change of a framebuffer's stride or format. Depth
-goes back the same way: a read of a depth buffer (the CPU, a block transfer, a texture, as a game
-reads its depth through VRAM's mirror at 0x04600000) first gets the GPU's depth into VRAM, in the
+goes back the same way: a read of a depth buffer (the CPU, a block transfer, a texture decoded on
+the CPU, as a game reads its depth through VRAM's mirror at 0x04600000) first gets the GPU's depth into VRAM, in the
 box the GPU wrote since, and so does a CPU write there before VRAM's depth replaces the GPU's
 (compared under `BPR_CHECK`, as pictures are). A host whose CPU writes VRAM untrapped can find
 them by comparing VRAM with a copy, put the old bytes back, report the write, then apply the
@@ -91,7 +91,9 @@ pictures as 32-bit texels) or the target's new layout are decoded from there, an
 it went into go to guest VRAM only before something on the CPU side reads or writes there (a
 reported access, a snapshot, a texture decoded on the CPU, the software drawing), so what lands in
 VRAM is in the copy-backs' order. Swizzled, indexed and mip-mapped textures over such pictures are
-still read back. Where a picture and a depth buffer share bytes, the one drawn last ends on top.
+still read back. Depth the GPU drew under such a texture is packed into the copy as well, before
+the pictures drawn after it, where the GPU can sample its depth buffers (elsewhere it is read
+back). Where a picture and a depth buffer share bytes, the one drawn last ends on top.
 When the cache is half full, the textures not drawn
 in the last 60 frames are let go (all of them, if that frees too little). The game's mip levels are drawn on the GPU, each at its own size
 and a CLUT4 texture's levels with a palette each; the level, and the 1/16 step toward the next,
