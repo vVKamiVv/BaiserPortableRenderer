@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.20)
-project(BaiserPortableRenderer VERSION 0.0.0 LANGUAGES C CXX)
+project(BaiserPortableRenderer VERSION 0.1.0 LANGUAGES C CXX)
 
 set(CMAKE_C_STANDARD 11)
 set(CMAKE_C_STANDARD_REQUIRED ON)
@@ -13,6 +13,13 @@ set(BPR_PSPRECOMP_DIR "${CMAKE_CURRENT_SOURCE_DIR}/external/psprecomp" CACHE PAT
 if(NOT EXISTS "${BPR_PSPRECOMP_DIR}/include/psprecomp/render.h")
     message(FATAL_ERROR "psprecomp/render.h not found under ${BPR_PSPRECOMP_DIR}. "
                         "Run `git submodule update --init`, or set BPR_PSPRECOMP_DIR.")
+endif()
+
+# The GPU's frames match psprecomp's software rasterizer to the bit, so the CPU side has to round
+# every multiply and add on its own: GCC and Clang fuse a * b + c into one FMA where the CPU has
+# it (ARM64, as on Apple silicon), which moves the software's results. MSVC doesn't fuse.
+if(NOT MSVC)
+    add_compile_options(-ffp-contract=off)
 endif()
 
 # Texture-pack images, fetched from their official repositories at pinned versions and
@@ -119,5 +126,14 @@ if(BPR_BUILD_TESTS)
         target_include_directories(test_platform PRIVATE include src "${BPR_PSPRECOMP_DIR}/include")
         target_link_libraries(test_platform PRIVATE SDL3::SDL3-static)
         add_test(NAME platform COMMAND test_platform)
+    endif()
+endif()
+
+# A host's own psprecomp, defined before BPR, needs the same.
+if(TARGET psprecomp AND NOT MSVC)
+    get_target_property(_bpr_psp_imported psprecomp IMPORTED)
+    get_target_property(_bpr_psp_alias psprecomp ALIASED_TARGET)
+    if(NOT _bpr_psp_imported AND NOT _bpr_psp_alias)
+        target_compile_options(psprecomp PRIVATE -ffp-contract=off)
     endif()
 endif()

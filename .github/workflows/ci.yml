@@ -34,7 +34,7 @@ jobs:
       - name: Metal (bpr_demo under BPR_CHECK)
         if: runner.os == 'macOS'
         run: |
-          cmake -S . -B build-demo -DCMAKE_BUILD_TYPE=Release -DBPR_BUILD_DEMO=ON -DCMAKE_C_FLAGS=-ffp-contract=off -DCMAKE_CXX_FLAGS=-ffp-contract=off
+          cmake -S . -B build-demo -DCMAKE_BUILD_TYPE=Release -DBPR_BUILD_DEMO=ON
           cmake --build build-demo --config Release --target bpr_demo --parallel
           DEMO=$(find build-demo -name bpr_demo -type f -perm -u+x | head -n 1)
           mkdir -p metal/checked metal/diff metal/scaled
