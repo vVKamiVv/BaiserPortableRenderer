@@ -476,7 +476,8 @@ VSOut exact(VSOut i) {
         const int2 p = int2(i.pos.xy), a = asint(i.e0.xy);
         precise float2 t = float2(p * 16 + 8 - a) / 16.0;
         precise float2 uv = float2(i.e5.y, i.e6.y) * t;
-        i.uv = float2(i.e5.x, i.e6.x) + uv;
+        uv = float2(i.e5.x, i.e6.x) + uv;   // into the precise variable: no fused multiply-add
+        i.uv = uv;
         g_exact_uv = true;
         return i;
     }
@@ -504,9 +505,11 @@ VSOut exact(VSOut i) {
     }
     precise float zf = i.e3.x * la + i.e3.y * lb;
     zf = zf + i.e3.z * lc;
-    i.z = zf < 0.0 ? 0.0 : (zf > 65535.0 ? 65535.0 : (float)(int)(zf + 0.5));
+    precise float zr = zf + 0.5;
+    i.z = zf < 0.0 ? 0.0 : (zf > 65535.0 ? 65535.0 : (float)(int)zr);
     precise float fog = i.e4.x * la + i.e4.y * lb;
-    i.fog = fog + i.e4.z * lc;
+    fog = fog + i.e4.z * lc;            // into the precise variable: no fused multiply-add
+    i.fog = fog;
     precise float2 num = float2(i.e5.x, i.e6.x) * la + float2(i.e5.y, i.e6.y) * lb;
     num = num + float2(i.e5.z, i.e6.z) * lc;
     const float qa = asfloat(i.e2.w), qb = i.e6.w, qc = i.e7.w;     // texture projection
@@ -521,7 +524,8 @@ VSOut exact(VSOut i) {
         i.uv = float2(div_rn(n.x, d), div_rn(n.y, d));
         g_exact_uv = true;
         precise float w = i.e3.w * la + i.e4.w * lb;
-        i.sw = w + i.e5.w * lc;
+        w = w + i.e5.w * lc;
+        i.sw = w;
     } else if (i.e1.w & 8u) {
         precise float d = qa * la + qb * lb;
         d = d + qc * lc;
