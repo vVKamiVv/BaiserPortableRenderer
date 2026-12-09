@@ -97,6 +97,7 @@ typedef struct { uint32_t key; SDL_GPUGraphicsPipeline *p; } pipe;
 typedef struct {
     uint64_t key, hash;
     uint32_t checked;
+    uint64_t at;                    /* g_seq when checked: a target or depth drawn over it since is newer */
     uint32_t lo, hi;                /* the guest bytes its levels span, for tex_written */
     uint64_t src;                   /* built on the GPU (gpu_texels): what it was built from; 0: decoded */
     SDL_GPUBuffer *own, *buf;
@@ -851,6 +852,7 @@ static void zsync(zbuf *zb);
 static void resolve(target *t);
 static void vram_read(uint32_t addr, uint32_t size);
 static void sync_older(uint32_t addr, uint32_t size, uint64_t before);
+static void bpr_vram_access(uint32_t addr, uint32_t size, int write);
 static int newer_over(uint32_t a, uint64_t seq);
 static uint32_t vram_addr(uint32_t a);
 
@@ -1191,6 +1193,24 @@ static int gpu_relayout(target *t, int fmt, uint32_t stride) {
     return 1;
 }
 
+/* A target or depth buffer over lo..hi was drawn in or after draw `at` (the software draws a
+ * primitive after its texture is checked): a texture checked then is out of date even where no
+ * copy-back called tex_written (the software keeping VRAM exact). */
+static int drawn_since(uint32_t lo, uint32_t hi, uint64_t at) {
+    const uint32_t size = hi - lo;
+    lo = vram_addr(lo);
+    hi = lo + size;
+    for (int i = 0; i < g_nt; i++) {
+        const uint32_t a = vram_addr(g_t[i].addr), len = g_t[i].stride * (uint32_t)g_t[i].h * (g_t[i].fmt == 3 ? 4u : 2u);
+        if (g_t[i].seq >= at && lo < a + len && hi > a) return 1;
+    }
+    for (int i = 0; i < g_nz; i++) {
+        const uint32_t a = vram_addr(g_z[i].addr), len = g_z[i].zbw * (uint32_t)g_z[i].h * 2;
+        if (g_z[i].addr && g_z[i].seq >= at && lo < a + len && hi > a) return 1;
+    }
+    return 0;
+}
+
 static const texent *texture(const psp_draw_state *st, int max_v) {
     if (st->tex_fmt > PSP_TPSM_DXT5 || st->tex_w <= 0 || st->tex_h <= 0 || st->tex_bw <= 0 ||
         st->tex_w > 1024 || st->tex_h > 1024) return NULL;
@@ -1231,7 +1251,7 @@ static const texent *texture(const psp_draw_state *st, int max_v) {
     uint32_t lo, hi;
     tex_span(st, levels, &lo, &hi);
     vram_read(lo, hi - lo);             /* a texture over a framebuffer the GPU drew: its picture in VRAM first */
-    if (e->buf && e->checked == g_frame) return e;
+    if (e->buf && e->checked == g_frame && !drawn_since(lo, hi, e->at)) return e;
     e->src = 0;
     const uint32_t n = tex_bytes(st);
     const uint8_t *src = psp_mem_ptr(st->tex_addr, n);
@@ -1244,7 +1264,7 @@ static const texent *texture(const psp_draw_state *st, int max_v) {
         const uint8_t *ls = psp_mem_ptr(lv.tex_addr, ln);
         h = hash_bytes(h, ls ? ls : (const uint8_t *)"", ls ? ln : 0);
     }
-    if (e->buf && e->hash == h) { e->checked = g_frame; return e; }
+    if (e->buf && e->hash == h) { e->checked = g_frame; e->at = g_seq; return e; }
     e->filter = e->nlev = 0;
     e->w = st->tex_w;
     e->h = st->tex_h;
@@ -1265,6 +1285,7 @@ static const texent *texture(const psp_draw_state *st, int max_v) {
             e->key = key;
             e->hash = h;
             e->checked = g_frame;
+            e->at = g_seq;
             e->buf = im->buf;
             e->w = im->w;
             e->h = im->h;
@@ -1300,6 +1321,7 @@ static const texent *texture(const psp_draw_state *st, int max_v) {
     if (keyed && g_dump_dir && !(files && !*files[0])) dump(st, ck, ph, px, rw, rh);
     e->hash = h;                        /* only now: a failed decode is tried again */
     e->checked = g_frame;
+    e->at = g_seq;
     queue_upload(px, size, e->own);
     return e;
 }
@@ -2832,8 +2854,14 @@ static int bpr_init(int width, int height) {
 
 static void bpr_shutdown(void) { psp_render_software.shutdown(); }
 
+static uint32_t g_sw_addr, g_sw_stride;     /* the software's target, which may have no GPU one */
+static int g_sw_fmt;
+
 static void bpr_set_target(uint32_t addr, uint32_t stride, int fmt) {
     psp_render_software.set_target(addr, stride, fmt);
+    g_sw_addr = addr;
+    g_sw_stride = stride;
+    g_sw_fmt = fmt;
     g_cur = -1;
     if (!addr || !stride || stride > TW) return;
     int i = find_target(addr);
@@ -2868,18 +2896,55 @@ static void bpr_set_target(uint32_t addr, uint32_t stride, int fmt) {
     g_cur = i;
 }
 
+/* The rows the software can draw a primitive into: its vertices' (a row wider; the scissor's
+ * when one is behind the eye), within the scissor and the software's 480 x 272. */
+static void sw_rows(const psp_vertex *v, int count, const psp_draw_state *st, int *y0, int *y1) {
+    int a = st->sc_y1 + 1, b = st->sc_y0 - 1;
+    for (int i = 0; i < count; i++) {
+        if (v[i].behind) { a = st->sc_y0; b = st->sc_y1; break; }
+        a = SDL_min(a, (v[i].y >> 4) - 1);
+        b = SDL_max(b, (v[i].y >> 4) + 1);
+    }
+    *y0 = SDL_max(a, SDL_max(st->sc_y0, 0));
+    *y1 = SDL_min(b, SDL_min(st->sc_y1, 271));
+}
+
+/* Rows y0..y1 of a buffer at addr, `stride` pixels of b bytes, which the software alone draws
+ * (up to column xe - 1 of the last, which a stride under 480 wraps past): reported as a host's
+ * write, so GPU pictures and depth over them take VRAM's before their next draw. */
+static void sw_writes(uint32_t addr, uint32_t stride, uint32_t b, int y0, int y1, int xe) {
+    addr = vram_addr(addr);
+    if (!stride || addr - 0x04000000u >= 0x00200000u || y0 < 0 || y1 < y0 || xe <= 0) return;
+    const uint32_t lo = addr + (uint32_t)y0 * stride * b;
+    const uint32_t hi = SDL_min(addr + ((uint32_t)y1 * stride + (uint32_t)xe) * b, 0x04200000u);
+    if (lo < hi) bpr_vram_access(lo, hi - lo, 1);
+}
+
 static void bpr_draw(int prim, const psp_vertex *v, int count, const psp_draw_state *st) {
     gpu_draw(prim, v, count, st);       /* first: it may snapshot VRAM as it was before this primitive */
     if (g_sw || g_cur < 0 || g_one) {   /* < 0: no GPU target, VRAM is shown */
-        if (g_cur < 0 || g_one) vm_flush(0x04000000u, 0x00200000u);    /* the software draws over VRAM */
+        if (g_cur < 0 || g_one) {
+            /* The software draws over VRAM: what it reads there (its target, depth, a texture over
+             * another picture) gets the GPU's first, in draw order. */
+            vm_flush(0x04000000u, 0x00200000u);
+            vram_read(0x04000000u, 0x00200000u);
+        }
+        if (g_cur < 0) {                /* what it writes, as a host's write (software_one does g_one's) */
+            int y0, y1;
+            const int xe = SDL_min(st->sc_x1, 479) + 1;
+            sw_rows(v, count, st, &y0, &y1);
+            sw_writes(g_sw_addr, g_sw_stride, g_sw_fmt == 3 ? 4u : 2u, y0, y1, xe);
+            if (st->zaddr && st->zbw > 0 && (st->clear ? st->clear_depth : st->ztest && st->zwrite))
+                sw_writes(st->zaddr, (uint32_t)st->zbw, 2u, y0, y1, xe);
+            g_rec.ok = 0;               /* not kept: a redraw would leave this primitive out */
+        }
         /* The GE's drawing, not the CPU's (psprecomp's run_list is quiet too; a host may call draw
          * itself): its pixel reads and writes, reported as the host's, would copy the GPU's picture
          * and depth back mid-primitive. */
         psp_mem_vram_quiet(+1);
         psp_render_software.draw(prim, v, count, st);
         psp_mem_vram_quiet(-1);
-        if (g_cur < 0) tex_written(0x04000000u, 0x00200000u);
-        else if (g_one) tex_written(g_t[g_cur].addr, g_t[g_cur].stride * (uint32_t)g_t[g_cur].h * (g_t[g_cur].fmt == 3 ? 4u : 2u));
+        if (g_cur < 0 || g_one) tex_written(0x04000000u, 0x00200000u);   /* its colour and depth */
     }
     g_one = 0;
 }
@@ -3151,7 +3216,7 @@ static void software_one(const psp_vertex *v, int count, const psp_draw_state *s
     const int z = st->zaddr && st->zbw > 0 ? zbuf_for(st->zaddr) : -1;
     if (z >= 0) {
         if (!g_sw || g_check) zsync(&g_z[z]);
-        if ((st->clear ? st->clear_depth : st->zwrite) && (g_sw || st->clear || !g_z[z].stale)) {
+        if ((st->clear ? st->clear_depth : st->ztest && st->zwrite) && (g_sw || st->clear || !g_z[z].stale)) {
             g_z[z].dirty = 1;
             g_z[z].zbw = (uint32_t)st->zbw;
         }

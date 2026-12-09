@@ -387,11 +387,12 @@ fetches. `-DBPR_SDL3=OFF` builds `baiser_prims` alone.
 ```
 cmake -S BaiserPortableRenderer -B build-demo -DBPR_BUILD_DEMO=ON
 cmake --build build-demo --config Release --target bpr_demo
-bpr_demo <folder> [--frames N] [--scale N] [--msaa N] [--full] [--pack DIR] [--dump DIR]
+bpr_demo <folder> [--frames N] [--scale N] [--msaa N] [--full] [--paths] [--pack DIR] [--dump DIR]
 ```
 
 The folder must exist. Each frame is saved as `gNNNN.ppm`; with `BPR_CHECK=1`, the software
-rasterizer's is saved beside it as `sNNNN.ppm`. `tools/demo_pack.py` makes the texture pack
+rasterizer's is saved beside it as `sNNNN.ppm`. `--paths` also draws, each frame, a sprite through a
+1024-wide view of the picture, which has no GPU target, so the software alone draws it. `tools/demo_pack.py` makes the texture pack
 shown above from the demo's own textures at 8 times their size (its header gives the steps).
 
 | Test (target) | Covers |
