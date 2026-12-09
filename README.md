@@ -88,7 +88,8 @@ A host calls `bpr_backend.init(480, 272)` and, if it succeeds, `psp_render_use(&
 `init` fails, and the host keeps the software backend, when no GPU takes DXIL or SPIR-V. The
 window runs on the main thread (`bpr_window_open`, `bpr_window_run`) with the game on a thread of
 its own, and host code that reads or writes VRAM itself reports it with `psp_render_vram_access`.
-The options (resolution, MSAA, texture packs, frames in between) are set before `init`, and
+The options (resolution, MSAA, texture packs, frames in between) are set before `init`
+(anisotropic filtering at any time), and
 `BPR_CHECK=1` compares every frame with the software rasterizer's.
 
 **[docs/usage.md](docs/usage.md)** covers it all in detail: linking with CMake, starting the
@@ -254,12 +255,14 @@ wrote is drawn into the scaled target nearest-neighbour. Above 1x a line is one 
 PSP pixel wide across its minor axis, rather than PSP-sized steps (`bpr_line_smooth`); points
 stay one PSP pixel.
 
-`bpr_backend_anisotropy(samples)` (1 to 16, from any thread at any time) turns on anisotropic filtering. Where a
-linearly filtered texture is seen at a slant, each pixel takes up to that many samples along its
-long run of texels, and the mip level comes from the run's short side, never coarser than the
-one the game's own rule picks. Floors and walls toward the horizon stay sharp instead of
-blurring. Nearest filtering and video frames are left as they are. 1, the default, draws what
-the PSP draws; BPR_CHECK reports the difference otherwise.
+`bpr_backend_anisotropy(samples)` (1 to 16, from any thread at any time, taking effect from the
+next draw) turns on anisotropic filtering. Where a linearly filtered texture is seen at a slant,
+each pixel takes up to that many samples along its long run of texels, and the mip level comes
+from the run's short side (or the run's length over the samples, if that is longer): a texture
+pack's levels use it as it is, and the game's own levels are never coarser than it. Floors and
+walls toward the horizon stay sharp instead of blurring. Nearest filtering and video frames are
+left as they are. 1, the default, draws what the PSP draws; above 1, `BPR_CHECK` logs the
+difference from the software.
 
 ### Texture packs
 
