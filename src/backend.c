@@ -1289,11 +1289,13 @@ static const texent *texture(const psp_draw_state *st, int max_v) {
     uint32_t *px = malloc(size);
     if (!px) return NULL;
     uint32_t *o = px;
+    psp_mem_vram_quiet(+1);             /* the GE's texel reads, not the CPU's: VRAM is current (vram_read above) */
     for (int l = 0; l <= levels; l++) {     /* the levels one after another, as the shader's level_of */
         const psp_draw_state lv = level_state(st, l);
         for (int y = 0; y < lv.tex_h; y++)
             for (int x = 0; x < lv.tex_w; x++) *o++ = psp_tex_fetch(&lv, x, y);
     }
+    psp_mem_vram_quiet(-1);
     e->nlev = levels ? levels + 1 : 0;
     if (keyed && g_dump_dir && !(files && !*files[0])) dump(st, ck, ph, px, rw, rh);
     e->hash = h;                        /* only now: a failed decode is tried again */
@@ -2870,7 +2872,12 @@ static void bpr_draw(int prim, const psp_vertex *v, int count, const psp_draw_st
     gpu_draw(prim, v, count, st);       /* first: it may snapshot VRAM as it was before this primitive */
     if (g_sw || g_cur < 0 || g_one) {   /* < 0: no GPU target, VRAM is shown */
         if (g_cur < 0 || g_one) vm_flush(0x04000000u, 0x00200000u);    /* the software draws over VRAM */
+        /* The GE's drawing, not the CPU's (psprecomp's run_list is quiet too; a host may call draw
+         * itself): its pixel reads and writes, reported as the host's, would copy the GPU's picture
+         * and depth back mid-primitive. */
+        psp_mem_vram_quiet(+1);
         psp_render_software.draw(prim, v, count, st);
+        psp_mem_vram_quiet(-1);
         if (g_cur < 0) tex_written(0x04000000u, 0x00200000u);
         else if (g_one) tex_written(g_t[g_cur].addr, g_t[g_cur].stride * (uint32_t)g_t[g_cur].h * (g_t[g_cur].fmt == 3 ? 4u : 2u));
     }
