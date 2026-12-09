@@ -7,7 +7,7 @@
  * of light under a spinning crystal with a see-through shell, a ring of lit panels turning
  * around it, and glowing particles added on top. The camera circles it once in `frames`.
  *
- *   bpr_demo <out folder> [--frames N] [--scale N] [--msaa N] [--full] [--pack DIR] [--dump DIR]
+ *   bpr_demo <out folder> [--frames N] [--scale N] [--msaa N] [--full] [--paths] [--pack DIR] [--dump DIR]
  *   bpr_demo --textures <folder>
  *
  * Each frame is saved as gNNNN.ppm, as the GPU drew it (480 x 272 times the scale). Under
@@ -225,6 +225,7 @@ static vec3 norm(vec3 a) { return mul(a, 1.0f / sqrtf(dot(a, a))); }
 
 /* The camera: view space is x right, y up, z forward (the clip w). */
 static vec3 g_eye, g_right, g_up, g_fwd;
+static int g_paths;                     /* --paths: also draw through a view with no GPU target */
 static const float FX = 1.30f;                  /* 1 / tan(75 degrees / 2) */
 static psp_xform g_xf;
 
@@ -341,6 +342,17 @@ static void draw_frame(int f, int frames) {
     const psp_vertex sky[4] = { sv(0, 0, 0, 0, 0, SKY_TOP), sv(480, 0, 0, 0, 0, SKY_TOP),
                                 sv(0, hy, 0, 0, 0, HORIZON), sv(480, hy, 0, 0, 0, HORIZON) };
     bpr_backend.draw(PSP_PRIM_TRIANGLE_STRIP, sky, 4, &s);
+    if (g_paths) {  /* a badge through a 1024-wide view of the picture: no GPU target, the software alone draws it */
+        bpr_backend.set_target(FB, 1024, 3);
+        psp_draw_state b = base();
+        b.sc_x1 = 1023;
+        b.sc_y1 = 135;
+        b.zaddr = 0;
+        b.zbw = 0;
+        const psp_vertex bv[2] = { sv(8, 4, 0, 0, 0, 0xFF2040E0), sv(120, 10, 0, 0, 0, 0xFF2040E0) };
+        bpr_backend.draw(PSP_PRIM_SPRITES, bv, 2, &b);
+        bpr_backend.set_target(FB, 512, 3);
+    }
 
     /* The sun: a glow far away, added. */
     psp_draw_state glow = textured(TEX_GLOW, 32);
@@ -474,7 +486,7 @@ static void draw_frame(int f, int frames) {
 int main(int argc, char **argv) {
     if (argc >= 3 && strcmp(argv[1], "--textures") == 0) return write_textures(argv[2]);
     if (argc < 2 || argv[1][0] == '-') {
-        fprintf(stderr, "bpr_demo <out folder> [--frames N] [--scale N] [--msaa N] [--full] [--pack DIR] [--dump DIR]\n"
+        fprintf(stderr, "bpr_demo <out folder> [--frames N] [--scale N] [--msaa N] [--full] [--paths] [--pack DIR] [--dump DIR]\n"
                         "bpr_demo --textures <folder>\n");
         return 2;
     }
@@ -483,6 +495,7 @@ int main(int argc, char **argv) {
     for (int i = 2; i < argc; i++) {
         const char *a = argv[i], *v = i + 1 < argc ? argv[i + 1] : NULL;
         if (strcmp(a, "--full") == 0) { full = 1; continue; }
+        if (strcmp(a, "--paths") == 0) { g_paths = 1; continue; }
         if (!v) { fprintf(stderr, "bpr_demo: %s wants a value\n", a); return 2; }
         if (strcmp(a, "--frames") == 0) frames = atoi(v);
         else if (strcmp(a, "--scale") == 0) scale = atoi(v);
