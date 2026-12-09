@@ -44,7 +44,7 @@ difference, times 32, stays black for the whole turn.
 | The rest of the GE | Stencil, colour test, logic ops, write masks, mip levels, texture projection and environment mapping drawn on the GPU; the few cases it can't draw go through the software, one primitive at a time |
 | Reading the GPU's pictures | Textures over pictures and depth the GPU drew are built on the GPU; copy-backs to guest VRAM only when the CPU side reads |
 | Window, input, audio | SDL3: borderless and exclusive fullscreen, three filters, gamepads, 16-bit stereo audio |
-| Platforms | Direct3D 12, Vulkan and Metal (DXIL, SPIR-V and MSL shaders; on Windows, Direct3D 12 first, then Vulkan when a Direct3D 12 device can't be made; Vulkan on Linux; Metal on macOS). Windows, Linux and macOS (Apple Silicon) build and pass the unit tests in CI; on macOS CI also runs `bpr_demo` on Metal (Apple's paravirtual GPU; no physical Mac has been tested, and compute-shader paths and draws that read their target are not yet exercised on Metal by CI) |
+| Platforms | Direct3D 12, Vulkan and Metal (DXIL, SPIR-V and MSL shaders; on Windows, Direct3D 12 first, then Vulkan when a Direct3D 12 device can't be made; Vulkan on Linux; Metal on macOS). Windows, Linux and macOS (Apple Silicon) build and pass the unit tests in CI; on macOS CI also runs `bpr_demo` on Metal (Apple's paravirtual GPU, with the compute shaders, draws that read their target and depth read-backs; no physical Mac has been tested) |
 
 ## Tested with games
 
@@ -422,7 +422,11 @@ bpr_demo <folder> [--frames N] [--scale N] [--msaa N] [--aniso N] [--full] [--pa
 
 The folder must exist. Each frame is saved as `gNNNN.ppm`; with `BPR_CHECK=1`, the software
 rasterizer's is saved beside it as `sNNNN.ppm`. `--paths` also draws, each frame, a sprite through a
-1024-wide view of the picture, which has no GPU target, so the software alone draws it. `tools/demo_pack.py` makes the texture pack
+1024-wide view of the picture, which has no GPU target, so the software alone draws it, and the
+paths a GPU picture takes back: a picture drawn off screen used as a texture, one texture over
+the frame's last rows, the depth buffer and that picture (built by the compute shaders), an
+absolute-difference blend and an XOR logic op (which read their target), and a read of the depth
+buffer after the frame (copied back). The report at the end counts each. `tools/demo_pack.py` makes the texture pack
 shown above from the demo's own textures at 8 times their size (its header gives the steps).
 
 | Test (target) | Covers |
@@ -442,12 +446,14 @@ with `python tools/shaders.py dxil` (DXC from the Windows SDK), `python tools/sh
 
 CI (`.github/workflows/ci.yml`) builds and runs the unit tests (which open no GPU device) on
 Windows, Ubuntu and macOS (Apple Silicon, `macos-15`) runners. On macOS, CI also runs `bpr_demo`
-on Metal under `BPR_CHECK` (with `BPR_GPU_DEBUG=1`, which turns on SDL's GPU validation, off by
-default): 60 frames, every one equal to the software
-rasterizer's, then 30 frames at 2x with 4x MSAA and 16x anisotropic filtering. The Metal device
-there is a virtual one (Apple's paravirtual GPU); no physical Mac has been tested, and
-compute-shader paths (textures over GPU pictures, depth packing) and draws that read their target
-are not yet exercised on Metal by CI. On Linux, SDL3 needs the X11, Wayland and audio dev
+with `--paths` on Metal (with `BPR_GPU_DEBUG=1`, which turns on SDL's GPU validation, off by
+default): 60 frames under `BPR_CHECK`, every one equal to the software rasterizer's, then 30
+frames at 2x with 4x MSAA and 16x anisotropic filtering, not compared with the software. Both
+runs fail unless the report shows the GPU-side `--paths` draws ran on the GPU (nothing else left
+to the software, runs that read their target, textures and depth taken from the GPU, depth
+copied back each frame); the first also fails on a picture or depth copied back unlike the
+software's. The
+Metal device there is a virtual one (Apple's paravirtual GPU); no physical Mac has been tested. On Linux, SDL3 needs the X11, Wayland and audio dev
 packages listed there.
 
 ## Licence
