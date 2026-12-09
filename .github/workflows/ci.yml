@@ -38,8 +38,7 @@ jobs:
           BPR_GPU_DEBUG: '1'
         run: |
           set -euo pipefail
-          cmake --build build --config Release --target bpr_demo --parallel
-          DEMO=$(find build -name bpr_demo -type f -perm -u+x | head -n 1)
+          DEMO=build/bpr_demo
           mkdir -p metal/checked metal/diff metal/scaled
           BPR_CHECK=1 BPR_CHECK_DIR=metal/diff "$DEMO" metal/checked --frames 60 2>&1 | tee metal/checked.log
           grep -q 'GPU backend on metal' metal/checked.log
