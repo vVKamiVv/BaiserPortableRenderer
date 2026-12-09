@@ -1,0 +1,70 @@
+# Changelog
+
+BaiserPortableRenderer follows [semantic versioning](https://semver.org/) with `include/bpr/bpr.h`
+and `include/bpr/platform.h` as the contract. Before 1.0, a minor version may also change the API.
+
+## 0.1.0 (2026-12-09)
+
+The first release.
+
+### The GPU backend (`bpr_backend`)
+- Draws the GE's primitives on Direct3D 12, Vulkan or Metal through SDL_GPU (DXIL, SPIR-V and MSL
+  shaders, kept in the repository; `init` uses the first of DXIL, SPIR-V and MSL the device
+  takes): texture functions, blending, alpha test, fog, dithering, depth, culling, CLUT textures, a
+  texture cache, and VRAM framebuffers as render targets.
+- The rest of the GE: stencil, colour test, logic ops, write masks, mip levels (slope mode too),
+  texture projection and environment mapping on the GPU; the few cases the GPU can't draw go
+  through psprecomp's software rasterizer, one primitive at a time.
+- Textures over pictures and depth the GPU drew are built on the GPU where they can be
+  (direct-colour, unswizzled, single-level textures; depth when it can be sampled); pictures and
+  depth go back to guest VRAM when the CPU side or the software needs them, in draw order where
+  they overlap.
+- `BPR_CHECK=1` compares every frame with psprecomp's software rasterizer. At the PSP's size,
+  without MSAA, full colour, anisotropic filtering above 1 or a texture pack, the GPU's frames
+  equal the software's pixel for pixel in the demo and in the checked scenes.
+- `BPR_GPU_DEBUG=1` turns on SDL's GPU validation (on macOS, Apple's Metal validation layer); off
+  by default.
+
+### Beyond the PSP
+- `bpr_backend_options`: up to 8 times the PSP's resolution, 2 to 8 MSAA samples, full colour (no
+  dithering or 16-bit rounding).
+- `bpr_backend_anisotropy`: anisotropic filtering, up to 16 samples, settable at any time.
+- Texture packs in PPSSPP's format (`bpr_backend_textures`, `bpr_backend_texture_packs`,
+  `bpr_backend_game`): PNG, DDS, KTX2 and ZIM images, hash ranges, mip levels, per-game files;
+  new textures can be dumped under the names a pack gives them.
+- `bpr_backend_smooth` (opt-in): frames in between the game's, interpolated or moved on by a host's
+  camera hook (`bpr_backend_camera`).
+- `bpr_backend_screenshot`: the frame shown, as the GPU drew it.
+
+### Window, input and audio (`baiser`, SDL3)
+- Borderless and exclusive fullscreen, three filters, gamepads, 16-bit stereo audio.
+
+### For ports
+- psprecomp comes in as a submodule (`external/psprecomp`) at the interface BPR needs; set
+  `BPR_PSPRECOMP_DIR` to build against another checkout.
+- Needs CMake 3.20, a C11 compiler and a C++17 compiler. The first configure fetches SDL3
+  (`release-3.4.22`), miniz, bcdec and Basis Universal.
+- On GCC and Clang (`clang-cl` too), BPR's targets and `psprecomp` are built with
+  `-ffp-contract=off` (a host's own `psprecomp` target gets the same once the whole project is
+  configured), because the GPU matches the software rasterizer to the bit and fused multiply-adds
+  (as on ARM64) shift the software's results; a host building `psprecomp` outside CMake needs the
+  same flag.
+- Platforms: Direct3D 12, then Vulkan when a Direct3D 12 device can't be made, on Windows; Vulkan on
+  Linux; Metal on macOS.
+
+### Tools
+- `bpr_demo`: an original scene drawn the way a recomp draws, at any scale, MSAA, anisotropic
+  filtering or texture pack, checked against the software rasterizer.
+- `tools/shaders.py` regenerates the DXIL, SPIR-V and MSL shaders (`ge_dxil.h`, `ge_spirv.h`,
+  `ge_msl.h`) from `shaders/ge.hlsl` and `texels.hlsl`.
+- CI builds and runs the unit tests on Windows, Linux and macOS (Apple Silicon, `macos-15`). On
+  macOS it also runs `bpr_demo` on Metal under `BPR_CHECK` (60 frames matching the software
+  rasterizer, then 30 frames at 2x with 4x MSAA and 16x anisotropic filtering, on Apple's
+  paravirtual GPU; no physical Mac has been tested, and compute-shader paths and draws that read
+  their target are not yet exercised on Metal by CI).
+
+### Tested with
+Persona's recomp (the renderer's home game), and through small adapters kept outside the
+repository: Kingdom Hearts Birth by Sleep, Monster Hunter Freedom Unite, Valkyria Chronicles II
+and 3, and Phantasy Star Portable 2 Infinity's opening screens. Every frame checked in those runs
+matched the software rasterizer.

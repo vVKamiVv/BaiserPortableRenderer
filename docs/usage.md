@@ -40,7 +40,13 @@ backend interface. `baiser` calls psprecomp's software rasterizer, texture decod
 
 Building needs a C11 compiler and a C++17 compiler (for Basis Universal and `src/ktx2.cpp`). The
 first configure fetches SDL3, miniz, bcdec and Basis Universal at pinned versions, so it needs
-internet. Nothing else is needed at run time: the shaders are compiled into the library.
+internet. Nothing else is needed at run time: the shaders are built into the library.
+
+On GCC and Clang (`clang-cl` too), CMake builds BPR's targets and `psprecomp` with
+`-ffp-contract=off` (a host's own `psprecomp` target gets the same once the whole project is
+configured), because the GPU matches the software rasterizer to the bit and fused multiply-adds
+(as on ARM64) shift the software's results. A host that builds `psprecomp` outside CMake needs
+the same flag.
 
 ## Starting the renderer
 
@@ -60,13 +66,12 @@ else
     fprintf(stderr, "no GPU backend, drawing in software\n");
 ```
 
-BPR ships DXIL and SPIR-V shaders only, so the GPU backend draws on Direct3D 12 and Vulkan. `init`
-fails, and psprecomp keeps its software rasterizer, when no GPU takes DXIL or SPIR-V (including on
-a Metal-only device, where the SDL3 window can still present software frames). On Windows it tries
+BPR ships DXIL, SPIR-V and MSL shaders, so the GPU backend draws on Direct3D 12, Vulkan and
+Metal. `init` uses the first of DXIL, SPIR-V and MSL the device takes, and fails (leaving
+psprecomp's software rasterizer in place) when no GPU takes any of them. On Windows it tries
 Direct3D 12 first and Vulkan when a Direct3D 12 device can't be made (as can happen beside a Vulkan
-device the host made on the same GPU). SDL's own `SDL_GPU_DRIVER` (`vulkan` or `direct3d12` for
-the GPU backend; `metal` for the window presenter with software rendering) picks one, with no
-fallback.
+device the host made on the same GPU); on Linux it uses Vulkan; on macOS it uses Metal. SDL's own
+`SDL_GPU_DRIVER` (`direct3d12`, `vulkan` or `metal`) picks one, with no fallback.
 
 A host with a window calls `bpr_window_open` before `bpr_backend.init`, so `init` draws on the
 window's GPU device; otherwise `init` makes a GPU device of its own whose pictures the window
@@ -211,8 +216,8 @@ A way to bring a new game up:
    saves, since title screens use little of the GE.
 4. Run again without `BPR_CHECK` to measure: the check draws everything twice and copies pictures
    back to compare them, so its timings say nothing about the GPU path's.
-5. Try both drivers (`SDL_GPU_DRIVER=vulkan` and `direct3d12`) and, on a machine with two GPUs,
-   `BPR_LOW_POWER=1` for the other vendor's.
+5. Try the drivers on the platform (`SDL_GPU_DRIVER=direct3d12`, `vulkan` or `metal`) and, on a
+   machine with two GPUs, `BPR_LOW_POWER=1` for the other vendor's.
 
 A difference found this way is a gap in the renderer, not in the game: it is fixed in BPR, for
 every game, rather than worked around in the host.
@@ -249,6 +254,7 @@ part, how many redraws started from the picture before, and the GPU buffers rene
 | `BPR_REDRAW_CHECK=1` | Turns on frames in between and checks them headless |
 | `BPR_REDRAW_DIR=<folder>` | With `BPR_REDRAW_CHECK=1`, saves 40 redrawn frames as PPM (from `BPR_CHECK_FROM`, default 0; the folder must exist) |
 | `BPR_LOW_POWER=1` | Takes the low-power GPU where there are two, to test on another vendor's |
+| `BPR_GPU_DEBUG=1` | Turns on SDL's GPU validation (on macOS, Apple's Metal validation layer); off by default |
 | `BPR_PACK_MB` | The GPU memory budget for texture-pack images (default 512, 0 for no limit) |
 | `BPR_PACING=1` | On closing the window, prints the time between presents and the vblanks with no picture |
-| `SDL_GPU_DRIVER` | SDL's own: `vulkan` or `direct3d12` for the GPU backend (`metal` works only for the window presenter with software rendering), with no fallback |
+| `SDL_GPU_DRIVER` | SDL's own: `direct3d12`, `vulkan` or `metal`, with no fallback |
