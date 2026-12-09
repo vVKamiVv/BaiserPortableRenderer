@@ -362,6 +362,7 @@ when the camera hook moved it) half a frame later.
 | 4. Smooth frame rates: frames in between, from interpolated matrices or a host's camera hook, for games whose logic runs at 30 or 60 fps | In place, opt-in (`bpr_backend_smooth`) |
 | 5. The rest of the GE: stencil, colour test, logic ops, write masks, skinning, block transfers, mip levels, texture projection, environment mapping | Done: each added to the software rasterizer first (its `docs/RENDERER.md`, "Later GE features"), then here. The colour test, environment mapping, texture projection, mip levels (slope mode too), the stencil, logic ops and write masks are drawn on the GPU; the rest through the software, a primitive at a time. Bezier and spline patches reach the backend as triangles, lines or points |
 | 6. More games: recomps beyond Persona | Under way (see [Tested with games](#tested-with-games)) |
+| 7. Geometry-aware reverb: rays cast from the camera against each frame's geometry give the room's size, openness and wall distances, for a reverb on the game's mix; opt-in, a module beside the renderer. Positional sound needs a game's own hooks and is not part of it | Planned, no date |
 
 ## Building
 
