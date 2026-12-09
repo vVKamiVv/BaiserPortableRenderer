@@ -16,11 +16,18 @@ if(NOT EXISTS "${BPR_PSPRECOMP_DIR}/include/psprecomp/render.h")
 endif()
 
 # The GPU's frames match psprecomp's software rasterizer to the bit, so the CPU side has to round
-# every multiply and add on its own: GCC and Clang fuse a * b + c into one FMA where the CPU has
-# it (ARM64, as on Apple silicon), which moves the software's results. MSVC doesn't fuse.
-if(NOT MSVC)
-    add_compile_options(-ffp-contract=off)
-endif()
+# every multiply and add on its own: GCC and Clang (clang-cl too) fuse a * b + c into one FMA
+# where the CPU has it (ARM64, as on Apple silicon), which moves the software's results. MSVC
+# doesn't fuse. Applied to BPR's own targets and psprecomp, not to the third-party libraries.
+function(bpr_no_fma target)
+    if(CMAKE_C_COMPILER_ID MATCHES "Clang|GNU")
+        if(MSVC)
+            target_compile_options(${target} PRIVATE /clang:-ffp-contract=off)
+        else()
+            target_compile_options(${target} PRIVATE -ffp-contract=off)
+        endif()
+    endif()
+endfunction()
 
 # Texture-pack images, fetched from their official repositories at pinned versions and
 # built from their sources here (their own CMake set options a host project would see):
@@ -129,11 +136,23 @@ if(BPR_BUILD_TESTS)
     endif()
 endif()
 
-# A host's own psprecomp, defined before BPR, needs the same.
-if(TARGET psprecomp AND NOT MSVC)
-    get_target_property(_bpr_psp_imported psprecomp IMPORTED)
-    get_target_property(_bpr_psp_alias psprecomp ALIASED_TARGET)
-    if(NOT _bpr_psp_imported AND NOT _bpr_psp_alias)
-        target_compile_options(psprecomp PRIVATE -ffp-contract=off)
+foreach(t baiser_prims baiser bpr_demo test_backend test_texpack test_frames test_platform)
+    if(TARGET ${t})
+        bpr_no_fma(${t})
     endif()
-endif()
+endforeach()
+
+# psprecomp, whether built here or by the host before or after BPR: once the whole project is
+# configured. An imported, alias or interface target has no sources of its own to build.
+function(_bpr_psprecomp_no_fma)
+    if(NOT TARGET psprecomp)
+        return()
+    endif()
+    get_target_property(imported psprecomp IMPORTED)
+    get_target_property(alias psprecomp ALIASED_TARGET)
+    get_target_property(type psprecomp TYPE)
+    if(NOT imported AND NOT alias AND NOT type STREQUAL "INTERFACE_LIBRARY")
+        bpr_no_fma(psprecomp)
+    endif()
+endfunction()
+cmake_language(DEFER DIRECTORY "${CMAKE_SOURCE_DIR}" CALL _bpr_psprecomp_no_fma)

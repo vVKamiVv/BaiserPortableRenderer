@@ -2719,6 +2719,8 @@ static int bpr_init(int width, int height) {
         SDL_SetBooleanProperty(pr, SDL_PROP_GPU_DEVICE_CREATE_SHADERS_MSL_BOOLEAN, true);
         SDL_SetBooleanProperty(pr, SDL_PROP_GPU_DEVICE_CREATE_PREFERLOWPOWER_BOOLEAN,
                                SDL_getenv("BPR_LOW_POWER") && SDL_getenv("BPR_LOW_POWER")[0] == '1');
+        SDL_SetBooleanProperty(pr, SDL_PROP_GPU_DEVICE_CREATE_DEBUGMODE_BOOLEAN,     /* BPR_GPU_DEBUG=1: SDL's validation */
+                               SDL_getenv("BPR_GPU_DEBUG") && SDL_getenv("BPR_GPU_DEBUG")[0] == '1');
         dev = SDL_CreateGPUDeviceWithProperties(pr);
         /* A D3D12 device can fail beside a Vulkan device the host already made on the same GPU. */
         if (!dev && !SDL_getenv("SDL_GPU_DRIVER")) {
