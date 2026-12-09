@@ -205,7 +205,12 @@ int bpr_window_open(const char *title, int scale) {
         g_tex = SDL_CreateGPUTexture(g_dev, &ti);
         g_tb = SDL_CreateGPUTransferBuffer(g_dev, &bi);
     }
-    if (g_tex && g_tb) return 0;
+    if (g_tex && g_tb) {
+        /* BPR_FULLSCREEN=1: start in borderless fullscreen (exclusive with 2), as F11 (Alt+Enter) would. */
+        const char *fs = SDL_getenv("BPR_FULLSCREEN");
+        if (fs && (fs[0] == '1' || fs[0] == '2')) fullscreen(fs[0] == '2');
+        return 0;
+    }
     SDL_Log("bpr: no window: %s", SDL_GetError());
     /* Undo it all, so a host can fall back to another window. */
     if (g_dev) {

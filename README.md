@@ -301,7 +301,8 @@ frames), scaled with the PSP's aspect. It presents a picture only when the game 
 variable-refresh display follows the game's frame rate; window changes and a stalled game still
 redraw every 100 ms. With `BPR_PACING=1`, closing the window prints the time between presents (a
 count per millisecond) and the vblanks that passed with no picture of their own, to check frame
-pacing.
+pacing. `BPR_FULLSCREEN=1` opens the window in borderless fullscreen (`2`: exclusive), for a
+launcher's fullscreen setting; F11 or Alt+Enter still leave it.
 
 | Key | Does |
 |---|---|

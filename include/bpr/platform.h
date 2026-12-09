@@ -23,6 +23,8 @@
  *   Alt+Enter           exclusive fullscreen on and off
  *   F2                  scaling: sharp bilinear (the default), nearest, linear
  *
+ * BPR_FULLSCREEN=1 opens the window in borderless fullscreen, =2 in exclusive.
+ *
  * The picture is drawn through SDL's GPU API (Direct3D 12, Vulkan or Metal),
  * scaled to the window with the PSP's aspect. It is presented when the game
  * shows a new picture, with vsync, so a variable-refresh display follows the
