@@ -29,8 +29,10 @@ jobs:
         run: cmake --build build --config Release --parallel
       - name: Test
         run: ctest --test-dir build -C Release --output-on-failure
-      # Metal: the demo drawn on the GPU and checked against the software rasterizer, frame by
-      # frame, then once more at 2x with 4x MSAA and anisotropic filtering, unchecked.
+      # Metal: the demo with --paths (a picture and depth used as textures, through the compute
+      # shaders; blends that read their target; depth read back) drawn on the GPU and checked
+      # against the software rasterizer, frame by frame, then once more at 2x with 4x MSAA and
+      # anisotropic filtering, unchecked. The report's counts show each path ran.
       - name: Metal (bpr_demo under BPR_CHECK)
         if: runner.os == 'macOS'
         shell: bash
@@ -40,7 +42,7 @@ jobs:
           set -euo pipefail
           DEMO=build/bpr_demo
           mkdir -p metal/checked metal/diff metal/scaled
-          BPR_CHECK=1 BPR_CHECK_DIR=metal/diff "$DEMO" metal/checked --frames 60 2>&1 | tee metal/checked.log
+          BPR_CHECK=1 BPR_CHECK_DIR=metal/diff "$DEMO" metal/checked --frames 60 --paths 2>&1 | tee metal/checked.log
           grep -q 'GPU backend on metal' metal/checked.log
           python3 - metal/checked <<'EOF'
           import glob, os, sys
@@ -50,8 +52,20 @@ jobs:
           print(len(fs), 'frames,', len(bad), 'unlike the software')
           sys.exit(1 if len(fs) != 60 or bad else 0)
           EOF
-          "$DEMO" metal/scaled --frames 30 --scale 2 --msaa 4 --aniso 16 2>&1 | tee metal/scaled.log
+          grep -qE ' [1-9][0-9]* pictures copied back to VRAM \(0 pixels unlike' metal/checked.log
+          grep -qE ' [0-9]+ depth buffers copied back \(0 pixels unlike' metal/checked.log
+          # Three depth copy-backs a frame (the badge's, the texture's under the check, the CPU's
+          # read of the scene's depth), two with MSAA (no check): fewer means one was skipped.
+          zback() { grep -oE '[0-9]+ depth buffers copied back' "$1" | cut -d' ' -f1; }
+          "$DEMO" metal/scaled --frames 30 --paths --scale 2 --msaa 4 --aniso 16 2>&1 | tee metal/scaled.log
           grep -q 'GPU backend on metal.*2x, MSAA 4x' metal/scaled.log
+          for log in metal/checked.log metal/scaled.log; do
+            grep -q 'not drawn: 0 textures; 0 primitives drawn in software' "$log"
+            grep -qE ' [1-9][0-9]* runs read their target' "$log"
+            grep -qE ' [1-9][0-9]* textures, [0-9]+ new layouts and [1-9][0-9]* depth buffers taken from the GPU' "$log"
+          done
+          test "$(zback metal/checked.log)" -ge 180
+          test "$(zback metal/scaled.log)" -ge 60
           test "$(ls metal/scaled/g*.ppm | wc -l)" -eq 30
       - name: Metal frames
         if: runner.os == 'macOS' && always()
