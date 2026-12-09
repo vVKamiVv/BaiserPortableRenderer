@@ -150,6 +150,7 @@ software rasterizer's VRAM is then compared with the GPU's.
 |---|---|
 | `bpr_backend_options(scale, msaa, full_colour)` | `scale` 1 to 8 times the PSP's 480 x 272, or 0 for enough to cover the display's height; `msaa` 1, 2, 4 or 8 samples (fewer if the GPU can't); `full_colour` nonzero leaves out dithering and 16-bit rounding. 1, 1, 0 draws what the PSP draws. If a game's worth of targets doesn't fit in GPU memory, `init` lowers MSAA, then the scale, and says so |
 | `bpr_backend_textures(pack, dump)` | `pack`: a folder with `textures.ini` or hash-named images alone (or `textures.zip`, which needs `textures.ini`) in PPSSPP's format, or NULL; `dump`: a folder to save each decoded texture into under the name a pack would give it, or NULL. The README lists what a pack may hold |
+| `bpr_backend_texture_packs(dirs, n)` | Several packs at once in place of `bpr_backend_textures`' one, `dirs[0]` looked in first: the first pack with a replacement for a texture wins, each keying it with its own `textures.ini`. A missing folder is skipped. It keeps the dump folder; `bpr_backend_textures` replaces these packs, so call that first |
 | `bpr_backend_game(disc_id)` | The disc ID (`"ULUS10432"`), which picks a pack's per-game file |
 | `bpr_backend_smooth(on)` | Frames in between the game's (below) |
 | `bpr_backend_camera(capture, move)` | The camera hook for frames in between (below) |

@@ -8,6 +8,16 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#ifdef _WIN32
+#include <direct.h>
+#define make_dir(d) _mkdir(d)
+#define remove_dir(d) _rmdir(d)
+#else
+#include <sys/stat.h>
+#include <unistd.h>
+#define make_dir(d) mkdir(d, 0755)
+#define remove_dir(d) rmdir(d)
+#endif
 
 static int failures;
 
@@ -43,9 +53,9 @@ static psp_draw_state tex(uint32_t addr, int bw, int w, int h, int fmt) {
 static int counts(const psp_draw_state *st, int max_v, uint32_t off) {
     uint64_t ck;
     uint32_t a, b;
-    bpr_pack_key(st, max_v, &ck, &a);
+    bpr_pack_key(0, st, max_v, &ck, &a);
     ram[off] ^= 0x5A;
-    bpr_pack_key(st, max_v, &ck, &b);
+    bpr_pack_key(0, st, max_v, &ck, &b);
     ram[off] ^= 0x5A;
     return a != b;
 }
@@ -54,7 +64,7 @@ static int g_nlev;
 
 static const char *find(uint64_t ck, uint32_t h, int *filter) {
     int w = 16, hh = 16;
-    const char *const *f = bpr_pack_find(ck, h, filter, &w, &hh, &g_nlev);
+    const char *const *f = bpr_pack_find(0, ck, h, filter, &w, &hh, &g_nlev);
     return f ? f[0] : NULL;
 }
 
@@ -67,13 +77,15 @@ static int write_file(const char *name, const void *d, size_t n) {
 
 static void put32(uint8_t *p, uint32_t v) { p[0] = (uint8_t)v; p[1] = (uint8_t)(v >> 8); p[2] = (uint8_t)(v >> 16); p[3] = (uint8_t)(v >> 24); }
 
-static int write_ini(const char *text) {
-    FILE *f = fopen("textures.ini", "w");
+static int write_ini_at(const char *path, const char *text) {
+    FILE *f = fopen(path, "w");
     if (!f) return 0;
     fputs(text, f);
     fclose(f);
     return 1;
 }
+
+static int write_ini(const char *text) { return write_ini_at("textures.ini", text); }
 
 int main(void) {
     ram = malloc(RAM_SIZE);
@@ -93,7 +105,7 @@ int main(void) {
     psp_draw_state st = tex(RAM_BASE, 128, 128, 128, PSP_TPSM_8888);
     uint64_t ck;
     uint32_t h;
-    CHECK(bpr_pack_key(&st, 0, &ck, &h) && ck == 0x0880000000000707ull, "key %016llx", (unsigned long long)ck);
+    CHECK(bpr_pack_key(0, &st, 0, &ck, &h) && ck == 0x0880000000000707ull, "key %016llx", (unsigned long long)ck);
     CHECK(h == bpr_quick_hash(ram, 128 * 128 * 4, 1), "rows that run on hash as one span");
     uint8_t clut[64];
     fill(clut, sizeof clut);
@@ -101,7 +113,7 @@ int main(void) {
     pal.clut = clut;
     pal.clut_cmode = 3;
     pal.clut_load_bytes = pal.clut_max_bytes = 64;
-    bpr_pack_key(&pal, 0, &ck, &h);
+    bpr_pack_key(0, &pal, 0, &ck, &h);
     CHECK(ck == (0x0880000000000707ull ^ bpr_xxh32(clut, 64, 0xC0108888u) ^ 0xC5000003u), "palette key");
 
     /* Data hash: a texture narrower than its buffer hashes its rows only. */
@@ -158,10 +170,10 @@ int main(void) {
     CHECK(f && !strcmp(f, "over.png"), "the ini wins over a root file");
     CHECK(!find(0x0DD0000000000999ull, 9u, &filter) && filter == 2, "an unknown key finds nothing, still filtered");
     int w = 512, hh = 512;
-    bpr_pack_find(0x0880000000000909ull, 0, &filter, &w, &hh, &g_nlev);
+    bpr_pack_find(0, 0x0880000000000909ull, 0, &filter, &w, &hh, &g_nlev);
     CHECK(w == 480 && hh == 272, "hashrange: %dx%d", w, hh);
     w = hh = 64;
-    bpr_pack_find(0x0880000000000606ull, 0, &filter, &w, &hh, &g_nlev);
+    bpr_pack_find(0, 0x0880000000000606ull, 0, &filter, &w, &hh, &g_nlev);
     CHECK(w == 64 && hh == 64, "a hashrange bigger than the texture is ignored");
     st = tex(RAM_BASE, 512, 512, 512, PSP_TPSM_8888);
     CHECK(!counts(&st, -1, 300 * 2048) && !counts(&st, -1, 1920) && counts(&st, -1, 1919),
@@ -169,7 +181,7 @@ int main(void) {
     char name[25];
     bpr_pack_name(0x0880000000000707ull, 0xDEADBEEFu, name);
     CHECK(!strcmp(name, "0880000000000707deadbeef"), "name %s", name);
-    CHECK(!bpr_pack_video(), "videos left alone by default");
+    CHECK(!bpr_pack_video(0), "videos left alone by default");
     bpr_pack_close();
 
     /* Levels: hash_N up to the first gap, or an empty name; [games]: a
@@ -191,11 +203,12 @@ int main(void) {
     CHECK(f && !strcmp(f, "m0.png") && g_nlev == 1, "an empty level name ends the list: %d", g_nlev);
     f = find(0x0880000000000707ull, 0xDEADBEEFu, &filter);
     CHECK(f && !strcmp(f, "b.png") && g_nlev == 1, "the [games] file's names replace the key's whole list");
-    CHECK(bpr_pack_video(), "video = 1");
+    CHECK(bpr_pack_video(0), "video = 1");
     st = tex(RAM_BASE, 128, 128, 64, PSP_TPSM_DXT1);
     CHECK(counts(&st, 0, 4087) && !counts(&st, 0, 4090), "skipLastDXT1Blocks128x64 leaves the last block out");
     st = tex(RAM_BASE, 128, 128, 128, PSP_TPSM_DXT1);
     CHECK(counts(&st, 0, 8190), "...only at 128x64");
+    bpr_pack_close();
     CHECK(bpr_pack_open(".", NULL, 0, "ULJS00000", &err) != 0 && strstr(err, "missing"), "a missing [games] file refuses the pack");
     static const char nohash[] = "[hashes]\n0880000000000707deadbeef = c.png\n";
     CHECK(write_file("nohash.ini", nohash, sizeof nohash - 1), "write game ini");
@@ -220,7 +233,7 @@ int main(void) {
     CHECK(find(0x0E00000000000000ull, 3u, &filter) && !find(0x0F00000000000000ull, 4u, &filter) &&
           !find(0x0B00000000000000ull, 1u, &filter), "the zip's root only, not the folder's");
     size_t n;
-    char *d = bpr_pack_read("TEXTURES.INI", &n);
+    char *d = bpr_pack_read(0, "TEXTURES.INI", &n);
     CHECK(d && n == sizeof zini - 1 && !memcmp(d, zini, n), "files read from the zip, any case");
     free(d);
     bpr_pack_close();
@@ -231,6 +244,46 @@ int main(void) {
     mz_zip_writer_end(&zip);
     CHECK(bpr_pack_open(".", NULL, 0, NULL, &err) != 0 && strstr(err, "no textures.ini"), "a zip needs textures.ini");
     remove("textures.zip");
+
+    /* Two packs: each keys a texture with its own settings, the first that
+     * names it wins, and the second still has what only it names. */
+    st = tex(RAM_BASE, 128, 128, 128, PSP_TPSM_8888);
+    const uint32_t hx = bpr_xxh32(ram, 128 * 128 * 4, 0xBACD7814u), hq = bpr_quick_hash(ram, 128 * 128 * 4, 1);
+    psp_draw_state st2 = tex(RAM_BASE + 0x10000, 64, 64, 64, PSP_TPSM_8888);
+    char ini[512];
+    make_dir("packA");
+    make_dir("packB");
+    snprintf(ini, sizeof ini, "[options]\nhash = xxh32\n[hashes]\n0880000000000707%08x = first.png\n", (unsigned)hx);
+    CHECK(write_ini_at("packA/textures.ini", ini), "write ini A");
+    snprintf(ini, sizeof ini, "[options]\nhash = quick\nvideo = 1\n[hashes]\n0880000000000707%08x = second.png\n"
+             "0000000000000606 = only.png\n[filtering]\n0000000000000707 = nearest\n", (unsigned)hq);
+    CHECK(write_ini_at("packB/textures.ini", ini), "write ini B");
+    CHECK(write_file("packB/only.png", "B", 1), "write packB/only.png");
+    CHECK(bpr_pack_open("packA", NULL, 0, NULL, &err) == 0 && bpr_pack_open("packB", NULL, 0, NULL, &err) == 0 &&
+          bpr_pack_active() == 2, "two packs open: %s", err ? err : "");
+    CHECK(bpr_pack_key(0, &st, 0, &ck, &h) && h == hx && bpr_pack_key(1, &st, 0, &ck, &h) && h == hq,
+          "each pack hashes with its own hash type");
+    bpr_pack_hit hit;
+    CHECK(bpr_pack_lookup(&st, 0, 0, &hit) && hit.pack == 0 && hit.files && !strcmp(hit.files[0], "first.png") &&
+          hit.hash == hx && hit.filter == 0, "named in both: the first pack wins, with its own key");
+    CHECK(bpr_pack_lookup(&st2, 0, 0, &hit) && hit.pack == 1 && hit.files && !strcmp(hit.files[0], "only.png") &&
+          hit.hash == bpr_quick_hash(ram + 0x10000, 64 * 64 * 4, 1), "named in the second alone: the second's");
+    d = bpr_pack_read(hit.pack, hit.files[0], &n);
+    CHECK(d && n == 1 && *d == 'B' && !bpr_pack_read(0, "only.png", &n), "files read from their own pack");
+    free(d);
+    CHECK(bpr_pack_lookup(&st, 0, 1, &hit) && hit.pack == 1 && !strcmp(hit.files[0], "second.png") && hit.filter == 1,
+          "a video's frame: only a pack with video = 1 looks");
+    st2.tex_addr = RAM_BASE + 0x20000;
+    st2.tex_w = st2.tex_h = 128;
+    CHECK(bpr_pack_lookup(&st2, 0, 0, &hit) && !hit.files && hit.pack == 0 && hit.filter == 1,
+          "named nowhere: the first pack's key, a later pack's [filtering]");
+    bpr_pack_close();
+    CHECK(bpr_pack_lookup(&st, 0, 0, &hit) && !hit.files && hit.hash == hq, "no pack: keyed with the defaults, for dumps");
+    remove("packA/textures.ini");
+    remove("packB/textures.ini");
+    remove("packB/only.png");
+    remove_dir("packA");
+    remove_dir("packB");
 
     /* DDS: BC1, 8x8 with two levels; each block all colour 0, red. */
     uint8_t dds[128 + 5 * 8] = { 'D', 'D', 'S', ' ' };

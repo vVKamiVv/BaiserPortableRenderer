@@ -154,7 +154,8 @@ static image *g_img;
 static int g_nimg;
 static size_t g_img_bytes;              /* pack images on the GPU (image_budget) */
 static uint64_t g_img_evicted;
-static char *g_pack_dir, *g_dump_dir, *g_game;  /* bpr_backend_textures, bpr_backend_game */
+static char **g_pack_dirs, *g_dump_dir, *g_game;    /* bpr_backend_texture_packs, _textures, _game */
+static int g_npack_dirs;
 /* Where videos were decoded lately (bpr_video_upload), for 4 frames. */
 static struct { uint32_t addr, size, frame; } g_video[8];
 static int g_ntex;
@@ -195,11 +196,20 @@ SDL_GPUTexture *bpr_backend_picture(int *scale) {
     return t;
 }
 
+void bpr_backend_texture_packs(const char *const *dirs, int n) {
+    if (g_dev) return;
+    for (int i = 0; i < g_npack_dirs; i++) SDL_free(g_pack_dirs[i]);
+    SDL_free(g_pack_dirs);
+    g_pack_dirs = n > 0 ? SDL_calloc((size_t)n, sizeof *g_pack_dirs) : NULL;
+    g_npack_dirs = 0;
+    for (int i = 0; g_pack_dirs && i < n; i++)
+        if (dirs[i] && (g_pack_dirs[g_npack_dirs] = SDL_strdup(dirs[i])) != NULL) g_npack_dirs++;
+}
+
 void bpr_backend_textures(const char *pack_dir, const char *dump_dir) {
     if (g_dev) return;
-    SDL_free(g_pack_dir);
+    bpr_backend_texture_packs(&pack_dir, pack_dir ? 1 : 0);
     SDL_free(g_dump_dir);
-    g_pack_dir = pack_dir ? SDL_strdup(pack_dir) : NULL;
     g_dump_dir = dump_dir ? SDL_strdup(dump_dir) : NULL;
     if (g_dump_dir) SDL_CreateDirectory(g_dump_dir);
 }
@@ -636,9 +646,9 @@ static uint32_t tex_bytes(const psp_draw_state *st) {
 /* One level of a pack's image as 0xAABBGGRR texels, malloc'd: a PNG through
  * SDL, else DDS, KTX2 or ZIM (image.c). d, n: the file's bytes, or NULL to
  * read them. */
-static uint32_t *load_level(const char *file, const uint8_t *d, size_t n, int level, int *w, int *h) {
+static uint32_t *load_level(int pack, const char *file, const uint8_t *d, size_t n, int level, int *w, int *h) {
     uint8_t *own = NULL;
-    if (!d && !(d = own = bpr_pack_read(file, &n))) { SDL_Log("bpr: texture pack: %s: not found", file); return NULL; }
+    if (!d && !(d = own = bpr_pack_read(pack, file, &n))) { SDL_Log("bpr: texture pack: %s: not found", file); return NULL; }
     uint32_t *px = NULL;
     if (n >= 4 && !memcmp(d, "\x89PNG", 4)) {
         SDL_Surface *s = level ? NULL : SDL_LoadPNG_IO(SDL_IOFromConstMem(d, n), true);
@@ -669,9 +679,9 @@ static int lsize(int v, int l) { return v >> l > 0 ? v >> l : 1; }
  * the texture's wrapping then repeats. */
 static void image_budget(void);
 
-static const image *pack_image(const char *const *files, int nfiles, float pw, float ph) {
+static const image *pack_image(int pack, const char *const *files, int nfiles, float pw, float ph) {
     char name[1100];
-    SDL_snprintf(name, sizeof name, "%s %g %g", files[0], pw, ph);
+    SDL_snprintf(name, sizeof name, "%d %s %g %g", pack, files[0], pw, ph);
     image *im = NULL;
     for (int i = 0; i < g_nimg && !im; i++)
         if (strcmp(g_img[i].file, name) == 0) im = &g_img[i];
@@ -693,15 +703,15 @@ static const image *pack_image(const char *const *files, int nfiles, float pw, f
     int w0, h0;
     uint32_t *lv[BPR_PACK_LEVELS] = { NULL };
     size_t n;
-    uint8_t *d = bpr_pack_read(files[0], &n);                /* read once for all its levels */
-    if (!(lv[0] = load_level(files[0], d, n, 0, &w0, &h0))) { free(d); return NULL; }
+    uint8_t *d = bpr_pack_read(pack, files[0], &n);          /* read once for all its levels */
+    if (!(lv[0] = load_level(pack, files[0], d, n, 0, &w0, &h0))) { free(d); return NULL; }
     const int inside = d ? bpr_image_levels(d, n) : 0;      /* PNG: 0 */
     int nlev = 1;
     const int pad = pw != 1.0f || ph != 1.0f;
     for (; nlev < BPR_PACK_LEVELS; nlev++) {                /* a padded image's levels are padded alike, below */
         int w = 0, h = 0;
-        lv[nlev] = inside > 1 ? (nlev < inside ? load_level(files[0], d, n, nlev, &w, &h) : NULL)
-                              : (nlev < nfiles ? load_level(files[nlev], NULL, 0, 0, &w, &h) : NULL);
+        lv[nlev] = inside > 1 ? (nlev < inside ? load_level(pack, files[0], d, n, nlev, &w, &h) : NULL)
+                              : (nlev < nfiles ? load_level(pack, files[nlev], NULL, 0, 0, &w, &h) : NULL);
         if (!lv[nlev]) break;
         if (w != lsize(w0, nlev) || h != lsize(h0, nlev)) { free(lv[nlev]); lv[nlev] = NULL; break; }
     }
@@ -1269,17 +1279,14 @@ static const texent *texture(const psp_draw_state *st, int max_v) {
     e->w = st->tex_w;
     e->h = st->tex_h;
     e->sx = e->sy = 1.0f;
-    uint64_t ck = 0;
-    uint32_t ph = 0;
-    /* A video's frames are left alone unless the pack says otherwise. */
-    const int keyed = (bpr_pack_active() || g_dump_dir) && (bpr_pack_video() || !video_texture(st->tex_addr)) &&
-                      bpr_pack_key(st, e->seen, &ck, &ph);
-    int rw = st->tex_w, rh = st->tex_h, nlev = 0;
-    const char *const *files = NULL;    /* "": the pack leaves it alone, and it isn't dumped */
-    if (keyed && bpr_pack_active()) {
-        files = bpr_pack_find(ck, ph, &e->filter, &rw, &rh, &nlev);
-        const image *im = files && *files[0] ? pack_image(files, nlev, (float)st->tex_w / (float)rw,
-                                                          (float)st->tex_h / (float)rh) : NULL;
+    /* A video's frames are left alone unless a pack says otherwise. */
+    bpr_pack_hit hit = { 0 };
+    const int keyed = (bpr_pack_active() || g_dump_dir) && bpr_pack_lookup(st, e->seen, video_texture(st->tex_addr), &hit);
+    const char *const *files = hit.files;   /* "": the pack leaves it alone, and it isn't dumped */
+    e->filter = hit.filter;
+    if (files) {
+        const image *im = *files[0] ? pack_image(hit.pack, files, hit.nlev, (float)st->tex_w / (float)hit.w,
+                                                 (float)st->tex_h / (float)hit.h) : NULL;
         if (im) {                       /* the image spans the texture, padded past a hash range */
             if (!e->key) g_ntex++;
             e->key = key;
@@ -1318,7 +1325,7 @@ static const texent *texture(const psp_draw_state *st, int max_v) {
     }
     psp_mem_vram_quiet(-1);
     e->nlev = levels ? levels + 1 : 0;
-    if (keyed && g_dump_dir && !(files && !*files[0])) dump(st, ck, ph, px, rw, rh);
+    if (keyed && g_dump_dir && !(files && !*files[0])) dump(st, hit.cachekey, hit.hash, px, hit.w, hit.h);
     e->hash = h;                        /* only now: a failed decode is tried again */
     e->checked = g_frame;
     e->at = g_seq;
@@ -2831,14 +2838,17 @@ static int bpr_init(int width, int height) {
     g_blend_rounds = blend_rounds();
     if (!g_blend_rounds) SDL_Log("bpr: the GPU's blending rounds unlike the software's: those blends read the target");
     bpr_prims_cover = g_scale == 1 && g_samples == SDL_GPU_SAMPLECOUNT_1;  /* the shader's exact path (u6.w bit 3) */
-    if (g_pack_dir && SDL_GetPathInfo(g_pack_dir, NULL)) {     /* no folder: no pack, nothing said */
+    bpr_pack_close();
+    for (int i = 0; i < g_npack_dirs; i++) {    /* the first, the first looked in */
+        const char *dir = g_pack_dirs[i];
+        if (!SDL_GetPathInfo(dir, NULL)) continue;     /* no folder: no pack, nothing said */
         int n = 0;
-        char **files = SDL_GlobDirectory(g_pack_dir, "*", 0, &n);
+        char **files = SDL_GlobDirectory(dir, "*", 0, &n);
         const char *err = NULL;
-        if (bpr_pack_open(g_pack_dir, (const char *const *)files, files ? n : 0, g_game, &err) == 0)
-            SDL_Log("bpr: texture pack %s", g_pack_dir);
+        if (bpr_pack_open(dir, (const char *const *)files, files ? n : 0, g_game, &err) == 0)
+            SDL_Log("bpr: texture pack %s", dir);
         else
-            SDL_Log("bpr: texture pack %s not used: %s", g_pack_dir, err);
+            SDL_Log("bpr: texture pack %s not used: %s", dir, err);
         SDL_free(files);
     }
     const char *chk = SDL_getenv("BPR_CHECK");
