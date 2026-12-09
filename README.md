@@ -2,13 +2,13 @@
 
 A GPU renderer for PSP static recompilations built on
 [psprecomp](https://github.com/vVKamiVv/psprecomp). It draws what the PSP's graphics chip (the GE)
-was asked to draw, on Direct3D 12 or Vulkan, at the PSP's resolution or up to 8 times it, and
+was asked to draw, on Direct3D 12, Vulkan or Metal, at the PSP's resolution or up to 8 times it, and
 checks itself frame by frame against psprecomp's software rasterizer.
 
 > **Work in progress.** The GPU backend and the SDL3 window, input and audio are in place and
 > drive [Persona's recomp](https://github.com/vVKamiVv/persona-psp-recomp). Other games' recomps
-> are being tested with it (see [Tested with games](#tested-with-games)). There is no release
-> yet, and the API may still change.
+> are being tested with it (see [Tested with games](#tested-with-games)). The first release is
+> [v0.1.0](CHANGELOG.md); until 1.0 a minor version may still change the API.
 
 **No game data is in this repository.** The renderer draws what a host's recomp hands it; its
 tests use no game files.
@@ -36,7 +36,7 @@ difference, times 32, stays black for the whole turn.
 
 | Area | State |
 |---|---|
-| GPU drawing at the PSP's size | Done. Persona's 3D scenes on Direct3D 12 differ from the software rasterizer by a mean of about 0.01 per channel (0 to 255), its title screen on Vulkan by 0.001 |
+| GPU drawing at the PSP's size | Done. Without MSAA, full colour, anisotropic filtering or a texture pack, exact against the software rasterizer on every pixel in the demo and the games' checked scenes |
 | Higher resolution, MSAA, full colour | Done: up to 8x, 2 to 8 samples, no dithering or 16-bit rounding (`bpr_backend_options`) |
 | Anisotropic filtering | Done: up to 16 samples (`bpr_backend_anisotropy`) |
 | Frames in between | Done, opt-in (`bpr_backend_smooth`): a frame drawn again matches the game's exactly; one moved on by a camera hook differs from the game's next by a mean of 0.1 to 0.8 |
@@ -44,7 +44,7 @@ difference, times 32, stays black for the whole turn.
 | The rest of the GE | Stencil, colour test, logic ops, write masks, mip levels, texture projection and environment mapping drawn on the GPU; the few cases it can't draw go through the software, one primitive at a time |
 | Reading the GPU's pictures | Textures over pictures and depth the GPU drew are built on the GPU; copy-backs to guest VRAM only when the CPU side reads |
 | Window, input, audio | SDL3: borderless and exclusive fullscreen, three filters, gamepads, 16-bit stereo audio |
-| Platforms | Direct3D 12 and Vulkan (DXIL and SPIR-V shaders only; on Windows, Direct3D 12 first, then Vulkan when a Direct3D 12 device can't be made). On a Metal-only device `init` fails and psprecomp's software rasterizer draws, while the SDL3 window can present on Metal. Windows and Linux build and pass the unit tests in CI; macOS built and passed the unit tests (which open no GPU device) once |
+| Platforms | Direct3D 12, Vulkan and Metal (DXIL, SPIR-V and MSL shaders; on Windows, Direct3D 12 first, then Vulkan when a Direct3D 12 device can't be made; Vulkan on Linux; Metal on macOS). Windows, Linux and macOS (Apple Silicon) build and pass the unit tests in CI; on macOS CI also runs `bpr_demo` on Metal (Apple's paravirtual GPU; no physical Mac has been tested, and compute-shader paths and draws that read their target are not yet exercised on Metal by CI) |
 
 ## Tested with games
 
@@ -60,9 +60,10 @@ repository.
 | Monster Hunter Freedom Unite | [FreedomUniteRecomp](https://github.com/PateeerQ/FreedomUniteRecomp) | 3D scenes: every frame matched |
 | Valkyria Chronicles II | [gallian-chronicles](https://github.com/amritadyne/gallian-chronicles) | Into a battle: every frame matched |
 | Valkyria Chronicles 3 | [gallian-chronicles](https://github.com/amritadyne/gallian-chronicles) | 3D scenes: every frame matched |
-| Phantasy Star Portable 2 Infinity | [PSP2I_Recomp](https://github.com/zmbkilla/PSP2I_Recomp) | **Next to be tested**; built on psprecomp, with Direct3D 11 and OpenGL renderers of its own |
+| Phantasy Star Portable 2 Infinity | [PSP2I_Recomp](https://github.com/zmbkilla/PSP2I_Recomp) | The opening screens: every frame matched. Built on psprecomp, with Direct3D 11 and OpenGL renderers of its own, kept off VRAM for the check |
 
-The other games' runs went from about 5,000 to 22,000 frames each. What they found was fixed in
+Phantasy Star Portable 2 Infinity's run was 1,320 frames; the other four games' runs went from
+about 5,000 to 22,000 frames each. What they found was fixed in
 the renderer, for every game:
 - the Vulkan fallback when a Direct3D 12 device can't be made;
 - pictures and depth over the same bytes copied back in draw order;
@@ -85,7 +86,7 @@ each assembled primitive to a *backend* (`psprecomp/render.h`), which does the n
 | GPU backend, window, input, audio, presenter (SDL3) | this repository (`baiser`) |
 
 A host calls `bpr_backend.init(480, 272)` and, if it succeeds, `psp_render_use(&bpr_backend)`;
-`init` fails, and the host keeps the software backend, when no GPU takes DXIL or SPIR-V. The
+`init` fails, and the host keeps the software backend, when no GPU takes DXIL, SPIR-V or MSL. The
 window runs on the main thread (`bpr_window_open`, `bpr_window_run`) with the game on a thread of
 its own, and host code that reads or writes VRAM itself reports it with `psp_render_vram_access`.
 The options (resolution, MSAA, texture packs, frames in between) are set before `init`
@@ -310,14 +311,13 @@ starts the game's thread, then `bpr_window_run(quit)` runs the window there unti
 `quit` returns nonzero. `bpr_window_closed` can be asked from any thread.
 
 The window reads the game's front buffer (`psp_display_read`) and presents it through SDL's GPU
-API (Direct3D 12, Vulkan or Metal; on a Metal-only device it presents psprecomp's software
-frames), scaled with the PSP's aspect. It presents a picture only when the game shows a new one
-(`psp_display_vblanks` changed; every refresh with frames in between, below), with vsync, so a
-variable-refresh display follows the game's frame rate; window changes and a stalled game still
-redraw every 100 ms. With `BPR_PACING=1`, closing the window prints the time between presents (a
-count per millisecond) and the vblanks that passed with no picture of their own, to check frame
-pacing. `BPR_FULLSCREEN=1` opens the window in borderless fullscreen (`2`: exclusive), for a
-launcher's fullscreen setting; F11 or Alt+Enter still leave it.
+API (Direct3D 12, Vulkan or Metal), scaled with the PSP's aspect. It presents a picture only when
+the game shows a new one (`psp_display_vblanks` changed; every refresh with frames in between,
+below), with vsync, so a variable-refresh display follows the game's frame rate; window changes and
+a stalled game still redraw every 100 ms. With `BPR_PACING=1`, closing the window prints the time
+between presents (a count per millisecond) and the vblanks that passed with no picture of their own,
+to check frame pacing. `BPR_FULLSCREEN=1` opens the window in borderless fullscreen (`2`: exclusive),
+for a launcher's fullscreen setting; F11 or Alt+Enter still leave it.
 
 | Key | Does |
 |---|---|
@@ -389,6 +389,13 @@ cmake --build build --config Release
 ctest --test-dir build -C Release
 ```
 
+A port pins a release rather than following `main`: `git clone --recursive --branch v0.1.0 ...`,
+a submodule checked out at the tag, or CMake's `FetchContent` with `GIT_TAG v0.1.0`. Releases
+follow semantic versioning with `include/bpr/bpr.h` and `include/bpr/platform.h` as the contract: a
+major version breaks a port's code, a minor one adds features, a patch only fixes. Before 1.0, a
+minor version may also change the API; [CHANGELOG.md](CHANGELOG.md) says what each release changes.
+`BPR_VERSION` in `include/bpr/bpr.h` gives the version built.
+
 psprecomp comes in as a submodule (`external/psprecomp`). `baiser` calls psprecomp's software
 backend, texture decoder, `psp_display_read` and `psp_ctrl_set`, so a host links psprecomp as
 well. To build against another psprecomp checkout, set `BPR_PSPRECOMP_DIR`.
@@ -398,6 +405,12 @@ option `BPR_SDL3` (on by default) builds `baiser`. The first configure fetches S
 (release-3.4.22) from [libsdl-org/SDL](https://github.com/libsdl-org/SDL) and links it
 statically, so it needs internet; so do miniz, bcdec and Basis Universal, which every build
 fetches. `-DBPR_SDL3=OFF` builds `baiser_prims` alone.
+
+On GCC and Clang (`clang-cl` too), CMake builds BPR's targets and `psprecomp` with
+`-ffp-contract=off` (a host's own `psprecomp` target gets the same once the whole project is
+configured), because the GPU matches the software rasterizer to the bit and fused multiply-adds
+(as on ARM64) shift the software's results. A host that builds `psprecomp` outside CMake needs
+the same flag.
 
 `-DBPR_BUILD_DEMO=ON` builds `bpr_demo`, which runs without a window and saves each frame:
 
@@ -419,14 +432,22 @@ shown above from the demo's own textures at 8 times their size (its header gives
 | `frames` (`test_frames`) | Matrix blending, drawing a primitive again through other matrices, pairing primitives across frames |
 | `platform` (`test_platform`) | With SDL3: letterbox maths and stick mapping (it opens no window) |
 
-The compiled shaders are checked in (`src/shaders/`). After changing `shaders/ge.hlsl` or
-`shaders/texels.hlsl`, regenerate them with `python tools/shaders.py dxil` (DXC from the Windows
-SDK) and `python tools/shaders.py spirv` (glslangValidator, which newer glslang releases ship as
-`glslang`); `--dxc` and `--glslang` give a tool's path.
+The generated shaders (`ge_dxil.h`, `ge_spirv.h` and the MSL source `ge_msl.h`) are checked in
+under `src/shaders/`. After changing `shaders/ge.hlsl` or `shaders/texels.hlsl`, regenerate them
+with `python tools/shaders.py dxil` (DXC from the Windows SDK), `python tools/shaders.py spirv`
+(glslangValidator, which newer glslang releases ship as `glslang`) and
+`python tools/shaders.py msl` (HLSL to SPIR-V with glslang, then MSL source with SPIRV-Cross's
+`spirv-cross`, with resource slots in SDL_GPU's Metal order); `--dxc`, `--glslang` and
+`--spirv-cross` give a tool's path.
 
 CI (`.github/workflows/ci.yml`) builds and runs the unit tests (which open no GPU device) on
-Windows and Ubuntu runners. A macOS runner built the code and passed those unit tests once
-(commit dd253e0) and is left out for now. On Linux, SDL3 needs the X11, Wayland and audio dev
+Windows, Ubuntu and macOS (Apple Silicon, `macos-15`) runners. On macOS, CI also runs `bpr_demo`
+on Metal under `BPR_CHECK` (with `BPR_GPU_DEBUG=1`, which turns on SDL's GPU validation, off by
+default): 60 frames, every one equal to the software
+rasterizer's, then 30 frames at 2x with 4x MSAA and 16x anisotropic filtering. The Metal device
+there is a virtual one (Apple's paravirtual GPU); no physical Mac has been tested, and
+compute-shader paths (textures over GPU pictures, depth packing) and draws that read their target
+are not yet exercised on Metal by CI. On Linux, SDL3 needs the X11, Wayland and audio dev
 packages listed there.
 
 ## Licence
