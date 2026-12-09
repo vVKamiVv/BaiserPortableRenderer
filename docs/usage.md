@@ -38,7 +38,8 @@ target_link_libraries(my_game PRIVATE baiser)
 backend interface. `baiser` calls psprecomp's software rasterizer, texture decoder,
 `psp_display_read` and `psp_ctrl_set`, so the host links psprecomp too, as it already does.
 
-The first configure fetches SDL3, miniz, bcdec and Basis Universal at pinned versions, so it needs
+Building needs a C11 compiler and a C++17 compiler (for Basis Universal and `src/ktx2.cpp`). The
+first configure fetches SDL3, miniz, bcdec and Basis Universal at pinned versions, so it needs
 internet. Nothing else is needed at run time: the shaders are compiled into the library.
 
 ## Starting the renderer
@@ -59,14 +60,18 @@ else
     fprintf(stderr, "no GPU backend, drawing in software\n");
 ```
 
-`init` fails, and psprecomp keeps its software rasterizer, when no GPU takes DXIL or SPIR-V. On
-Windows it tries Direct3D 12 first and Vulkan when a Direct3D 12 device can't be made (as can
-happen beside a Vulkan device the host made on the same GPU). SDL's own `SDL_GPU_DRIVER`
-(`vulkan`, `direct3d12`, `metal`) picks one, with no fallback.
+BPR ships DXIL and SPIR-V shaders only, so the GPU backend draws on Direct3D 12 and Vulkan. `init`
+fails, and psprecomp keeps its software rasterizer, when no GPU takes DXIL or SPIR-V (including on
+a Metal-only device, where the SDL3 window can still present software frames). On Windows it tries
+Direct3D 12 first and Vulkan when a Direct3D 12 device can't be made (as can happen beside a Vulkan
+device the host made on the same GPU). SDL's own `SDL_GPU_DRIVER` (`vulkan` or `direct3d12` for
+the GPU backend; `metal` for the window presenter with software rendering) picks one, with no
+fallback.
 
-With the window open (below), `init` draws on the window's GPU device. Without one it makes a
-device of its own and runs headless, which is how tests and recorded runs work: frames are drawn
-and checked, nothing is shown.
+A host with a window calls `bpr_window_open` before `bpr_backend.init`, so `init` draws on the
+window's GPU device; otherwise `init` makes a GPU device of its own whose pictures the window
+cannot show. With no window at all, `init` makes its own device and runs headless, which is how
+tests and recorded runs work: frames are drawn and checked, nothing is shown.
 
 ## The window and the game's thread
 
@@ -118,19 +123,22 @@ so with `psp_render_vram_access(addr, size, write)`:
 | The host... | Call |
 |---|---|
 | reads VRAM (a screenshot, a save thumbnail, its own display code) | `psp_render_vram_access(addr, size, 0)` before reading |
-| writes VRAM (a decoded movie frame, an overlay, a file read straight into VRAM) | `psp_render_vram_access(addr, size, 1)` |
+| writes VRAM (a decoded movie frame, an overlay, a file read straight into VRAM) | `psp_render_vram_access(addr, size, 1)` before writing |
 | decodes a video frame into RAM or VRAM | also `psp_render_video(addr, size)`, so textures read from there are treated as a video's |
 
 A read gets the GPU's picture (and depth) into VRAM first. A write tells BPR that VRAM there is
-newer than its picture, which then takes VRAM's bytes before its next draw. Report a write before
-making it where it may land on a picture the GPU drew since: a write that covers part of a pixel,
-or rows begun or ended part way, first gets the GPU's picture into VRAM, so the new bytes land on
-top of it. A host that only learns of a write afterwards (by comparing VRAM with a copy, say) can
-put the old bytes back, report the write, then write the new bytes.
+newer than its picture, which then takes VRAM's bytes before its next draw. Always report a write
+before writing: the call flushes any newer GPU-side VRAM pages and overlapping depth buffers into
+guest VRAM (and copies back a picture for a write that covers part of a pixel or rows begun or
+ended part way), which would otherwise overwrite the new bytes. A host that only learns of a write
+afterwards (by comparing VRAM with a copy, say) can put the old bytes back, report the write, then
+write the new bytes.
 
 A screenshot at the scale it was drawn at, rather than VRAM's 480 x 272, comes from
 `bpr_backend_screenshot(&w, &h)`: the picture last presented as the GPU drew it, RGBA8, which
-the caller frees. Call it on the game's thread after a present; it waits for the GPU.
+the caller frees. Call it on the game's thread after a present; it waits for the GPU. It returns
+NULL when the GPU did not draw the buffer shown, with no GPU, or when the read fails; the host can
+then read VRAM instead (after `psp_render_vram_access`).
 
 A missed report shows as a stale picture: a screenshot of an old frame, a movie frame under the
 game's last picture, a texture with old contents. `BPR_CHECK` (below) finds them, since the
@@ -141,7 +149,7 @@ software rasterizer's VRAM is then compared with the GPU's.
 | Call (before `init`) | Arguments |
 |---|---|
 | `bpr_backend_options(scale, msaa, full_colour)` | `scale` 1 to 8 times the PSP's 480 x 272, or 0 for enough to cover the display's height; `msaa` 1, 2, 4 or 8 samples (fewer if the GPU can't); `full_colour` nonzero leaves out dithering and 16-bit rounding. 1, 1, 0 draws what the PSP draws. If a game's worth of targets doesn't fit in GPU memory, `init` lowers MSAA, then the scale, and says so |
-| `bpr_backend_textures(pack, dump)` | `pack`: a folder with `textures.ini` (or a `textures.zip`) in PPSSPP's format, or NULL; `dump`: a folder to save each decoded texture into under the name a pack would give it, or NULL. The README lists what a pack may hold |
+| `bpr_backend_textures(pack, dump)` | `pack`: a folder with `textures.ini` or hash-named images alone (or `textures.zip`, which needs `textures.ini`) in PPSSPP's format, or NULL; `dump`: a folder to save each decoded texture into under the name a pack would give it, or NULL. The README lists what a pack may hold |
 | `bpr_backend_game(disc_id)` | The disc ID (`"ULUS10432"`), which picks a pack's per-game file |
 | `bpr_backend_smooth(on)` | Frames in between the game's (below) |
 | `bpr_backend_camera(capture, move)` | The camera hook for frames in between (below) |
@@ -191,9 +199,10 @@ covered. At 1x without MSAA it should be 0.000; above 1x edges differ (each scal
 mean is compared with the software pixel), as they do with MSAA.
 
 A way to bring a new game up:
-1. Run it headless or in the window with `BPR_CHECK=1 BPR_CHECK_DIR=<folder>`. Frames that differ
-   are saved there as `fNNNNNN_gpu.ppm` and `fNNNNNN_sw.ppm` pairs (the first 20, from
-   `BPR_CHECK_FROM`, differing by at least `BPR_CHECK_MIN`).
+1. Run it headless or in the window with `BPR_CHECK=1 BPR_CHECK_DIR=<folder>` (the folder must
+   exist). Frames that differ are saved there as `fNNNNNN_gpu.ppm` and `fNNNNNN_sw.ppm` pairs
+   (plus `fNNNNNN_gpu_<scale>x.ppm` when scaled: the first 20, from `BPR_CHECK_FROM`, differing
+   by more than `BPR_CHECK_MIN`).
 2. Read the report at exit (below): copy-backs with pixels unlike the software's, primitives drawn
    in software, and primitives drawn without their texture point at what differs.
 3. Drive the game into its heavy scenes (battles, effects, menus over 3D) with an input script or
@@ -223,20 +232,21 @@ every game, rather than worked around in the host.
 | pack images let go for the budget | Texture-pack images let go over `BPR_PACK_MB` |
 | s waiting on read-backs | All the time spent waiting on the GPU, depth's share, and the worst single frame's |
 
-With frames in between on, a second line counts the frames kept and redrawn.
+With frames in between on, a second line counts the frames kept, how many of them repaint only
+part, how many redraws started from the picture before, and the GPU buffers renewed.
 
 ## Environment variables
 
 | Variable | Effect |
 |---|---|
 | `BPR_CHECK=1` | Draws every primitive in the software too, compares every frame and every copy-back with it, and logs the difference (0 or empty: off) |
-| `BPR_CHECK_DIR=<folder>` | Saves the first 20 frames that differ, as PPM pairs |
-| `BPR_CHECK_MIN` | The mean difference a saved frame needs (default 1) |
-| `BPR_CHECK_FROM=<frame>` | The first frame to save |
+| `BPR_CHECK_DIR=<folder>` | With `BPR_CHECK=1`, saves the first 20 frames that differ, as PPM pairs (plus `fNNNNNN_gpu_<scale>x.ppm` when scaled; the folder must exist) |
+| `BPR_CHECK_MIN` | A frame is saved when its mean difference is more than this (default 1) |
+| `BPR_CHECK_FROM=<frame>` | The first frame to save (optional, default 0) |
 | `BPR_SOFTWARE=1` | Draws every primitive in the software too, so VRAM stays exact, without the comparison |
 | `BPR_REDRAW_CHECK=1` | Turns on frames in between and checks them headless |
-| `BPR_REDRAW_DIR=<folder>` | Saves 40 redrawn frames as PPM (from `BPR_CHECK_FROM`; the folder must exist) |
+| `BPR_REDRAW_DIR=<folder>` | With `BPR_REDRAW_CHECK=1`, saves 40 redrawn frames as PPM (from `BPR_CHECK_FROM`, default 0; the folder must exist) |
 | `BPR_LOW_POWER=1` | Takes the low-power GPU where there are two, to test on another vendor's |
 | `BPR_PACK_MB` | The GPU memory budget for texture-pack images (default 512, 0 for no limit) |
 | `BPR_PACING=1` | On closing the window, prints the time between presents and the vblanks with no picture |
-| `SDL_GPU_DRIVER` | SDL's own: `vulkan`, `direct3d12` or `metal`, with no fallback |
+| `SDL_GPU_DRIVER` | SDL's own: `vulkan` or `direct3d12` for the GPU backend (`metal` works only for the window presenter with software rendering), with no fallback |

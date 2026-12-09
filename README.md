@@ -2,8 +2,8 @@
 
 A GPU renderer for PSP static recompilations built on
 [psprecomp](https://github.com/vVKamiVv/psprecomp). It draws what the PSP's graphics chip (the GE)
-was asked to draw, on Vulkan, Direct3D 12 or Metal, at the PSP's resolution or up to 8 times it,
-and checks itself frame by frame against psprecomp's software rasterizer.
+was asked to draw, on Direct3D 12 or Vulkan, at the PSP's resolution or up to 8 times it, and
+checks itself frame by frame against psprecomp's software rasterizer.
 
 > **Work in progress.** The GPU backend and the SDL3 window, input and audio are in place and
 > drive [Persona's recomp](https://github.com/vVKamiVv/persona-psp-recomp). Other games' recomps
@@ -25,7 +25,7 @@ crystal and additive particles; the camera makes one turn round it.
 | ![The demo zoomed from the whole frame to single pixels at 3840 x 2176](docs/media/4k.gif) | ![The demo at 4x with 4x MSAA](docs/media/demo.gif) |
 | **4K**: 3840 x 2176 (8x) with 4x MSAA, zoomed in to the frame's own pixels | The scene at 4x with 4x MSAA |
 | ![The PSP's resolution against 4x with MSAA, magnified](docs/media/resolution.gif) | ![Original textures against a texture pack](docs/media/texture-pack.gif) |
-| The PSP's 480 x 272 against 4x with 4x MSAA, magnified | Original textures against a texture pack in PPSSPP's format with 8 times the texels |
+| The PSP's 480 x 272 against 4x with 4x MSAA, magnified | Original textures against a texture pack in PPSSPP's format at 8 times the width and height |
 
 ![The GPU's frames, the software rasterizer's and their difference](docs/media/exact.gif)
 
@@ -43,7 +43,7 @@ difference, times 32, stays black for the whole turn.
 | The rest of the GE | Stencil, colour test, logic ops, write masks, mip levels, texture projection and environment mapping drawn on the GPU; the few cases it can't draw go through the software, one primitive at a time |
 | Reading the GPU's pictures | Textures over pictures and depth the GPU drew are built on the GPU; copy-backs to guest VRAM only when the CPU side reads |
 | Window, input, audio | SDL3: borderless and exclusive fullscreen, three filters, gamepads, 16-bit stereo audio |
-| Platforms | Windows: Direct3D 12, or Vulkan when a Direct3D 12 device can't be made. Windows and Linux build and pass the tests in CI; macOS (Metal) passed once |
+| Platforms | Direct3D 12 and Vulkan (DXIL and SPIR-V shaders only; on Windows, Direct3D 12 first, then Vulkan when a Direct3D 12 device can't be made). On a Metal-only device `init` fails and psprecomp's software rasterizer draws, while the SDL3 window can present on Metal. Windows and Linux build and pass the unit tests in CI; macOS built and passed the unit tests (which open no GPU device) once |
 
 ## Tested with games
 
@@ -73,14 +73,14 @@ In Valkyria Chronicles II's battles the GPU path now waits on no read-backs (the
 
 ## Using it
 
-psprecomp walks a game's display lists, tracks the GE's state, transforms and clips the geometry,
-and hands each assembled primitive to a *backend* (`psprecomp/render.h`):
+psprecomp walks a game's display lists, tracks the GE's state, transforms the geometry, and hands
+each assembled primitive to a *backend* (`psprecomp/render.h`), which does the near-plane clipping:
 
 | Part | Lives in |
 |---|---|
-| Display-list interpreter, vertex decoding, lighting, clipping | psprecomp (`src/hle/ge.c`) |
-| Software rasterizer: the reference | psprecomp (`src/render.c`) |
-| GE primitives to GPU triangles (no GPU code, unit-tested) | this repository (`baiser_prims`) |
+| Display-list interpreter, vertex decoding, transform, lighting | psprecomp (`src/hle/ge.c`) |
+| Software rasterizer (with near-plane clipping): the reference | psprecomp (`src/render.c`) |
+| GE primitives to GPU triangles and near-plane clipping (no GPU code, unit-tested) | this repository (`baiser_prims`) |
 | GPU backend, window, input, audio, presenter (SDL3) | this repository (`baiser`) |
 
 A host calls `bpr_backend.init(480, 272)` and, if it succeeds, `psp_render_use(&bpr_backend)`;
@@ -104,9 +104,9 @@ The backend draws every primitive on the GPU into a render target per VRAM frame
 480 x 272 a screen shows (a 512-wide target, a 512 x 512 texture drawn into). A target covers the
 VRAM rows it has been drawn down to (272 at first), so its picture, copy-backs and the CPU writes
 it watches stay within them, and the rows a primitive first reaches get VRAM's picture before the
-GPU draws there, depth included. Its textures are as tall as that needs (272, 512 or 1024 rows):
-grown, a target takes its picture back from VRAM, which gets the GPU's first (drawn larger, it
-loses its detail that once).
+GPU draws there, depth included. Its textures are 272, 512 or 1024 rows tall, growing when a draw
+reaches past them. Before growing, the GPU's picture goes to VRAM so the taller texture can take
+it back from there; at higher scales, that target loses its extra detail that once.
 
 Guest VRAM gets the GPU's picture, reduced to 1x, only when something reads a framebuffer: the
 game's CPU, a block transfer, a texture, a palette (CLUT) load, or a host screenshot (a host
@@ -181,7 +181,7 @@ The game's mip levels are drawn on the GPU, each at its own size, and a CLUT4 te
 with a palette each; the level, and the 1/16 step toward the next, is chosen per primitive as the
 software chooses it, and in slope mode per pixel from the pixel's w, as the software takes it on
 a triangle whose w varies. A projected texture (texture projection) is drawn on the GPU as well,
-its u and v divided by q at each vertex.
+its u and v divided by q per pixel (per corner on sprites).
 
 ### Blending, and drawing that reads the target
 
@@ -256,9 +256,9 @@ stay one PSP pixel.
 ### Texture packs
 
 `bpr_backend_textures(pack, dump)` loads a texture replacement pack in PPSSPP's format: a folder
-with `textures.ini` (or `textures.zip`, which wins over the folder) and images named by hash,
-keyed the way PPSSPP keys them (address, size and palette, then a quick, xxh32 or xxh64 hash of
-the texture's bytes), so a pack made for PPSSPP works unchanged.
+with `textures.ini` or hash-named images alone (or `textures.zip`, which wins over the folder and
+needs `textures.ini`), keyed the way PPSSPP keys them (address, size and palette, then a quick,
+xxh32 or xxh64 hash of the texture's bytes), so a pack made for PPSSPP works unchanged.
 
 - Images may be PNG, DDS (BC1, BC2, BC3, BC7), KTX2 (Basis ETC1S or UASTC) or ZIM.
 - `[hashes]` with its wildcards, ignore entries and mip levels (`hash_1` to `hash_11`, or the
@@ -275,8 +275,9 @@ the texture's bytes), so a pack made for PPSSPP works unchanged.
 - `dump` saves each decoded texture as a PNG under the name a pack would give it.
 
 The rules were learned from PPSSPP's texture replacer and written fresh (`src/texpack.c`,
-`src/image.c`); xxHash is written from its published spec. The hashes match PPSSPP's and xxHash's
-reference code on test inputs, and with Persona every texture PPSSPP dumped gets the same name.
+`src/image.c`, `src/ktx2.cpp`); xxHash is written from its published spec. The hashes match
+PPSSPP's and xxHash's reference code on test inputs, and with Persona every texture PPSSPP dumped
+gets the same name.
 
 ### Videos
 
@@ -293,13 +294,14 @@ game on a thread of its own: `bpr_window_open` opens the window on the main thre
 starts the game's thread, then `bpr_window_run(quit)` runs the window there until it is closed or
 `quit` returns nonzero. `bpr_window_closed` can be asked from any thread.
 
-The window reads the game's front buffer (`psp_display_read`) and draws it through SDL's GPU API
-(Direct3D 12, Vulkan or Metal), scaled with the PSP's aspect. It presents a picture only when the
-game shows a new one (`psp_display_vblanks` changed; every refresh with frames in between,
-below), with vsync, so a variable-refresh display follows the game's frame rate; window changes
-and a stalled game still redraw every 100 ms. With `BPR_PACING=1`, closing the window prints the
-time between presents (a count per millisecond) and the vblanks that passed with no picture of
-their own, to check frame pacing.
+The window reads the game's front buffer (`psp_display_read`) and presents it through SDL's GPU
+API (Direct3D 12, Vulkan or Metal; on a Metal-only device it presents psprecomp's software
+frames), scaled with the PSP's aspect. It presents a picture only when the game shows a new one
+(`psp_display_vblanks` changed; every refresh with frames in between, below), with vsync, so a
+variable-refresh display follows the game's frame rate; window changes and a stalled game still
+redraw every 100 ms. With `BPR_PACING=1`, closing the window prints the time between presents (a
+count per millisecond) and the vblanks that passed with no picture of their own, to check frame
+pacing.
 
 | Key | Does |
 |---|---|
@@ -345,9 +347,10 @@ Fog is computed again for a primitive drawn through other matrices (psprecomp's 
 carries FOG1 and FOG2). To check it headless, `BPR_REDRAW_CHECK=1` (which turns smoothing on)
 draws each shown frame again as it was (into a picture of its own, never shown in the window)
 and compares it with the game's picture, which should match exactly, and compares a frame the
-camera hook moved on by one game frame with the game's next one. `BPR_REDRAW_DIR=<folder>` (the
-folder must exist) with `BPR_CHECK_FROM=<frame>` saves 40 frames as PPM: `fNNNNNN_game` as the
-game drew it, and `fNNNNNN_half` (or `_half_cam` when the camera hook moved it) half a frame later.
+camera hook moved on by one game frame with the game's next one. With `BPR_REDRAW_CHECK=1`,
+`BPR_REDRAW_DIR=<folder>` (the folder must exist; optional `BPR_CHECK_FROM=<frame>`, default 0)
+saves 40 frames as PPM: `fNNNNNN_game` as the game drew it, and `fNNNNNN_half` (or `_half_cam`
+when the camera hook moved it) half a frame later.
 
 ## Roadmap
 
@@ -373,7 +376,8 @@ psprecomp comes in as a submodule (`external/psprecomp`). `baiser` calls pspreco
 backend, texture decoder, `psp_display_read` and `psp_ctrl_set`, so a host links psprecomp as
 well. To build against another psprecomp checkout, set `BPR_PSPRECOMP_DIR`.
 
-The option `BPR_SDL3` (on by default) builds `baiser`. The first configure fetches SDL3
+Building needs a C11 compiler and a C++17 compiler (for Basis Universal and `src/ktx2.cpp`). The
+option `BPR_SDL3` (on by default) builds `baiser`. The first configure fetches SDL3
 (release-3.4.22) from [libsdl-org/SDL](https://github.com/libsdl-org/SDL) and links it
 statically, so it needs internet; so do miniz, bcdec and Basis Universal, which every build
 fetches. `-DBPR_SDL3=OFF` builds `baiser_prims` alone.
@@ -390,21 +394,22 @@ The folder must exist. Each frame is saved as `gNNNN.ppm`; with `BPR_CHECK=1`, t
 rasterizer's is saved beside it as `sNNNN.ppm`. `tools/demo_pack.py` makes the texture pack
 shown above from the demo's own textures at 8 times their size (its header gives the steps).
 
-| Test | Covers |
+| Test (target) | Covers |
 |---|---|
-| `test_backend` | Primitives to triangles and lines (no GPU) |
-| `test_texpack` | Texture-pack hashes, keys, `textures.ini` and `textures.zip` lookups, levels, `[games]`, DDS and ZIM images |
-| `test_frames` | Matrix blending, drawing a primitive again through other matrices, pairing primitives across frames |
-| `test_platform` | With SDL3: letterbox maths and stick mapping (it opens no window) |
+| `backend` (`test_backend`) | Primitives to triangles and lines (no GPU) |
+| `texpack` (`test_texpack`) | Texture-pack hashes, keys, `textures.ini` and `textures.zip` lookups, levels, `[games]`, DDS and ZIM images |
+| `frames` (`test_frames`) | Matrix blending, drawing a primitive again through other matrices, pairing primitives across frames |
+| `platform` (`test_platform`) | With SDL3: letterbox maths and stick mapping (it opens no window) |
 
 The compiled shaders are checked in (`src/shaders/`). After changing `shaders/ge.hlsl` or
 `shaders/texels.hlsl`, regenerate them with `python tools/shaders.py dxil` (DXC from the Windows
 SDK) and `python tools/shaders.py spirv` (glslangValidator, which newer glslang releases ship as
 `glslang`); `--dxc` and `--glslang` give a tool's path.
 
-CI (`.github/workflows/ci.yml`) builds and runs the tests on Windows and Ubuntu runners. A macOS
-runner passed once (commit dd253e0) and is left out for now. On Linux, SDL3 needs the X11,
-Wayland and audio dev packages listed there.
+CI (`.github/workflows/ci.yml`) builds and runs the unit tests (which open no GPU device) on
+Windows and Ubuntu runners. A macOS runner built the code and passed those unit tests once
+(commit dd253e0) and is left out for now. On Linux, SDL3 needs the X11, Wayland and audio dev
+packages listed there.
 
 ## Licence
 
