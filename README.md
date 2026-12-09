@@ -259,6 +259,9 @@ stay one PSP pixel.
 with `textures.ini` or hash-named images alone (or `textures.zip`, which wins over the folder and
 needs `textures.ini`), keyed the way PPSSPP keys them (address, size and palette, then a quick,
 xxh32 or xxh64 hash of the texture's bytes), so a pack made for PPSSPP works unchanged.
+`bpr_backend_texture_packs(dirs, n)` loads several at once, `dirs[0]` first: each pack keys a
+texture with its own `textures.ini` settings, and the first pack with a replacement wins, so packs
+can be layered.
 
 - Images may be PNG, DDS (BC1, BC2, BC3, BC7), KTX2 (Basis ETC1S or UASTC) or ZIM.
 - `[hashes]` with its wildcards, ignore entries and mip levels (`hash_1` to `hash_11`, or the
@@ -272,7 +275,8 @@ xxh32 or xxh64 hash of the texture's bytes), so a pack made for PPSSPP works unc
   limit): over it, the images drawn longest ago are let go (never one drawn this frame or the
   last) and loaded again when next drawn; the report counts them.
 - Textures a video was decoded into (below) are left alone unless the pack sets `video`.
-- `dump` saves each decoded texture as a PNG under the name a pack would give it.
+- `dump` saves each decoded texture as a PNG under the name a pack would give it (with several
+  packs, under the first one's settings).
 
 The rules were learned from PPSSPP's texture replacer and written fresh (`src/texpack.c`,
 `src/image.c`, `src/ktx2.cpp`); xxHash is written from its published spec. The hashes match
@@ -400,7 +404,7 @@ shown above from the demo's own textures at 8 times their size (its header gives
 | Test (target) | Covers |
 |---|---|
 | `backend` (`test_backend`) | Primitives to triangles and lines (no GPU) |
-| `texpack` (`test_texpack`) | Texture-pack hashes, keys, `textures.ini` and `textures.zip` lookups, levels, `[games]`, DDS and ZIM images |
+| `texpack` (`test_texpack`) | Texture-pack hashes, keys, `textures.ini` and `textures.zip` lookups, levels, `[games]`, several packs at once, DDS and ZIM images |
 | `frames` (`test_frames`) | Matrix blending, drawing a primitive again through other matrices, pairing primitives across frames |
 | `platform` (`test_platform`) | With SDL3: letterbox maths and stick mapping (it opens no window) |
 

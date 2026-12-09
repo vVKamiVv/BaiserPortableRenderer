@@ -123,7 +123,7 @@ typedef struct { uint64_t ck; uint32_t h; int mode; } filt;
 typedef struct { uint32_t addr; int w, h, nw, nh; } hrange;
 typedef struct { int w, h; float v; } rrange;
 
-static struct {
+typedef struct {
     int active, hash, ignore_addr, reduce, video, skip_dxt1[2];
     char *dir;
     mz_zip_archive zip;
@@ -136,7 +136,15 @@ static struct {
     int nr;
     rrange *rr;
     int nrr;
-} g;
+} pack;
+
+/* The packs open, the first first. g: the one being opened or looked up in;
+ * `none` (the defaults, nothing to replace) for an index past them. */
+static pack **g_packs;
+static int g_npacks;
+static pack none, *g = &none;
+
+static void use(int i) { g = i >= 0 && i < g_npacks ? g_packs[i] : &none; }
 
 static char *dup(const char *s) {
     const size_t n = strlen(s) + 1;
@@ -190,11 +198,11 @@ static int cmp_named(const void *x, const void *y) {
 /* PPSSPP's alias map: a key's levels from 0 up to the first gap, each the
  * latest name given for it; a key the [games] file names takes only that
  * file's list. A key with no level 0, or an empty level-0 name, leaves its
- * texture alone. Sorted, so g.a comes out sorted too. */
+ * texture alone. Sorted, so g->a comes out sorted too. */
 static void build_aliases(void) {
     if (g_nnamed) qsort(g_named, (size_t)g_nnamed, sizeof *g_named, cmp_named);
-    g.a = g_nnamed ? malloc((size_t)g_nnamed * sizeof *g.a) : NULL;
-    for (int i = 0, j; g.a && i < g_nnamed; i = j) {
+    g->a = g_nnamed ? malloc((size_t)g_nnamed * sizeof *g->a) : NULL;
+    for (int i = 0, j; g->a && i < g_nnamed; i = j) {
         int over = 0;
         for (j = i; j < g_nnamed && !cmp_key(g_named[j].ck, g_named[j].h, g_named[i].ck, g_named[i].h); j++)
             over |= g_named[j].src == 2;
@@ -207,7 +215,7 @@ static void build_aliases(void) {
             if (!*a.file[a.nlev++]) break;                  /* ...and at level 0 leaves the texture */
         }
         if (!a.nlev) a.file[a.nlev++] = dup("");            /* no level 0: left alone */
-        if (a.file[0]) g.a[g.na++] = a;
+        if (a.file[0]) g->a[g->na++] = a;
     }
     for (int i = 0; i < g_nnamed; i++) free(g_named[i].file);
     free(g_named);
@@ -263,20 +271,20 @@ static void parse_hashrange(const char *k, const char *v) {
     unsigned int a, w, h, nw, nh;
     if (sscanf(k, "%x , %u , %u", &a, &w, &h) != 3 || sscanf(v, "%u , %u", &nw, &nh) != 2) return;
     if (nw > w || nh > h || !nw || !nh) return;     /* bigger than the texture, or empty: ignored */
-    hrange *r = realloc(g.r, (size_t)(g.nr + 1) * sizeof *g.r);
+    hrange *r = realloc(g->r, (size_t)(g->nr + 1) * sizeof *g->r);
     if (!r) return;
-    g.r = r;
-    g.r[g.nr++] = (hrange){ a, (int)w, (int)h, (int)nw, (int)nh };
+    g->r = r;
+    g->r[g->nr++] = (hrange){ a, (int)w, (int)h, (int)nw, (int)nh };
 }
 
 static void parse_reducerange(const char *k, const char *v) {
     unsigned int w, h;
     float f;
     if (sscanf(k, "%u , %u", &w, &h) != 2 || sscanf(v, "%f", &f) != 1 || f == 0.0f) return;
-    rrange *rr = realloc(g.rr, (size_t)(g.nrr + 1) * sizeof *g.rr);
+    rrange *rr = realloc(g->rr, (size_t)(g->nrr + 1) * sizeof *g->rr);
     if (!rr) return;
-    g.rr = rr;
-    g.rr[g.nrr++] = (rrange){ (int)w, (int)h, f };
+    g->rr = rr;
+    g->rr[g->nrr++] = (rrange){ (int)w, (int)h, f };
 }
 
 static void parse_filter(const char *k, const char *v) {
@@ -285,10 +293,10 @@ static void parse_filter(const char *k, const char *v) {
     if (!parse_hash(k, &ck, &h, NULL)) return;
     const int mode = same_nocase(v, "nearest") ? 1 : same_nocase(v, "linear") ? 2 : same_nocase(v, "auto") ? 0 : -1;
     if (mode < 0) return;
-    filt *nf = realloc(g.f, (size_t)(g.nf + 1) * sizeof *g.f);
+    filt *nf = realloc(g->f, (size_t)(g->nf + 1) * sizeof *g->f);
     if (!nf) return;
-    g.f = nf;
-    g.f[g.nf++] = (filt){ ck, h, mode };
+    g->f = nf;
+    g->f[g->nf++] = (filt){ ck, h, mode };
 }
 
 /* An ini file: [options], [hashes], [hashranges], [filtering],
@@ -330,20 +338,20 @@ static int read_ini(const char *buf, size_t n, int src, const char *game_id, cha
             if (same_nocase(k, "hash")) {
                 have_hash = 1;
                 if (src == 2 && !*v) {}             /* the [games] file keeps textures.ini's */
-                else if (same_nocase(v, "quick")) g.hash = HASH_QUICK;
-                else if (same_nocase(v, "xxh32")) g.hash = HASH_XXH32;
-                else if (same_nocase(v, "xxh64")) g.hash = HASH_XXH64;
+                else if (same_nocase(v, "quick")) g->hash = HASH_QUICK;
+                else if (same_nocase(v, "xxh32")) g->hash = HASH_XXH32;
+                else if (same_nocase(v, "xxh64")) g->hash = HASH_XXH64;
                 else { *error = "textures.ini: unsupported hash type"; return -1; }
             } else if (same_nocase(k, "ignoreAddress")) {
-                g.ignore_addr = truth(v);
+                g->ignore_addr = truth(v);
             } else if (same_nocase(k, "reduceHash")) {
-                g.reduce = truth(v);
+                g->reduce = truth(v);
             } else if (same_nocase(k, "video")) {
-                g.video = truth(v);
+                g->video = truth(v);
             } else if (same_nocase(k, "skipLastDXT1Blocks128x64")) {
-                g.skip_dxt1[0] = atoi(v);
+                g->skip_dxt1[0] = atoi(v);
             } else if (same_nocase(k, "skipLastDXT1Blocks128x128")) {
-                g.skip_dxt1[1] = atoi(v);
+                g->skip_dxt1[1] = atoi(v);
             }
         } else if (same_nocase(section, "games")) {
             if (src == 1 && game_id && same_nocase(k, game_id)) snprintf(game, ngame, "%s", v);
@@ -364,28 +372,37 @@ static int read_ini(const char *buf, size_t n, int src, const char *game_id, cha
     return 0;
 }
 
-void bpr_pack_close(void) {
-    for (int i = 0; i < g.na; i++)
-        for (int l = 0; l < g.a[i].nlev; l++) free(g.a[i].file[l]);
-    free(g.a);
-    free(g.f);
-    free(g.r);
-    free(g.rr);
-    free(g.dir);
-    if (g.in_zip) mz_zip_reader_end(&g.zip);
+static void drop(pack *p) {
+    for (int i = 0; i < p->na; i++)
+        for (int l = 0; l < p->a[i].nlev; l++) free(p->a[i].file[l]);
+    free(p->a);
+    free(p->f);
+    free(p->r);
+    free(p->rr);
+    free(p->dir);
+    if (p->in_zip) mz_zip_reader_end(&p->zip);
+    free(p);
     for (int i = 0; i < g_nnamed; i++) free(g_named[i].file);
     free(g_named);
     g_named = NULL;
     g_nnamed = g_cnamed = 0;
-    memset(&g, 0, sizeof g);
+    g = &none;
 }
 
-void *bpr_pack_read(const char *file, size_t *size) {
+void bpr_pack_close(void) {
+    for (int i = 0; i < g_npacks; i++) drop(g_packs[i]);
+    free(g_packs);
+    g_packs = NULL;
+    g_npacks = 0;
+}
+
+/* A file of g, the pack being opened or looked up in. */
+static void *read_file(const char *file, size_t *size) {
     *size = 0;
-    if (g.in_zip) return mz_zip_reader_extract_file_to_heap(&g.zip, file, size, 0);   /* names: any case */
-    if (!g.dir) return NULL;
+    if (g->in_zip) return mz_zip_reader_extract_file_to_heap(&g->zip, file, size, 0);   /* names: any case */
+    if (!g->dir) return NULL;
     char path[1024];
-    snprintf(path, sizeof path, "%s/%s", g.dir, file);
+    snprintf(path, sizeof path, "%s/%s", g->dir, file);
     FILE *f = fopen(path, "rb");
     if (!f) return NULL;
     void *d = NULL;
@@ -398,10 +415,15 @@ void *bpr_pack_read(const char *file, size_t *size) {
     return d;
 }
 
+void *bpr_pack_read(int pack, const char *file, size_t *size) {
+    use(pack);
+    return read_file(file, size);
+}
+
 /* An ini file of the pack, read and applied; 1 when it isn't there. */
 static int load_ini(const char *file, int src, const char *game_id, char *game, size_t ngame, const char **error) {
     size_t n;
-    char *buf = bpr_pack_read(file, &n);
+    char *buf = read_file(file, &n);
     if (!buf) return 1;
     const int r = read_ini(buf, n, src, game_id, game, ngame, error);
     free(buf);
@@ -409,70 +431,75 @@ static int load_ini(const char *file, int src, const char *game_id, char *game, 
 }
 
 int bpr_pack_open(const char *dir, const char *const *root, int nroot, const char *game_id, const char **error) {
-    bpr_pack_close();
     *error = NULL;
+    pack *p = calloc(1, sizeof *p), **ps = p ? realloc(g_packs, (size_t)(g_npacks + 1) * sizeof *g_packs) : NULL;
+    if (!ps) { free(p); *error = "out of memory"; return -1; }
+    g_packs = ps;
+    g = p;      /* by pointer: an open zip points at itself */
     char path[1024], game[256] = "";
     snprintf(path, sizeof path, "%s/textures.zip", dir);
-    g.dir = dup(dir);
-    g.in_zip = mz_zip_reader_init_file(&g.zip, path, 0);
+    g->dir = dup(dir);
+    g->in_zip = mz_zip_reader_init_file(&g->zip, path, 0);
     g_src = 0;
-    if (g.in_zip) {                                     /* the zip's root, not the folder's */
-        const mz_uint n = mz_zip_reader_get_num_files(&g.zip);
+    if (g->in_zip) {                                     /* the zip's root, not the folder's */
+        const mz_uint n = mz_zip_reader_get_num_files(&g->zip);
         for (mz_uint i = 0; i < n; i++) {
             char name[256];
-            if (mz_zip_reader_get_filename(&g.zip, i, name, sizeof name) && !strchr(name, '/'))
+            if (mz_zip_reader_get_filename(&g->zip, i, name, sizeof name) && !strchr(name, '/'))
                 add_root_file(name);
         }
     } else {
         for (int i = 0; i < nroot; i++) add_root_file(root[i]);
     }
     int r = load_ini("textures.ini", 1, game_id, game, sizeof game, error);
-    if (r == 1 && g.in_zip) { *error = "textures.zip has no textures.ini"; r = -1; }
+    if (r == 1 && g->in_zip) { *error = "textures.zip has no textures.ini"; r = -1; }
     if (r == 0 && *game && strcmp(game, "true") != 0 && !same_nocase(game, "textures.ini")) {
         r = load_ini(game, 2, NULL, NULL, 0, error);
         if (r == 1) { *error = "textures.ini: the [games] file is missing"; r = -1; }
     }
-    if (r < 0) { bpr_pack_close(); return -1; }
-    if (g.hash == HASH_QUICK) g.ignore_addr = g.reduce = 0;     /* both need a safer hash */
+    if (r < 0) { drop(p); return -1; }
+    if (g->hash == HASH_QUICK) g->ignore_addr = g->reduce = 0;     /* both need a safer hash */
     build_aliases();
-    if (r == 1 && !g.na) { *error = "no textures.ini and no hash-named images"; bpr_pack_close(); return -1; }
-    g.active = 1;
+    if (r == 1 && !g->na) { *error = "no textures.ini and no hash-named images"; drop(p); return -1; }
+    g->active = 1;
+    g_packs[g_npacks++] = p;
     return 0;
 }
 
-int bpr_pack_video(void) { return g.video; }
+int bpr_pack_video(int pack) { use(pack); return g->video; }
 
-int bpr_pack_active(void) { return g.active; }
+int bpr_pack_active(void) { return g_npacks; }
 
 /* ---- keys ---------------------------------------------------------------- */
 
 static const uint8_t BPP[11] = { 16, 16, 16, 32, 4, 8, 16, 32, 4, 8, 8 };
 
 static int lookup_range(uint32_t addr, int w, int h, int *nw, int *nh) {
-    for (int i = g.nr - 1; i >= 0; i--)                 /* the [games] file's, read last, win */
-        if (g.r[i].addr == addr && g.r[i].w == w && g.r[i].h == h) { *nw = g.r[i].nw; *nh = g.r[i].nh; return 1; }
+    for (int i = g->nr - 1; i >= 0; i--)                 /* the [games] file's, read last, win */
+        if (g->r[i].addr == addr && g->r[i].w == w && g->r[i].h == h) { *nw = g->r[i].nw; *nh = g->r[i].nh; return 1; }
     *nw = w;
     *nh = h;
     return 0;
 }
 
 static float reduce_for(int w, int h) {
-    for (int i = g.nrr - 1; i >= 0; i--)
-        if (g.rr[i].w == w && g.rr[i].h == h) return g.rr[i].v;
+    for (int i = g->nrr - 1; i >= 0; i--)
+        if (g->rr[i].w == w && g->rr[i].h == h) return g->rr[i].v;
     return 0.5f;
 }
 
 static int log2i(int v) { int l = 0; while (v > 1) { v >>= 1; l++; } return l; }
 
 static uint32_t hash_bytes(const uint8_t *p, uint32_t n) {
-    switch (g.hash) {
+    switch (g->hash) {
     case HASH_XXH32: return bpr_xxh32(p, n, 0xBACD7814u);
     case HASH_XXH64: return (uint32_t)bpr_xxh64(p, n, 0xBACD7814u);
     default:         return bpr_quick_hash(p, n, ((uintptr_t)p & 0xF) == 0);
     }
 }
 
-int bpr_pack_key(const psp_draw_state *st, int max_v, uint64_t *cachekey, uint32_t *hash) {
+int bpr_pack_key(int pack, const psp_draw_state *st, int max_v, uint64_t *cachekey, uint32_t *hash) {
+    use(pack);
     const int fmt = st->tex_fmt;
     if (fmt < 0 || fmt > PSP_TPSM_DXT5) return 0;
     const uint32_t addr = st->tex_addr & 0x0FFFFFF0u;     /* as TBP0/TBW0 give it: 16-byte aligned */
@@ -496,14 +523,14 @@ int bpr_pack_key(const psp_draw_state *st, int max_v, uint64_t *cachekey, uint32
         const int seen = max_v > 272 ? max_v : 272;
         if (h == 512 && max_v > 0 && seen < 512) h = seen;
     }
-    const float red = g.reduce ? reduce_for(w, h) : 1.0f;
+    const float red = g->reduce ? reduce_for(w, h) : 1.0f;
     uint32_t bufw = (uint32_t)st->tex_bw & (fmt >= PSP_TPSM_DXT1 ? 0x7FFu : 0x7FFu & ~(128u / bpp - 1));
     if (!bufw) bufw = 128 / bpp;
     *hash = 0;
     if (bufw <= (uint32_t)w) {          /* rows run on: one span */
         const uint32_t px = bufw * (uint32_t)h + ((uint32_t)w - bufw);
         uint32_t size = (uint32_t)((float)(bpp * px / 8) * red);
-        const int skip = fmt != PSP_TPSM_DXT1 || w != 128 ? 0 : h == 64 ? g.skip_dxt1[0] : h == 128 ? g.skip_dxt1[1] : 0;
+        const int skip = fmt != PSP_TPSM_DXT1 || w != 128 ? 0 : h == 64 ? g->skip_dxt1[0] : h == 128 ? g->skip_dxt1[1] : 0;
         if (skip > 0 && (uint32_t)skip * 8 <= size) size -= (uint32_t)skip * 8;     /* skipLastDXT1Blocks */
         const uint8_t *p = psp_mem_ptr(addr, size);
         if (p) *hash = hash_bytes(p, size);
@@ -525,9 +552,9 @@ static const alias *find_alias(uint64_t ck, uint32_t h) {
     const struct { uint64_t ck; uint32_t h; int with_addr; } tries[6] = {
         { ck, h, 0 }, { lo, 0, 0 }, { ck, 0, 1 }, { lo, h, 0 }, { hi, h, 1 }, { 0, h, 0 } };
     for (int i = 0; i < 6; i++) {
-        if (tries[i].with_addr && g.ignore_addr) continue;
+        if (tries[i].with_addr && g->ignore_addr) continue;
         const alias key = { tries[i].ck, tries[i].h, 0, { NULL } };
-        const alias *a = g.na ? bsearch(&key, g.a, (size_t)g.na, sizeof *g.a, cmp_alias) : NULL;
+        const alias *a = g->na ? bsearch(&key, g->a, (size_t)g->na, sizeof *g->a, cmp_alias) : NULL;
         if (a) return a;
     }
     return NULL;
@@ -538,24 +565,40 @@ static int find_filter(uint64_t ck, uint32_t h) {
     const struct { uint64_t ck; uint32_t h; int with_addr; } tries[7] = {
         { ck, h, 0 }, { lo, 0, 0 }, { ck, 0, 1 }, { lo, h, 0 }, { hi, h, 1 }, { 0, h, 0 }, { 0, 0, 0 } };
     for (int i = 0; i < 7; i++) {
-        if (tries[i].with_addr && g.ignore_addr) continue;
-        for (int k = g.nf - 1; k >= 0; k--)
-            if (g.f[k].ck == tries[i].ck && g.f[k].h == tries[i].h) return g.f[k].mode;
+        if (tries[i].with_addr && g->ignore_addr) continue;
+        for (int k = g->nf - 1; k >= 0; k--)
+            if (g->f[k].ck == tries[i].ck && g->f[k].h == tries[i].h) return g->f[k].mode;
     }
     return 0;
 }
 
-const char *const *bpr_pack_find(uint64_t cachekey, uint32_t hash, int *filter, int *w, int *h, int *nlev) {
+const char *const *bpr_pack_find(int pack, uint64_t cachekey, uint32_t hash, int *filter, int *w, int *h, int *nlev) {
+    use(pack);
     *filter = 0;
     *nlev = 0;
-    if (!g.active) return NULL;
+    if (!g->active) return NULL;
     lookup_range((uint32_t)(cachekey >> 32), *w, *h, w, h);
-    if (g.ignore_addr) cachekey &= 0xFFFFFFFFull;
+    if (g->ignore_addr) cachekey &= 0xFFFFFFFFull;
     const alias *a = find_alias(cachekey, hash);
     if (a) *nlev = a->nlev;
     if (a && !*a->file[0]) return (const char *const *)a->file;    /* left alone: no [filtering] either */
     *filter = find_filter(cachekey, hash);      /* PPSSPP filters a texture with no image too */
     return a ? (const char *const *)a->file : NULL;
+}
+
+int bpr_pack_lookup(const psp_draw_state *st, int max_v, int video, bpr_pack_hit *hit) {
+    int keyed = 0;
+    memset(hit, 0, sizeof *hit);
+    for (int p = 0; p < (g_npacks ? g_npacks : 1) && !hit->files; p++) {    /* none open: `none` */
+        uint64_t ck;
+        uint32_t h;
+        int w = st->tex_w, hh = st->tex_h, f, n;
+        if ((video && !bpr_pack_video(p)) || !bpr_pack_key(p, st, max_v, &ck, &h)) continue;
+        const char *const *files = bpr_pack_find(p, ck, h, &f, &w, &hh, &n);
+        if (!keyed++ || files) *hit = (bpr_pack_hit){ p, ck, h, hit->filter, w, hh, n, files };
+        if (files || !hit->filter) hit->filter = f;
+    }
+    return keyed != 0;
 }
 
 void bpr_pack_name(uint64_t cachekey, uint32_t hash, char out[25]) {

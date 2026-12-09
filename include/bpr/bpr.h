@@ -52,6 +52,14 @@ void bpr_backend_options(int scale, int msaa, int full_colour);
  * the GPU draws it; the software rasterizer and BPR_CHECK keep the original. */
 void bpr_backend_textures(const char *pack_dir, const char *dump_dir);
 
+/* Before init: several texture packs at once, dirs[0] looked in first: for
+ * each texture the first pack with a replacement wins, each pack keying it
+ * with its own textures.ini settings. A folder that doesn't exist is
+ * skipped. This replaces the packs set before, and bpr_backend_textures
+ * replaces these (with one pack, or none for NULL): to have a dump folder
+ * too, call bpr_backend_textures(NULL, dump) first. */
+void bpr_backend_texture_packs(const char *const *dirs, int n);
+
 /* Before init: the game's disc ID ("ULUS10432"), which picks a pack's
  * per-game file from its [games] section. */
 void bpr_backend_game(const char *disc_id);

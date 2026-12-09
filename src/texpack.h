@@ -14,33 +14,56 @@
 /* The most image levels a key can name: hash, hash_1 ... hash_11. */
 #define BPR_PACK_LEVELS 12
 
-/* Loads the pack in `dir`: textures.zip if there is one (it wins over the
- * folder), else textures.ini and the `nroot` hash-named image files in the
- * folder's root (names only). game_id (a disc ID such as "ULUS10432", or
- * NULL) picks a per-game file from [games]. Returns 0 when there is
- * something to replace; on failure *error says why. */
+/* Several packs may be open at once, each with its own textures.ini
+ * settings; the functions below take a pack's index, 0 for the first one
+ * opened. An index past them stands for no pack: the default settings,
+ * nothing to replace. */
+
+/* Loads the pack in `dir` after the ones open: textures.zip if there is one
+ * (it wins over the folder), else textures.ini and the `nroot` hash-named
+ * image files in the folder's root (names only). game_id (a disc ID such as
+ * "ULUS10432", or NULL) picks a per-game file from [games]. Returns 0 when
+ * there is something to replace; on failure *error says why and the pack is
+ * not added. */
 int bpr_pack_open(const char *dir, const char *const *root, int nroot, const char *game_id, const char **error);
+/* How many packs are open. */
 int bpr_pack_active(void);
+/* Closes them all. */
 void bpr_pack_close(void);
 
 /* A pack file's bytes (from the zip or the folder), malloc'd, or NULL. */
-void *bpr_pack_read(const char *file, size_t *size);
+void *bpr_pack_read(int pack, const char *file, size_t *size);
 
 /* [options] video: whether textures a video was decoded into are replaced
  * (and dumped). */
-int bpr_pack_video(void);
+int bpr_pack_video(int pack);
 
 /* PPSSPP's 64-bit cache key (address, size, palette hash) and 32-bit data
- * hash for the texture `st` names. max_v: the largest V of the draw's
- * vertices in through mode, 0 otherwise. Returns 0 if the data can't be read. */
-int bpr_pack_key(const psp_draw_state *st, int max_v, uint64_t *cachekey, uint32_t *hash);
+ * hash for the texture `st` names, under the pack's settings. max_v: the
+ * largest V of the draw's vertices in through mode, 0 otherwise. Returns 0
+ * if the data can't be read. */
+int bpr_pack_key(int pack, const psp_draw_state *st, int max_v, uint64_t *cachekey, uint32_t *hash);
 
 /* The pack's images for a key, level 0 first (*nlev of them), relative to
  * the pack; a single "" when the pack says to leave the texture as it is;
  * NULL when it names none. *filter: 0 the game's, 1 nearest, 2 linear
  * ([filtering]). *w, *h: the part of the texture the images stand for
  * ([hashranges]), given the texture's size in. */
-const char *const *bpr_pack_find(uint64_t cachekey, uint32_t hash, int *filter, int *w, int *h, int *nlev);
+const char *const *bpr_pack_find(int pack, uint64_t cachekey, uint32_t hash, int *filter, int *w, int *h, int *nlev);
+
+/* The packs in order, each keying st with its own settings: the first that
+ * names it wins. video: st holds a video's frame, which only packs with
+ * [options] video look at. Returns 0 when no pack keyed it; with no pack
+ * open, st is keyed with the default settings (for dumps). */
+typedef struct {
+    int pack;                   /* the winner, else the first pack that keyed st */
+    uint64_t cachekey;          /* that pack's key, as bpr_pack_key gives it */
+    uint32_t hash;
+    int filter;                 /* the winner's, else the first [filtering] that names st */
+    int w, h, nlev;             /* as bpr_pack_find gives them */
+    const char *const *files;   /* the winner's images, as bpr_pack_find gives them; NULL: none */
+} bpr_pack_hit;
+int bpr_pack_lookup(const psp_draw_state *st, int max_v, int video, bpr_pack_hit *hit);
 
 /* The name PPSSPP gives a key's image (without extension), as dumps use. */
 void bpr_pack_name(uint64_t cachekey, uint32_t hash, char out[25]);
