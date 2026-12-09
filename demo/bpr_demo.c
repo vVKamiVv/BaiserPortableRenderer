@@ -7,13 +7,18 @@
  * of light under a spinning crystal with a see-through shell, a ring of lit panels turning
  * around it, and glowing particles added on top. The camera circles it once in `frames`.
  *
- *   bpr_demo <out folder> [--frames N] [--scale N] [--msaa N] [--aniso N] [--full] [--paths] [--pack DIR] [--dump DIR]
+ *   bpr_demo <out folder> [--frames N] [--scale N] [--msaa N] [--aniso N] [--full] [--paths] [--pack DIR] [--dump DIR] [--audio WAV]
  *   bpr_demo --textures <folder>
  *
  * Each frame is saved as gNNNN.ppm, as the GPU drew it (480 x 272 times the scale). Under
  * BPR_CHECK=1, sNNNN.ppm is the software rasterizer's frame too, read from VRAM. --textures
  * writes the scene's textures as PAM files, as the scene uses them (NAME_lo.pam) and eight
- * times larger (NAME_hi.pam), for making a texture pack (tools/demo_pack.py). */
+ * times larger (NAME_hi.pam), for making a texture pack (tools/demo_pack.py).
+ *
+ * --audio WAV: the geometry-aware reverb (bpr_backend_room). For the second half of the loop
+ * a hall closes round the scene; a ping every half second goes through the reverb, and the
+ * sound (44.1 kHz stereo) is saved as WAV. The room and the reverb's level in each half are
+ * printed. */
 
 #include "bpr/bpr.h"
 #include "psprecomp/mem.h"
@@ -213,6 +218,29 @@ static int write_textures(const char *dir) {
     return 0;
 }
 
+static void write_wav(const char *path, const int16_t *s, int frames) {
+    FILE *fp = fopen(path, "wb");
+    if (!fp) { fprintf(stderr, "bpr_demo: can't write %s\n", path); return; }
+    const uint32_t data = (uint32_t)frames * 4, rate = 44100, bytes = rate * 4;
+    fwrite("RIFF", 1, 4, fp);
+    const uint32_t riff = 36 + data;
+    fwrite(&riff, 4, 1, fp);
+    fwrite("WAVEfmt ", 1, 8, fp);
+    const uint32_t fmt_len = 16;
+    const uint16_t pcm = 1, ch = 2, align = 4, bits = 16;
+    fwrite(&fmt_len, 4, 1, fp);
+    fwrite(&pcm, 2, 1, fp);
+    fwrite(&ch, 2, 1, fp);
+    fwrite(&rate, 4, 1, fp);
+    fwrite(&bytes, 4, 1, fp);
+    fwrite(&align, 2, 1, fp);
+    fwrite(&bits, 2, 1, fp);
+    fwrite("data", 1, 4, fp);
+    fwrite(&data, 4, 1, fp);
+    fwrite(s, 4, (size_t)frames, fp);
+    fclose(fp);
+}
+
 /* ---- the scene ----------------------------------------------------------------------------- */
 
 typedef struct { float x, y, z; } vec3;
@@ -226,6 +254,7 @@ static vec3 norm(vec3 a) { return mul(a, 1.0f / sqrtf(dot(a, a))); }
 
 /* The camera: view space is x right, y up, z forward (the clip w). */
 static vec3 g_eye, g_right, g_up, g_fwd;
+static int g_audio, g_hall;             /* --audio; the hall is up */
 static int g_paths;                     /* --paths: also draw through a view with no GPU target, and gpu_paths */
 static const float FX = 1.30f;                  /* 1 / tan(75 degrees / 2) */
 static psp_xform g_xf;
@@ -304,6 +333,12 @@ static uint32_t shade(float r, float g, float b, float a) { return rgba(r * 255,
 static void tri(const psp_draw_state *st, psp_vertex a, psp_vertex b, psp_vertex c) {
     if (a.w < NEAR || b.w < NEAR || c.w < NEAR) return;
     const psp_vertex v[3] = { a, b, c };
+    if (g_audio) {      /* with their transform, as the GE's are: the reverb reads where they are */
+        psp_draw_state x = *st;
+        x.xf = &g_xf;
+        bpr_backend.draw(PSP_PRIM_TRIANGLES, v, 3, &x);
+        return;
+    }
     bpr_backend.draw(PSP_PRIM_TRIANGLES, v, 3, st);
 }
 
@@ -379,6 +414,7 @@ static void gpu_paths(float t) {
 
 static void draw_frame(int f, int frames) {
     const float t = (float)f / (float)frames;  /* 0..1 over the loop */
+    g_hall = g_audio && f >= frames / 2;
     const float ang = 2 * PI * t;
     g_eye = v3(13.5f * sinf(ang), 4.2f + 0.6f * sinf(2 * ang), -13.5f * cosf(ang));
     g_fwd = norm(sub(v3(0, 1.6f, 0), g_eye));
@@ -443,6 +479,28 @@ static void draw_frame(int f, int frames) {
             quad(&fl, xv(p[0], 0, 0, floor_light(p[0])), xv(p[1], 64, 0, floor_light(p[1])),
                  xv(p[2], 64, 64, floor_light(p[2])), xv(p[3], 0, 64, floor_light(p[3])));
         }
+
+    /* With --audio, the second half: a hall 40 x 40 m and 12 m high round the scene, in 2 m cells
+     * (a cell with a corner behind the eye is left out). */
+    if (g_hall) {
+        psp_draw_state hw = base();
+        hw.ztest = hw.zwrite = 1;
+        hw.zfunc = 7;
+        hw.fog = 1;
+        hw.fog_color = HORIZON & 0xFFFFFF;
+        for (int side = 0; side < 5; side++)
+            for (int a = -20; a < 20; a += 2)
+                for (int b = 0; b < (side < 4 ? 12 : 40); b += 2) {
+                    vec3 p[4];
+                    for (int k = 0; k < 4; k++) {
+                        const float u = (float)a + (k == 1 || k == 2 ? 2 : 0), w = (float)b + (k >= 2 ? 2 : 0);
+                        p[k] = side == 0 ? v3(u, w, 20) : side == 1 ? v3(u, w, -20) : side == 2 ? v3(20, w, u) :
+                               side == 3 ? v3(-20, w, u) : v3(u, 12, w - 20);
+                    }
+                    const uint32_t c = side == 4 ? shade(0.30f, 0.28f, 0.32f, 1) : shade(0.45f, 0.40f, 0.36f, 1);
+                    quad(&hw, xv(p[0], 0, 0, c), xv(p[1], 0, 0, c), xv(p[2], 0, 0, c), xv(p[3], 0, 0, c));
+                }
+    }
 
     /* A ring of panels, each a cube turning on its own, lit by the sun and the crystal. */
     psp_draw_state pn = textured(TEX_PANEL, 32);
@@ -544,11 +602,11 @@ static void draw_frame(int f, int frames) {
 int main(int argc, char **argv) {
     if (argc >= 3 && strcmp(argv[1], "--textures") == 0) return write_textures(argv[2]);
     if (argc < 2 || argv[1][0] == '-') {
-        fprintf(stderr, "bpr_demo <out folder> [--frames N] [--scale N] [--msaa N] [--aniso N] [--full] [--paths] [--pack DIR] [--dump DIR]\n"
+        fprintf(stderr, "bpr_demo <out folder> [--frames N] [--scale N] [--msaa N] [--aniso N] [--full] [--paths] [--pack DIR] [--dump DIR] [--audio WAV]\n"
                         "bpr_demo --textures <folder>\n");
         return 2;
     }
-    const char *out = argv[1], *pack = NULL, *dump = NULL;
+    const char *out = argv[1], *pack = NULL, *dump = NULL, *wav = NULL;
     int frames = 150, scale = 1, msaa = 1, full = 0, aniso = 1;
     for (int i = 2; i < argc; i++) {
         const char *a = argv[i], *v = i + 1 < argc ? argv[i + 1] : NULL;
@@ -561,6 +619,7 @@ int main(int argc, char **argv) {
         else if (strcmp(a, "--aniso") == 0) aniso = atoi(v);
         else if (strcmp(a, "--pack") == 0) pack = v;
         else if (strcmp(a, "--dump") == 0) dump = v;
+        else if (strcmp(a, "--audio") == 0) wav = v;
         else { fprintf(stderr, "bpr_demo: unknown %s\n", a); return 2; }
         i++;
     }
@@ -605,6 +664,14 @@ int main(int argc, char **argv) {
     bpr_backend_options(scale, msaa, full);
     bpr_backend_anisotropy(aniso);
     if (pack || dump) bpr_backend_textures(pack, dump);
+    g_audio = wav != NULL;
+    if (g_audio && frames > 1000000) { fprintf(stderr, "bpr_demo: --audio takes up to 1000000 frames\n"); return 2; }
+    if (g_audio) bpr_backend_room(1.0f);        /* the scene's units are metres */
+    enum { RATE = 44100, BLOCK = RATE / 60 };   /* a frame's sound at 60 frames a second */
+    int16_t *snd = g_audio ? calloc((size_t)frames * BLOCK * 2, sizeof *snd) : NULL;
+    double wet_e[2] = { 0, 0 };
+    long wet_n[2] = { 0, 0 };
+    if (g_audio && !snd) return 1;
     if (bpr_backend.init(480, 272) != 0) { fprintf(stderr, "bpr_demo: no GPU\n"); return 1; }
     psp_render_use(&bpr_backend);
 
@@ -612,6 +679,30 @@ int main(int argc, char **argv) {
     int missing = 0;
     for (int f = 0; f < frames; f++) {
         draw_frame(f, frames);
+        if (g_audio) {      /* a ping every half second: dry into the mix, and sent to the reverb */
+            int16_t send[BLOCK * 2], wet[BLOCK * 2];
+            for (int i = 0; i < BLOCK; i++) {
+                const float ts = (float)((f % 30) * BLOCK + i) / RATE;   /* since the ping */
+                const int16_t p = (int16_t)(12000.0f * sinf(2 * PI * 880 * ts) * expf(-ts / 0.03f));
+                send[2 * i] = send[2 * i + 1] = p;
+            }
+            memset(wet, 0, sizeof wet);
+            bpr_reverb(send, wet, BLOCK, RATE);
+            int16_t *o = snd + (size_t)f * BLOCK * 2;
+            for (int i = 0; i < BLOCK * 2; i++) {
+                const int m = send[i] + wet[i];
+                o[i] = (int16_t)(m > 32767 ? 32767 : m < -32768 ? -32768 : m);
+                if (f % 30 >= 12) {      /* the tail: 0.2 to 0.5 s after the ping, dry long gone */
+                    wet_e[g_hall] += (double)wet[i] * wet[i];
+                    wet_n[g_hall]++;
+                }
+            }
+            if (f == frames / 4 || f == frames * 3 / 4) {
+                const bpr_room r = bpr_backend_room_now();
+                printf("frame %d (%s): room %.1f m, %.0f%% open, decay %.2f s\n", f, g_hall ? "hall" : "open field",
+                       r.size, r.open * 100, r.decay);
+            }
+        }
         if (g_paths) psp_render_vram_access(ZBUF, 512u * 272u * 2u, 0);   /* the CPU reads depth: it comes back */
         int w, h;
         uint32_t *shot = bpr_backend_screenshot(&w, &h);
@@ -628,6 +719,12 @@ int main(int argc, char **argv) {
         }
     }
     bpr_backend_report();
+    if (g_audio) {
+        write_wav(wav, snd, frames * BLOCK);
+        printf("reverb tail (RMS 0.2 to 0.5 s after a ping): open field %.1f, hall %.1f\n",
+               wet_n[0] ? sqrt(wet_e[0] / (double)wet_n[0]) : 0.0, wet_n[1] ? sqrt(wet_e[1] / (double)wet_n[1]) : 0.0);
+        free(snd);
+    }
     if (missing) fprintf(stderr, "bpr_demo: %d frames had no GPU picture\n", missing);
     return missing ? 1 : 0;
 }

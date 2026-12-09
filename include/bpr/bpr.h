@@ -105,6 +105,32 @@ void bpr_backend_camera(bpr_camera_capture capture, bpr_camera_move move);
  * the game's thread, after a present: it waits for the GPU. */
 uint32_t *bpr_backend_screenshot(int *w, int *h);
 
+/* Geometry-aware reverb (opt-in): with units_per_metre > 0 (the game's units in a metre; 0 turns
+ * it off and makes the room open again), the backend keeps each frame's opaque 3D triangles
+ * (transformed, depth tested and written, not culled, drawn into the picture then presented)
+ * and, at each present that follows new draws, samples them at 16 x 9 points through the screen
+ * as rays from the camera meet them. What it finds sets a reverb for the sound a host sends to
+ * it (a game's reverb sends). Only what the camera sees is sampled, and a triangle with a corner
+ * behind the eye is left out, not clipped. Before or after init, from any thread. */
+void bpr_backend_room(float units_per_metre);
+
+typedef struct {
+    float size;     /* the mean distance to what the rays met, in metres */
+    float open;     /* the share of rays that met nothing within 100 m, 0 to 1 */
+    float decay;    /* the reverb's decay to -60 dB, in seconds (0: none) */
+} bpr_room;
+
+/* The room as last estimated, eased over a few frames; { 0, 1, 0 } (open, no reverb) before the
+ * first estimate and while off. Any thread. */
+bpr_room bpr_backend_room_now(void);
+
+/* frames of stereo 16-bit sound (send, left and right interleaved) through the reverb for the
+ * room now, added into mix (the same layout, clipped to 16 bits; send and mix may be the same
+ * buffer). rate in Hz: delays are kept in full up to 48 kHz, and a new rate starts the reverb
+ * afresh. No decay or all open: nothing is added. One reverb: call it from one thread (the audio
+ * thread) at a time. */
+void bpr_reverb(const int16_t *send, int16_t *mix, int frames, int rate);
+
 /* Prints to stderr what the backend could not draw exactly, what it copied back
  * to VRAM or took on the GPU instead, and the time spent waiting on read-backs. */
 void bpr_backend_report(void);

@@ -67,6 +67,18 @@ jobs:
           test "$(zback metal/checked.log)" -ge 180
           test "$(zback metal/scaled.log)" -ge 60
           test "$(ls metal/scaled/g*.ppm | wc -l)" -eq 30
+          # The geometry-aware reverb: the demo's open field, then a hall round it; the hall's
+          # reverb tail has to be well above the open field's.
+          mkdir -p metal/audio
+          "$DEMO" metal/audio --frames 120 --audio metal/reverb.wav 2>&1 | tee metal/audio.log
+          python3 - metal/audio.log <<'EOF'
+          import re, sys
+          m = re.search(r'open field ([0-9.]+), hall ([0-9.]+)', open(sys.argv[1]).read())
+          f, h = float(m.group(1)), float(m.group(2))
+          print('reverb tail: open field', f, 'hall', h)
+          sys.exit(0 if h > 3 * f > 0 else 1)
+          EOF
+          test -s metal/reverb.wav
       - name: Metal frames
         if: runner.os == 'macOS' && always()
         uses: actions/upload-artifact@v4

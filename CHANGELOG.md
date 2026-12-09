@@ -5,6 +5,14 @@ and `include/bpr/platform.h` as the contract. Before 1.0, a minor version may al
 
 ## Unreleased
 
+### Geometry-aware reverb (opt-in)
+- `bpr_backend_room(units_per_metre)`: each frame's opaque 3D triangles, sampled at 16 x 9 points
+  through the screen as rays from the camera meet them, give the room's size, openness and decay
+  (`bpr_backend_room_now`).
+- `bpr_reverb(send, mix, frames, rate)`: the sound a host sends to it through a Freeverb-style
+  reverb set by that room, added into its mix. `test_acoustics` checks the estimate and the
+  reverb without a GPU.
+
 ### Tools
 - `bpr_demo --paths` also draws through the compute shaders (pictures and depth used as
   textures), draws that read their target and a depth read-back; the macOS CI job runs it on

@@ -160,6 +160,7 @@ software rasterizer's VRAM is then compared with the GPU's.
 | `bpr_backend_game(disc_id)` | The disc ID (`"ULUS10432"`), which picks a pack's per-game file |
 | `bpr_backend_smooth(on)` | Frames in between the game's (below) |
 | `bpr_backend_camera(capture, move)` | The camera hook for frames in between (below) |
+| `bpr_backend_room(units_per_metre)` | The geometry-aware reverb (below), from any thread at any time; 0 turns it off |
 
 A pack made for PPSSPP works unchanged, so a host can look for one where PPSSPP keeps them
 (`memstick/PSP/TEXTURES/<disc ID>`) and let the player choose another folder.
@@ -191,6 +192,28 @@ first-person dungeon (`src/camera_persona.c` there), reading the game's own walk
 
 `BPR_REDRAW_CHECK=1` checks frames in between headless: each shown frame drawn again must match
 the game's, and a frame the hook moved on by one game frame is compared with the game's next.
+
+## The geometry-aware reverb
+
+`bpr_backend_room(units_per_metre)` turns it on: the game's units in a metre (1 if the game
+works in metres; a guess within a factor of two still gives a plausible room). From then on the
+backend keeps each frame's opaque 3D triangles and, at each present after new draws, estimates
+the room the camera sees. The host sends sound through it from its audio thread:
+
+```c
+bpr_backend_room(1.0f);                       /* the game's units are metres */
+...
+/* in the audio callback: send holds what the game sends to reverb, mix the output */
+bpr_reverb(send, mix, frames, 44100);         /* adds the reverb of send into mix */
+```
+
+`send` is what should sound in the room: on the PSP, the voices a game gives a reverb send
+(sceSasCore's `SetVolume` sends), not music played as a stream. `bpr_backend_room_now()` gives
+the estimate (`size` in metres, `open` 0 to 1, `decay` in seconds), from any thread.
+
+What it can't know: only what the camera sees is sampled, so a room behind the camera counts
+only once it comes into view; triangles with a corner behind the eye are left out, not clipped,
+so a big floor quad running under the camera can leave a gap; every surface absorbs the same.
 
 ## Testing a new game
 

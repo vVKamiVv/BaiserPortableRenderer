@@ -18,6 +18,7 @@
 #include "prims.h"
 #include "texpack.h"
 #include "frames.h"
+#include "acoustics.h"
 #include "psprecomp/mem.h"
 
 #include <SDL3/SDL.h>
@@ -239,6 +240,151 @@ void bpr_backend_options(int scale, int msaa, int full_colour) {
     g_scale = scale < 0 ? 1 : scale > 8 ? 8 : scale;     /* 0: the display's, at init */
     g_msaa = msaa >= 8 ? 8 : msaa >= 4 ? 4 : msaa >= 2 ? 2 : 1;
     g_full = full_colour != 0;
+}
+
+/* ---- geometry-aware reverb (acoustics.c) ---- */
+
+#define ROOM_TRIS 32768                 /* triangles kept a frame; past it, the rest are left out */
+static uint32_t vram_addr(uint32_t a);
+static SDL_AtomicU32 g_room_upm;        /* the game's units in a metre, as float bits; 0: off */
+static SDL_AtomicInt g_room_gen;        /* times turned off: the drawing path starts afresh at a new one */
+static int g_room_seen;                 /* the generation the drawing path's state belongs to */
+static bpr_acv *g_acv;                  /* the frame's triangles, 3 vertices each */
+static uint32_t *g_actgt;               /* the target each was drawn into */
+static int g_nac;                       /* triangles kept */
+static uint32_t g_room_tgt[16];         /* the targets drawn into since the last present */
+static int g_room_ntgt, g_room_ovf;     /* ovf: more targets than the set holds */
+static SDL_SpinLock g_room_lock;
+static bpr_room g_room = { 0, 1, 0 }, g_room_eased = { 0, 1, 0 };
+static int g_room_set;
+static bpr_reverb_state g_reverb;       /* static: nothing allocated on the audio thread */
+
+static float room_upm(void) {
+    const Uint32 b = SDL_GetAtomicU32(&g_room_upm);
+    float f;
+    SDL_memcpy(&f, &b, sizeof f);
+    return f;
+}
+
+void bpr_backend_room(float units_per_metre) {
+    const float u = SDL_isinf(units_per_metre) || !(units_per_metre > 0) ? 0 : units_per_metre;
+    Uint32 b;
+    SDL_memcpy(&b, &u, sizeof b);
+    /* Under the lock room_frame publishes under: an estimate begun before this is not published
+     * after it. Off: dry now, and the drawing path starts afresh at the new generation. */
+    SDL_LockSpinlock(&g_room_lock);
+    SDL_SetAtomicU32(&g_room_upm, b);
+    if (u == 0) {
+        SDL_AddAtomicInt(&g_room_gen, 1);
+        g_room = (bpr_room){ 0, 1, 0 };
+    }
+    SDL_UnlockSpinlock(&g_room_lock);
+}
+
+/* On the drawing path: its state started afresh if the reverb was turned off since. */
+static int room_sync(void) {
+    const int gen = SDL_GetAtomicInt(&g_room_gen);
+    if (gen != g_room_seen) {
+        g_nac = g_room_ntgt = g_room_ovf = g_room_set = 0;
+        g_room_eased = (bpr_room){ 0, 1, 0 };
+        g_room_seen = gen;
+    }
+    return gen;
+}
+
+bpr_room bpr_backend_room_now(void) {
+    SDL_LockSpinlock(&g_room_lock);
+    const bpr_room r = g_room;
+    SDL_UnlockSpinlock(&g_room_lock);
+    return r;
+}
+
+void bpr_reverb(const int16_t *send, int16_t *mix, int frames, int rate) {
+    bpr_reverb_run(&g_reverb, bpr_backend_room_now(), send, mix, frames, rate);
+}
+
+/* An opaque 3D primitive's triangles (transformed, depth tested and written, not culled, on
+ * screen), in view space, with the target they were drawn into. A triangle with a corner
+ * behind the eye is left out (not clipped). */
+static void room_keep(int prim, const psp_vertex *v, int count, const psp_draw_state *st, uint32_t target) {
+    room_sync();
+    const float upm = room_upm();
+    if (upm <= 0) return;
+    const uint32_t tgt = vram_addr(target);
+    int seen = 0;
+    for (int i = 0; i < g_room_ntgt; i++) seen |= g_room_tgt[i] == tgt;
+    if (!seen) {
+        if (g_room_ntgt < 16) g_room_tgt[g_room_ntgt++] = tgt;
+        else g_room_ovf = 1;
+    }
+    if (!st->xf || st->clear || !st->ztest || !st->zwrite) return;
+    if (prim != PSP_PRIM_TRIANGLES && prim != PSP_PRIM_TRIANGLE_STRIP && prim != PSP_PRIM_TRIANGLE_FAN) return;
+    if (!g_acv) {
+        g_acv = malloc(sizeof *g_acv * 3 * ROOM_TRIS);
+        g_actgt = malloc(sizeof *g_actgt * ROOM_TRIS);
+        if (!g_acv || !g_actgt) { free(g_acv); free(g_actgt); g_acv = NULL; g_actgt = NULL; return; }
+    }
+    const int cull = st->cull ? (st->cull_ccw ? 1 : -1) : 0;   /* as prims.c's bpr_triangles */
+    float m[12];
+    bpr_mat_mul(st->xf->view, st->xf->world, m);
+    const float s = 1.0f / upm;
+    const int n = prim == PSP_PRIM_TRIANGLES ? count / 3 : count - 2;
+    for (int t = 0; t < n && g_nac < ROOM_TRIS; t++) {
+        const int k[3] = { prim == PSP_PRIM_TRIANGLES ? 3 * t : prim == PSP_PRIM_TRIANGLE_FAN ? 0 : t,
+                           prim == PSP_PRIM_TRIANGLES ? 3 * t + 1 : t + 1, prim == PSP_PRIM_TRIANGLES ? 3 * t + 2 : t + 2 };
+        const psp_vertex *a = &v[k[0]], *b = &v[k[1]], *c = &v[k[2]];
+        if (a->behind || b->behind || c->behind || !(a->w > 0 && b->w > 0 && c->w > 0)) continue;
+        const int64_t area = ((int64_t)b->x - a->x) * ((int64_t)c->y - a->y) - ((int64_t)b->y - a->y) * ((int64_t)c->x - a->x);
+        const int cl = prim == PSP_PRIM_TRIANGLE_STRIP && (t & 1) ? -cull : cull;   /* odd strip triangles wind back */
+        if (area == 0 || (cl > 0 && area < 0) || (cl < 0 && area > 0)) continue;
+        const int x0 = SDL_min(a->x, SDL_min(b->x, c->x)), x1 = SDL_max(a->x, SDL_max(b->x, c->x));
+        const int y0 = SDL_min(a->y, SDL_min(b->y, c->y)), y1 = SDL_max(a->y, SDL_max(b->y, c->y));
+        if (x1 < 0 || y1 < 0 || x0 > 480 * 16 || y0 > 272 * 16) continue;     /* off screen */
+        for (int j = 0; j < 3; j++) {
+            const psp_vertex *p = &v[k[j]];
+            bpr_acv *o = &g_acv[3 * g_nac + j];
+            o->sx = (float)p->x / 16.0f;
+            o->sy = (float)p->y / 16.0f;
+            o->iw = 1.0f / p->w;
+            for (int e = 0; e < 3; e++)
+                o->p[e] = (m[e] * p->pos[0] + m[3 + e] * p->pos[1] + m[6 + e] * p->pos[2] + m[9 + e]) * s;
+        }
+        g_actgt[g_nac++] = tgt;
+    }
+}
+
+/* At a present of the picture at addr: the room from the triangles drawn into it, eased into the
+ * one the reverb uses. A picture not drawn into since the last present (one shown again) leaves
+ * the room, and what was kept for the others, as they are. */
+static void room_frame(uint32_t addr) {
+    const int gen = room_sync();
+    if (room_upm() <= 0) return;
+    const uint32_t shown = vram_addr(addr);
+    int drawn = g_room_ovf;             /* the set overflowed: it may have been */
+    for (int i = 0; i < g_room_ntgt; i++) drawn |= g_room_tgt[i] == shown;
+    if (!drawn) {
+        /* shown again, or a picture copied rather than drawn: nothing new for it. A full buffer
+         * nothing shown has used is let go, so the next frames are kept. */
+        if (g_nac >= ROOM_TRIS) g_nac = g_room_ntgt = 0;
+        return;
+    }
+    g_room_ntgt = g_room_ovf = 0;
+    int n = 0;
+    for (int t = 0; t < g_nac; t++)     /* those drawn into another target (a shadow map, say) out */
+        if (g_actgt[t] == shown) {
+            if (n != t) memmove(&g_acv[3 * n], &g_acv[3 * t], sizeof *g_acv * 3);
+            n++;
+        }
+    const bpr_room e = bpr_room_estimate(g_acv, n, 480, 272);
+    g_nac = 0;
+    const float k = g_room_set ? 0.15f : 1.0f;
+    g_room_eased.size += (e.size - g_room_eased.size) * k;
+    g_room_eased.open += (e.open - g_room_eased.open) * k;
+    g_room_eased.decay += (e.decay - g_room_eased.decay) * k;
+    g_room_set = 1;
+    SDL_LockSpinlock(&g_room_lock);
+    if (SDL_GetAtomicInt(&g_room_gen) == gen && room_upm() > 0) g_room = g_room_eased;  /* not turned off meanwhile */
+    SDL_UnlockSpinlock(&g_room_lock);
 }
 
 void bpr_backend_anisotropy(int samples) { SDL_SetAtomicInt(&g_aniso, samples < 1 ? 1 : samples > 16 ? 16 : samples); }
@@ -2945,6 +3091,7 @@ static void sw_writes(uint32_t addr, uint32_t stride, uint32_t b, int y0, int y1
 }
 
 static void bpr_draw(int prim, const psp_vertex *v, int count, const psp_draw_state *st) {
+    room_keep(prim, v, count, st, g_sw_addr);
     gpu_draw(prim, v, count, st);       /* first: it may snapshot VRAM as it was before this primitive */
     if (g_sw || g_cur < 0 || g_one) {   /* < 0: no GPU target, VRAM is shown */
         if (g_cur < 0 || g_one) {
@@ -2976,6 +3123,7 @@ static void bpr_draw(int prim, const psp_vertex *v, int count, const psp_draw_st
 static void bpr_finish(void) { psp_render_software.finish(); }
 
 static void bpr_present(uint32_t addr, uint32_t stride, int fmt) {
+    room_frame(addr);
     g_dl_worst = SDL_max(g_dl_worst, g_dl_ns - g_dl_frame);   /* the frame just ended's read-back waits */
     g_dl_frame = g_dl_ns;
     psp_render_software.present(addr, stride, fmt);
