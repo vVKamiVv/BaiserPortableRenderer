@@ -40,7 +40,7 @@ difference, times 32, stays black for the whole turn.
 | Higher resolution, MSAA, full colour | Done: up to 8x, 2 to 8 samples, no dithering or 16-bit rounding (`bpr_backend_options`) |
 | Anisotropic filtering | Done: up to 16 samples (`bpr_backend_anisotropy`) |
 | Frames in between | Done, opt-in (`bpr_backend_smooth`): a frame drawn again matches the game's exactly; one moved on by a camera hook differs from the game's next by a mean of 0.1 to 0.8 |
-| Geometry-aware reverb | In place, opt-in (`bpr_backend_room`, `bpr_reverb`): a reverb set by the room the camera sees; not yet used in a game |
+| Geometry-aware reverb | In place, opt-in (`bpr_backend_room`, `bpr_reverb`): a reverb set by the room the camera sees, fed by psprecomp with the reverb sends a game gives its SAS voices (`psp_sas_set_effect`); tried in a local Monster Hunter Freedom Unite build, not yet shipped in one |
 | Texture packs | PPSSPP's format, unchanged: PNG, DDS, KTX2 and ZIM images, hash ranges, mip levels, per-game files |
 | The rest of the GE | Stencil, colour test, logic ops, write masks, mip levels, texture projection and environment mapping drawn on the GPU; the few cases it can't draw go through the software, one primitive at a time |
 | Reading the GPU's pictures | Textures over pictures and depth the GPU drew are built on the GPU; copy-backs to guest VRAM only when the CPU side reads |
@@ -384,9 +384,16 @@ a game gives a reverb send) through a reverb in the manner of Freeverb, set by t
 it to the mix: no decay or all open, nothing. `src/acoustics.c` holds the estimate and the
 reverb, tested without a GPU in `test_acoustics`. Only what the camera sees is sampled, and a
 triangle with a corner behind the eye is left out, not clipped; past 32768 triangles or 500,000
-point tests a frame, the rest are left out too, and the decay stops at 8 s. It is not yet used in
-a game. `bpr_demo --audio` shows it:
-a ping every half second in the open, then in a hall that closes round the scene (below).
+point tests a frame, the rest are left out too, and the decay stops at 8 s. `bpr_demo --audio`
+shows it: a ping every half second in the open, then in a hall that closes round the scene
+(below).
+
+With psprecomp, `psp_sas_set_effect(bpr_reverb)` feeds it the reverb sends a game gives its SAS
+voices, and the game's effect volume and on/off switches still apply to what comes back. Tried in
+a local Monster Hunter Freedom Unite build (100 of its units to the metre): in the player's house
+it gives a room of about 6 to 7.6 m, closed, a decay of 0.85 to 1.06 s, and a reverb about 10 dB
+under the game's dry SAS mix; other places in the game were not tried. It is not yet shipped in a
+game.
 
 ## Roadmap
 
@@ -398,7 +405,7 @@ a ping every half second in the open, then in a hall that closes round the scene
 | 4. Smooth frame rates: frames in between, from interpolated matrices or a host's camera hook, for games whose logic runs at 30 or 60 fps | In place, opt-in (`bpr_backend_smooth`) |
 | 5. The rest of the GE: stencil, colour test, logic ops, write masks, skinning, block transfers, mip levels, texture projection, environment mapping | Done: each added to the software rasterizer first (its `docs/RENDERER.md`, "Later GE features"), then here. The colour test, environment mapping, texture projection, mip levels (slope mode too), the stencil, logic ops and write masks are drawn on the GPU; the rest through the software, a primitive at a time. Bezier and spline patches reach the backend as triangles, lines or points |
 | 6. More games: recomps beyond Persona | Under way (see [Tested with games](#tested-with-games)) |
-| 7. Geometry-aware reverb: rays from the camera against each frame's geometry give the room's size, openness and decay, for a reverb on the sound a game sends to it; opt-in, a module beside the renderer. Positional sound needs a game's own hooks and is not part of it | In place, opt-in (`bpr_backend_room`, `bpr_reverb`); not yet in a game |
+| 7. Geometry-aware reverb: rays from the camera against each frame's geometry give the room's size, openness and decay, for a reverb on the sound a game sends to it; opt-in, a module beside the renderer. Positional sound needs a game's own hooks and is not part of it | In place, opt-in (`bpr_backend_room`, `bpr_reverb`, with psprecomp's `psp_sas_set_effect`); tried in a local Monster Hunter Freedom Unite build, not yet shipped in a game |
 
 ## Building
 
