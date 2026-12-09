@@ -7,7 +7,7 @@
  * of light under a spinning crystal with a see-through shell, a ring of lit panels turning
  * around it, and glowing particles added on top. The camera circles it once in `frames`.
  *
- *   bpr_demo <out folder> [--frames N] [--scale N] [--msaa N] [--full] [--paths] [--pack DIR] [--dump DIR]
+ *   bpr_demo <out folder> [--frames N] [--scale N] [--msaa N] [--aniso N] [--full] [--paths] [--pack DIR] [--dump DIR]
  *   bpr_demo --textures <folder>
  *
  * Each frame is saved as gNNNN.ppm, as the GPU drew it (480 x 272 times the scale). Under
@@ -486,12 +486,12 @@ static void draw_frame(int f, int frames) {
 int main(int argc, char **argv) {
     if (argc >= 3 && strcmp(argv[1], "--textures") == 0) return write_textures(argv[2]);
     if (argc < 2 || argv[1][0] == '-') {
-        fprintf(stderr, "bpr_demo <out folder> [--frames N] [--scale N] [--msaa N] [--full] [--paths] [--pack DIR] [--dump DIR]\n"
+        fprintf(stderr, "bpr_demo <out folder> [--frames N] [--scale N] [--msaa N] [--aniso N] [--full] [--paths] [--pack DIR] [--dump DIR]\n"
                         "bpr_demo --textures <folder>\n");
         return 2;
     }
     const char *out = argv[1], *pack = NULL, *dump = NULL;
-    int frames = 150, scale = 1, msaa = 1, full = 0;
+    int frames = 150, scale = 1, msaa = 1, full = 0, aniso = 1;
     for (int i = 2; i < argc; i++) {
         const char *a = argv[i], *v = i + 1 < argc ? argv[i + 1] : NULL;
         if (strcmp(a, "--full") == 0) { full = 1; continue; }
@@ -500,12 +500,13 @@ int main(int argc, char **argv) {
         if (strcmp(a, "--frames") == 0) frames = atoi(v);
         else if (strcmp(a, "--scale") == 0) scale = atoi(v);
         else if (strcmp(a, "--msaa") == 0) msaa = atoi(v);
+        else if (strcmp(a, "--aniso") == 0) aniso = atoi(v);
         else if (strcmp(a, "--pack") == 0) pack = v;
         else if (strcmp(a, "--dump") == 0) dump = v;
         else { fprintf(stderr, "bpr_demo: unknown %s\n", a); return 2; }
         i++;
     }
-    if (frames < 1 || scale < 1 || msaa < 1) { fprintf(stderr, "bpr_demo: --frames, --scale and --msaa want 1 or more\n"); return 2; }
+    if (frames < 1 || scale < 1 || msaa < 1 || aniso < 1) { fprintf(stderr, "bpr_demo: --frames, --scale, --msaa and --aniso want 1 or more\n"); return 2; }
     const char *chk = getenv("BPR_CHECK");
     const int checked = chk && *chk && strcmp(chk, "0") != 0;
 
@@ -544,6 +545,7 @@ int main(int argc, char **argv) {
     g_xf.fog_slope = -1.0f / (FOG_FAR - FOG_NEAR);
 
     bpr_backend_options(scale, msaa, full);
+    bpr_backend_anisotropy(aniso);
     if (pack || dump) bpr_backend_textures(pack, dump);
     if (bpr_backend.init(480, 272) != 0) { fprintf(stderr, "bpr_demo: no GPU\n"); return 1; }
     psp_render_use(&bpr_backend);

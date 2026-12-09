@@ -38,6 +38,7 @@ difference, times 32, stays black for the whole turn.
 |---|---|
 | GPU drawing at the PSP's size | Done. Persona's 3D scenes on Direct3D 12 differ from the software rasterizer by a mean of about 0.01 per channel (0 to 255), its title screen on Vulkan by 0.001 |
 | Higher resolution, MSAA, full colour | Done: up to 8x, 2 to 8 samples, no dithering or 16-bit rounding (`bpr_backend_options`) |
+| Anisotropic filtering | Done: up to 16 samples (`bpr_backend_anisotropy`) |
 | Frames in between | Done, opt-in (`bpr_backend_smooth`): a frame drawn again matches the game's exactly; one moved on by a camera hook differs from the game's next by a mean of 0.1 to 0.8 |
 | Texture packs | PPSSPP's format, unchanged: PNG, DDS, KTX2 and ZIM images, hash ranges, mip levels, per-game files |
 | The rest of the GE | Stencil, colour test, logic ops, write masks, mip levels, texture projection and environment mapping drawn on the GPU; the few cases it can't draw go through the software, one primitive at a time |
@@ -253,6 +254,13 @@ wrote is drawn into the scaled target nearest-neighbour. Above 1x a line is one 
 PSP pixel wide across its minor axis, rather than PSP-sized steps (`bpr_line_smooth`); points
 stay one PSP pixel.
 
+`bpr_backend_anisotropy(samples)` (1 to 16, from any thread at any time) turns on anisotropic filtering. Where a
+linearly filtered texture is seen at a slant, each pixel takes up to that many samples along its
+long run of texels, and the mip level comes from the run's short side, never coarser than the
+one the game's own rule picks. Floors and walls toward the horizon stay sharp instead of
+blurring. Nearest filtering and video frames are left as they are. 1, the default, draws what
+the PSP draws; BPR_CHECK reports the difference otherwise.
+
 ### Texture packs
 
 `bpr_backend_textures(pack, dump)` loads a texture replacement pack in PPSSPP's format: a folder
@@ -363,7 +371,7 @@ when the camera hook moved it) half a frame later.
 |---|---|
 | 1. Presenter: an SDL3 window showing the software rasterizer's frames, scaled | Done |
 | 2. GPU drawing at the PSP's resolution: texture functions, blending, alpha test, fog, dithering, depth, culling, CLUT textures, a texture cache, VRAM framebuffers as render targets, checked against the software frame by frame | Done |
-| 3. Beyond the PSP: higher resolution, anti-aliasing, full colour, PPSSPP-format texture packs | Done; anisotropic filtering to come |
+| 3. Beyond the PSP: higher resolution, anti-aliasing, full colour, anisotropic filtering, PPSSPP-format texture packs | Done |
 | 4. Smooth frame rates: frames in between, from interpolated matrices or a host's camera hook, for games whose logic runs at 30 or 60 fps | In place, opt-in (`bpr_backend_smooth`) |
 | 5. The rest of the GE: stencil, colour test, logic ops, write masks, skinning, block transfers, mip levels, texture projection, environment mapping | Done: each added to the software rasterizer first (its `docs/RENDERER.md`, "Later GE features"), then here. The colour test, environment mapping, texture projection, mip levels (slope mode too), the stencil, logic ops and write masks are drawn on the GPU; the rest through the software, a primitive at a time. Bezier and spline patches reach the backend as triangles, lines or points |
 | 6. More games: recomps beyond Persona | Under way (see [Tested with games](#tested-with-games)) |
@@ -393,7 +401,7 @@ fetches. `-DBPR_SDL3=OFF` builds `baiser_prims` alone.
 ```
 cmake -S BaiserPortableRenderer -B build-demo -DBPR_BUILD_DEMO=ON
 cmake --build build-demo --config Release --target bpr_demo
-bpr_demo <folder> [--frames N] [--scale N] [--msaa N] [--full] [--paths] [--pack DIR] [--dump DIR]
+bpr_demo <folder> [--frames N] [--scale N] [--msaa N] [--aniso N] [--full] [--paths] [--pack DIR] [--dump DIR]
 ```
 
 The folder must exist. Each frame is saved as `gNNNN.ppm`; with `BPR_CHECK=1`, the software
