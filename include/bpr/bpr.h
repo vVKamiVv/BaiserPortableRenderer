@@ -45,6 +45,15 @@ extern const psp_render_backend bpr_backend;
  * scale x scale block's mean with the software pixel. */
 void bpr_backend_options(int scale, int msaa, int full_colour);
 
+/* Anisotropic filtering, from any thread at any time (from the next draw
+ * on): a linearly filtered texture seen at a slant takes up to `samples`
+ * (1-16) along the pixel's long run of texels, so it stays sharp and doesn't
+ * shimmer. The mip level comes from the run's short side: a texture pack's
+ * outright, the game's own levels never coarser than that. 1, the default,
+ * draws what the PSP draws. Nearest filtering and video frames are left as
+ * they are. */
+void bpr_backend_anisotropy(int samples);
+
 /* Before init: a texture pack in PPSSPP's format to draw with (a folder
  * with textures.ini, or textures.zip, and PNG, DDS, KTX2 or ZIM images; NULL
  * for none), and a folder to save each new texture into under the name a

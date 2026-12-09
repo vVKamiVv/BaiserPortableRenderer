@@ -74,7 +74,7 @@ uint T_at(int i) { return T.Load((uint)i * 4u); }
     uint4 u1;       // texture width, height, alpha test (func | ref << 8 | mask << 16), fixed source colour
     int4  dith[4];  // the dither matrix, row by row
     uint4 u2;       // MINZ, MAXZ, the target's scale
-    float4 u3;      // u and v scale: a pack's image over the texture's texels; its levels
+    float4 u3;      // u and v scale: a pack's image over the texture's texels; its levels; anisotropic samples at most
     uint4 u4;       // colour test: function (0 never, 2 equal, 3 not equal), reference, mask
     uint4 u5;       // F_DREAD: blend and logic op, stencil, the bits kept (write mask), fixed destination colour
     uint4 lsz[3];   // levels 1 on: width | height << 16 (level 0 is u1's)
@@ -190,6 +190,25 @@ int4 sample_level(int l, float2 uv, bool lin) {
     level lv = level_of(l);
     if (l > 0) uv = uv * float2(lv.w, lv.h) / u1.xy;     // u * lw / w, as the software
     return lin ? bilinear_in(lv, uv) : texel_in(lv, (int)floor(uv.x), (int)floor(uv.y));
+}
+
+// The texture at (u, v): the game's levels as the software picks them (sel), but no coarser
+// than `cap` (anisotropic filtering's), a pack's by lod, or level 0.
+int4 tex_at(float2 uv, uint sel, bool lin, float lod, float cap) {
+    if (u0.x & F_MIPS) {        // the software's tex_sample: a level, or two by 1/16 steps
+        int l = (int)((sel >> 1) & 7u), f = (int)(sel >> 4);
+        if (cap < l + f / 16.0) { l = (int)floor(cap); f = (u6.w & 4u) ? (int)((cap - l) * 16.0) : 0; }
+        int4 t = sample_level(l, uv, lin);
+        if (f > 0) t = (t * (16 - f) + sample_level(l + 1, uv, lin) * f) >> 4;
+        return t;
+    }
+    if (u3.z > 1.0) {
+        int l0 = (int)floor(lod), l1 = min(l0 + 1, (int)u3.z - 1), f = (int)((lod - l0) * 16.0);
+        int4 t = sample_level(l0, uv, lin);
+        if (f > 0) t = (t * (16 - f) + sample_level(l1, uv, lin) * f) >> 4;
+        return t;
+    }
+    return sample_level(0, uv, lin);
 }
 
 int4 combine(int4 t, int4 c) {
@@ -381,6 +400,7 @@ float4 dread(float4 pos, int4 c, int dth) {
 }
 
 static bool g_exact_uv = false;     // u and v as the software's to the bit: no snapping
+static bool g_drop = false;         // outside a BPR_EX_COVER box's triangle: discarded once the derivatives are taken
 
 // Edge function p->q at (x, y), 12.4, in 32-bit wrapping arithmetic: right whenever the result
 // fits, which bpr_exact's area makes so for pixels inside.
@@ -469,7 +489,7 @@ VSOut exact(VSOut i) {
     if (i.e1.w & 32u) {         // drawn as its box (BPR_EX_COVER): the software's edge tests
         const uint x = i.e1.w >> 6;
         if (ea < 0 || eb < 0 || ec < 0 || (ec == 0 && (x & 1u)) || (ea == 0 && (x & 2u)) || (eb == 0 && (x & 4u)))
-            discard;
+            g_drop = true;
     }
     const bool wide = (i.e1.w & 512u) != 0u;     // BPR_EX_WIDE
     precise float la = (wide ? edge_wide(b, c, sx, sy) : (float)ea) * inv;
@@ -525,6 +545,7 @@ float4 shade(VSOut i) {
     // before anything can discard; trilinear, as PPSSPP draws a pack's levels.
     float2 du = ddx(i.uv * u3.xy), dv = ddy(i.uv * u3.xy);
     float lod = clamp(0.5 * log2(max(max(dot(du, du), dot(dv, dv)), 1e-12)), 0.0, u3.z - 1.0);
+    if (g_drop) discard;
     if (fl & F_COPY) return float4(texel((int)floor(i.uv.x), (int)floor(i.uv.y))) / 255.0;
     int2 pix = int2(i.pos.xy) / max((int)u2.z, 1);      // PSP pixels
     if (fl & F_ZRANGE) {
@@ -545,18 +566,29 @@ float4 shade(VSOut i) {
             uint sel = (uint)i.lin;
             if (sel & 256u) sel = slope_sel(i.sw);      // slope mode on a triangle whose w varies
             const bool lin = (fl & F_LINEAR) != 0 || ((fl & F_NEAREST) == 0 && (sel & 1u) != 0);
+            // Anisotropic (bpr_backend_anisotropy): where a pixel covers a long thin run of
+            // texels, up to u3.w samples along it (one a texel at most), and the level from
+            // the run's short side, or its length over u3.w if that is longer: a pack's
+            // level, and a cap on the game's.
             if (fl & F_VIDEO) {
                 t = bicubic(uv);
-            } else if (fl & F_MIPS) {   // the software's tex_sample: a level, or two by 1/16 steps
-                int l = (int)((sel >> 1) & 7u), f = (int)(sel >> 4);
-                t = sample_level(l, uv, lin);
-                if (f > 0) t = (t * (16 - f) + sample_level(l + 1, uv, lin) * f) >> 4;
-            } else if (u3.z > 1.0) {
-                int l0 = (int)floor(lod), l1 = min(l0 + 1, (int)u3.z - 1), f = (int)((lod - l0) * 16.0);
-                t = sample_level(l0, uv, lin);
-                if (f > 0) t = (t * (16 - f) + sample_level(l1, uv, lin) * f) >> 4;
+            } else if (lin && u3.w > 1.0) {
+                const float la = length(du), lb = length(dv), lmax = max(la, lb), lmin = min(la, lb);
+                // A helper lane's derivatives can be infinite or NaN: no samples along them, a finite level.
+                const bool valid = !isnan(la) && !isnan(lb), finite = valid && !isinf(lmax) && lmax < 65536.0;   // isnan survives fast math
+                const float lodn = finite ? clamp(log2(max(max(lmin, lmax / u3.w), 1e-6)), 0.0, u3.z - 1.0)
+                                          : (valid ? u3.z - 1.0 : 0.0);
+                const int n = finite && lmax > 1.0 ? (int)min(ceil(lmax / max(lmin, 1.0)), u3.w) : 1;
+                if (n > 1) {
+                    const float2 run = la >= lb ? du : dv;
+                    int4 acc = 0;
+                    for (int k = 0; k < n; k++) acc += tex_at(uv + run * ((k + 0.5) / n - 0.5), sel, lin, lodn, lodn);
+                    t = (acc + n / 2) / n;
+                } else {
+                    t = tex_at(uv, sel, lin, lodn, valid ? lodn : 16.0);   // NaN: the game's own level
+                }
             } else {
-                t = sample_level(0, uv, lin);
+                t = tex_at(uv, sel, lin, lod, 16.0);
             }
             c = combine(t, c);
         }

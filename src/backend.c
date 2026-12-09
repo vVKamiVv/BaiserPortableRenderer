@@ -176,6 +176,7 @@ static int g_nup;
 static uint32_t g_frame;
 static void *g_picture;                /* SDL_SetAtomicPointer / SDL_GetAtomicPointer */
 static int g_scale = 1, g_msaa = 1, g_full;     /* bpr_backend_options */
+static SDL_AtomicInt g_aniso = { 1 };           /* bpr_backend_anisotropy: set from any thread */
 static int g_smooth;                            /* bpr_backend_smooth */
 static bpr_camera_capture g_cam_capture;        /* bpr_backend_camera */
 static bpr_camera_move g_cam_move;
@@ -238,6 +239,8 @@ void bpr_backend_options(int scale, int msaa, int full_colour) {
     g_msaa = msaa >= 8 ? 8 : msaa >= 4 ? 4 : msaa >= 2 ? 2 : 1;
     g_full = full_colour != 0;
 }
+
+void bpr_backend_anisotropy(int samples) { SDL_SetAtomicInt(&g_aniso, samples < 1 ? 1 : samples > 16 ? 16 : samples); }
 
 static void flush(void);
 
@@ -1961,6 +1964,7 @@ static void gpu_draw(int prim, const psp_vertex *v, int count, const psp_draw_st
     d.u.u3[0] = te ? te->sx : 1.0f;
     d.u.u3[1] = te ? te->sy : 1.0f;
     d.u.u3[2] = te && te->nlev > 1 ? (float)te->nlev : 1.0f;      /* the shader picks a level */
+    d.u.u3[3] = (float)SDL_GetAtomicInt(&g_aniso);
     for (int l = 1; te && l < te->nlev; l++) {  /* past level 0 (u1's): the game's their own sizes, a pack's halving */
         const int game = te->buf == te->own;
         d.u.lsz[l - 1] = (uint32_t)(game ? st->tex_mip_w[l] : lsize(te->w, l)) |
