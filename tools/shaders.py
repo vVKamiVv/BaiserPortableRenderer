@@ -61,7 +61,10 @@ def compile_one(kind, tool, stage, entry, profile, glstage, src, out, cross=None
         for slot in MSL_SLOTS[glstage]:
             cmd += ["--msl-resource-binding"] + [str(v) for v in slot]
         run(cmd, stage)
-        out += ".metal"
+        # SDL compiles MSL with Metal's default options, fast math, whose division and reordering
+        # break the shader's exact rounding: safe math, asked for in the source.
+        with open(out + ".metal", "rb") as f:
+            return b"#pragma METAL fp math_mode(safe)\n#pragma METAL fp contract(off)\n" + f.read()
     with open(out, "rb") as f:
         return f.read()
 
