@@ -12,6 +12,8 @@ and `include/bpr/platform.h` as the contract. Before 1.0, a minor version may al
 - `bpr_reverb(send, mix, frames, rate)`: the sound a host sends to it through a Freeverb-style
   reverb set by that room, added into its mix. `test_acoustics` checks the estimate and the
   reverb without a GPU.
+- With psprecomp, `psp_sas_set_effect(bpr_reverb)` hands it the reverb sends a game gives its
+  SAS voices, the game's effect volume and on/off switches respected (docs/usage.md).
 
 ### Fixes
 - Fog's last multiply-add in the shader could be fused by the GPU's compiler and round unlike the

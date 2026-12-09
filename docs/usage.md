@@ -208,8 +208,16 @@ bpr_reverb(send, mix, frames, 44100);         /* adds the reverb of send into mi
 ```
 
 `send` is what should sound in the room: on the PSP, the voices a game gives a reverb send
-(sceSasCore's `SetVolume` sends), not music played as a stream. `bpr_backend_room_now()` gives
-the estimate (`size` in metres, `open` 0 to 1, `decay` in seconds), from any thread.
+(sceSasCore's `SetVolume` sends), not music played as a stream. psprecomp mixes those sends
+and hands them to a hook while the game has its reverb on, and puts what comes back through the
+effect volume the game sets, so a recomp built on it needs one more line:
+
+```c
+psp_sas_set_effect(bpr_reverb);               /* psprecomp's SAS reverb sends, into the room */
+```
+
+`bpr_backend_room_now()` gives the estimate (`size` in metres, `open` 0 to 1, `decay` in
+seconds), from any thread.
 
 What it can't know: only what the camera sees is sampled, so a room behind the camera counts
 only once it comes into view; triangles with a corner behind the eye are left out, not clipped,
