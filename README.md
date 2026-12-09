@@ -36,10 +36,11 @@ difference, times 32, stays black for the whole turn.
 
 | Area | State |
 |---|---|
-| GPU drawing at the PSP's size | Done. Without MSAA, full colour, anisotropic filtering or a texture pack, exact against the software rasterizer on every pixel in the demo and the games' checked scenes |
+| GPU drawing at the PSP's size | Done. Without MSAA, full colour, anisotropic filtering or a texture pack, exact against the software rasterizer on every pixel in the demo (without `--audio`, below) and the games' checked scenes |
 | Higher resolution, MSAA, full colour | Done: up to 8x, 2 to 8 samples, no dithering or 16-bit rounding (`bpr_backend_options`) |
 | Anisotropic filtering | Done: up to 16 samples (`bpr_backend_anisotropy`) |
 | Frames in between | Done, opt-in (`bpr_backend_smooth`): a frame drawn again matches the game's exactly; one moved on by a camera hook differs from the game's next by a mean of 0.1 to 0.8 |
+| Geometry-aware reverb | In place, opt-in (`bpr_backend_room`, `bpr_reverb`): a reverb set by the room the camera sees; not yet used in a game |
 | Texture packs | PPSSPP's format, unchanged: PNG, DDS, KTX2 and ZIM images, hash ranges, mip levels, per-game files |
 | The rest of the GE | Stencil, colour test, logic ops, write masks, mip levels, texture projection and environment mapping drawn on the GPU; the few cases it can't draw go through the software, one primitive at a time |
 | Reading the GPU's pictures | Textures over pictures and depth the GPU drew are built on the GPU; copy-backs to guest VRAM only when the CPU side reads |
@@ -90,12 +91,12 @@ A host calls `bpr_backend.init(480, 272)` and, if it succeeds, `psp_render_use(&
 window runs on the main thread (`bpr_window_open`, `bpr_window_run`) with the game on a thread of
 its own, and host code that reads or writes VRAM itself reports it with `psp_render_vram_access`.
 The options (resolution, MSAA, texture packs, frames in between) are set before `init`
-(anisotropic filtering at any time), and
+(anisotropic filtering and the reverb at any time), and
 `BPR_CHECK=1` compares every frame with the software rasterizer's.
 
 **[docs/usage.md](docs/usage.md)** covers it all in detail: linking with CMake, starting the
 renderer, the window and the game's thread, VRAM the host touches, every option, the camera hook,
-bringing up a new game with the check, reading `bpr_backend_report`'s line, and the environment
+the geometry-aware reverb, bringing up a new game with the check, reading `bpr_backend_report`'s line, and the environment
 variables.
 
 ## How it works
@@ -368,6 +369,25 @@ camera hook moved on by one game frame with the game's next one. With `BPR_REDRA
 saves 40 frames as PPM: `fNNNNNN_game` as the game drew it, and `fNNNNNN_half` (or `_half_cam`
 when the camera hook moved it) half a frame later.
 
+### Geometry-aware reverb
+
+`bpr_backend_room(units_per_metre)` (opt-in, from any thread) keeps each frame's opaque 3D
+triangles: transformed, depth tested and written, not culled, drawn into the picture then
+shown. At each present after new draws it samples them at 16 x 9 points through the screen, as
+rays from the camera would meet them (each point's nearest triangle, its distance interpolated
+as the GPU interpolates, perspective correct). The mean distance gives the room's size; the
+points that meet nothing within 100 m how open it is; the two give a decay time (Eyring's
+formula, one absorption for every surface). The estimate eases over a few frames.
+
+`bpr_reverb(send, mix, frames, rate)` runs the sound a host sends to it (on the PSP, the voices
+a game gives a reverb send) through a reverb in the manner of Freeverb, set by that room, and adds
+it to the mix: no decay or all open, nothing. `src/acoustics.c` holds the estimate and the
+reverb, tested without a GPU in `test_acoustics`. Only what the camera sees is sampled, and a
+triangle with a corner behind the eye is left out, not clipped; past 32768 triangles or 500,000
+point tests a frame, the rest are left out too, and the decay stops at 8 s. It is not yet used in
+a game. `bpr_demo --audio` shows it:
+a ping every half second in the open, then in a hall that closes round the scene (below).
+
 ## Roadmap
 
 | Step | State |
@@ -378,7 +398,7 @@ when the camera hook moved it) half a frame later.
 | 4. Smooth frame rates: frames in between, from interpolated matrices or a host's camera hook, for games whose logic runs at 30 or 60 fps | In place, opt-in (`bpr_backend_smooth`) |
 | 5. The rest of the GE: stencil, colour test, logic ops, write masks, skinning, block transfers, mip levels, texture projection, environment mapping | Done: each added to the software rasterizer first (its `docs/RENDERER.md`, "Later GE features"), then here. The colour test, environment mapping, texture projection, mip levels (slope mode too), the stencil, logic ops and write masks are drawn on the GPU; the rest through the software, a primitive at a time. Bezier and spline patches reach the backend as triangles, lines or points |
 | 6. More games: recomps beyond Persona | Under way (see [Tested with games](#tested-with-games)) |
-| 7. Geometry-aware reverb: rays cast from the camera against each frame's geometry give the room's size, openness and wall distances, for a reverb on the game's mix; opt-in, a module beside the renderer. Positional sound needs a game's own hooks and is not part of it | Planned, no date |
+| 7. Geometry-aware reverb: rays from the camera against each frame's geometry give the room's size, openness and decay, for a reverb on the sound a game sends to it; opt-in, a module beside the renderer. Positional sound needs a game's own hooks and is not part of it | In place, opt-in (`bpr_backend_room`, `bpr_reverb`); not yet in a game |
 
 ## Building
 
@@ -417,7 +437,7 @@ the same flag.
 ```
 cmake -S BaiserPortableRenderer -B build-demo -DBPR_BUILD_DEMO=ON
 cmake --build build-demo --config Release --target bpr_demo
-bpr_demo <folder> [--frames N] [--scale N] [--msaa N] [--aniso N] [--full] [--paths] [--pack DIR] [--dump DIR]
+bpr_demo <folder> [--frames N] [--scale N] [--msaa N] [--aniso N] [--full] [--paths] [--pack DIR] [--dump DIR] [--audio WAV]
 ```
 
 The folder must exist. Each frame is saved as `gNNNN.ppm`; with `BPR_CHECK=1`, the software
@@ -426,14 +446,22 @@ rasterizer's is saved beside it as `sNNNN.ppm`. `--paths` also draws, each frame
 paths a GPU picture takes back: a picture drawn off screen used as a texture, one texture over
 the frame's last rows, the depth buffer and that picture (built by the compute shaders), an
 absolute-difference blend and an XOR logic op (which read their target), and a read of the depth
-buffer after the frame (copied back). The report at the end counts each. `tools/demo_pack.py` makes the texture pack
-shown above from the demo's own textures at 8 times their size (its header gives the steps).
+buffer after the frame (copied back). The report at the end counts each. `--audio WAV` turns on
+the geometry-aware reverb: for the second half of the loop a hall closes round the scene, a ping
+every half second goes through the reverb, the sound is saved as 44.1 kHz stereo WAV, and the
+room and the reverb's tail in each half are printed (in the open about 18 m, a third open, a
+1 s decay; in the hall about 22 m, closed, 3 s, its tail 7 to 9 times louder). With `--audio`
+the 3D draws carry their transform, as the GE's do, so fog applies there too; under `BPR_CHECK`
+a few of the hall's frames then have one pixel a step (1/255) off the software's.
+`tools/demo_pack.py` makes the texture pack shown above from the demo's own textures at 8 times
+their size (its header gives the steps).
 
 | Test (target) | Covers |
 |---|---|
 | `backend` (`test_backend`) | Primitives to triangles and lines (no GPU) |
 | `texpack` (`test_texpack`) | Texture-pack hashes, keys, `textures.ini` and `textures.zip` lookups, levels, `[games]`, several packs at once, DDS and ZIM images |
 | `frames` (`test_frames`) | Matrix blending, drawing a primitive again through other matrices, pairing primitives across frames |
+| `acoustics` (`test_acoustics`) | The geometry-aware reverb: distances against a plane's exact ones, a closed box, open ground, both windings, off-screen, overflowing, NaN and degenerate triangles, the worst case's cost; the reverb's tail, nothing with no decay or all open, bad rates and room values |
 | `platform` (`test_platform`) | With SDL3: letterbox maths and stick mapping (it opens no window) |
 
 The generated shaders (`ge_dxil.h`, `ge_spirv.h` and the MSL source `ge_msl.h`) are checked in
@@ -452,9 +480,10 @@ frames at 2x with 4x MSAA and 16x anisotropic filtering, not compared with the s
 runs fail unless the report shows the GPU-side `--paths` draws ran on the GPU (nothing else left
 to the software, runs that read their target, textures and depth taken from the GPU, depth
 copied back each frame); the first also fails on a picture or depth copied back unlike the
-software's. The
-Metal device there is a virtual one (Apple's paravirtual GPU); no physical Mac has been tested. On Linux, SDL3 needs the X11, Wayland and audio dev
-packages listed there.
+software's. A third run, `--audio` for 120 frames, fails unless the hall's reverb tail is more
+than three times the open field's and the WAV was written. The Metal device there is a virtual
+one (Apple's paravirtual GPU); no physical Mac has been tested. On Linux, SDL3 needs the X11,
+Wayland and audio dev packages listed there.
 
 ## Licence
 
