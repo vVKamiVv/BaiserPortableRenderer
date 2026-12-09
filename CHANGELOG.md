@@ -13,7 +13,14 @@ and `include/bpr/platform.h` as the contract. Before 1.0, a minor version may al
   reverb set by that room, added into its mix. `test_acoustics` checks the estimate and the
   reverb without a GPU.
 
+### Fixes
+- Fog's last multiply-add in the shader could be fused by the GPU's compiler and round unlike the
+  software: a few fogged pixels a step (1/255) off. It, and the same step for w (the slope mode's
+  level) and a sprite's u and v, now stay unfused.
+
 ### Tools
+- `bpr_demo`'s 3D draws carry their transform, as the GE's do, so its fog shows (before, the
+  floor and the cubes were drawn without it).
 - `bpr_demo --paths` also draws through the compute shaders (pictures and depth used as
   textures), draws that read their target and a depth read-back; the macOS CI job runs it on
   Metal (the 60-frame run checked against the software rasterizer, the 2x / 4x MSAA run not) and

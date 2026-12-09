@@ -333,13 +333,9 @@ static uint32_t shade(float r, float g, float b, float a) { return rgba(r * 255,
 static void tri(const psp_draw_state *st, psp_vertex a, psp_vertex b, psp_vertex c) {
     if (a.w < NEAR || b.w < NEAR || c.w < NEAR) return;
     const psp_vertex v[3] = { a, b, c };
-    if (g_audio) {      /* with their transform, as the GE's are: the reverb reads where they are */
-        psp_draw_state x = *st;
-        x.xf = &g_xf;
-        bpr_backend.draw(PSP_PRIM_TRIANGLES, v, 3, &x);
-        return;
-    }
-    bpr_backend.draw(PSP_PRIM_TRIANGLES, v, 3, st);
+    psp_draw_state x = *st;     /* with their transform, as the GE's are: fog, and the reverb's room */
+    x.xf = &g_xf;
+    bpr_backend.draw(PSP_PRIM_TRIANGLES, v, 3, &x);
 }
 
 static void quad(const psp_draw_state *st, psp_vertex a, psp_vertex b, psp_vertex c, psp_vertex d) {

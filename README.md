@@ -36,7 +36,7 @@ difference, times 32, stays black for the whole turn.
 
 | Area | State |
 |---|---|
-| GPU drawing at the PSP's size | Done. Without MSAA, full colour, anisotropic filtering or a texture pack, exact against the software rasterizer on every pixel in the demo (without `--audio`, below) and the games' checked scenes |
+| GPU drawing at the PSP's size | Done. Without MSAA, full colour, anisotropic filtering or a texture pack, exact against the software rasterizer on every pixel in the demo and the games' checked scenes |
 | Higher resolution, MSAA, full colour | Done: up to 8x, 2 to 8 samples, no dithering or 16-bit rounding (`bpr_backend_options`) |
 | Anisotropic filtering | Done: up to 16 samples (`bpr_backend_anisotropy`) |
 | Frames in between | Done, opt-in (`bpr_backend_smooth`): a frame drawn again matches the game's exactly; one moved on by a camera hook differs from the game's next by a mean of 0.1 to 0.8 |
@@ -450,9 +450,7 @@ buffer after the frame (copied back). The report at the end counts each. `--audi
 the geometry-aware reverb: for the second half of the loop a hall closes round the scene, a ping
 every half second goes through the reverb, the sound is saved as 44.1 kHz stereo WAV, and the
 room and the reverb's tail in each half are printed (in the open about 18 m, a third open, a
-1 s decay; in the hall about 22 m, closed, 3 s, its tail 7 to 9 times louder). With `--audio`
-the 3D draws carry their transform, as the GE's do, so fog applies there too; under `BPR_CHECK`
-a few of the hall's frames then have one pixel a step (1/255) off the software's.
+1 s decay; in the hall about 22 m, closed, 3 s, its tail 7 to 9 times louder).
 `tools/demo_pack.py` makes the texture pack shown above from the demo's own textures at 8 times
 their size (its header gives the steps).
 
