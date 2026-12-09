@@ -30,6 +30,7 @@
 #define TEX_FLOOR 0x08900000u   /* 64 x 64 and its levels: 32, 16, 8 */
 #define TEX_PANEL 0x08910000u   /* 32 x 32 */
 #define TEX_GLOW 0x08918000u    /* 32 x 32, with alpha */
+#define OFF 0x040D0000u         /* --paths: a 64 x 64 picture drawn off screen, after the depth buffer */
 
 #define NEAR 1.3f               /* nearer than this, a triangle is left out (the depth range) */
 #define FOG_NEAR 8.0f
@@ -225,7 +226,7 @@ static vec3 norm(vec3 a) { return mul(a, 1.0f / sqrtf(dot(a, a))); }
 
 /* The camera: view space is x right, y up, z forward (the clip w). */
 static vec3 g_eye, g_right, g_up, g_fwd;
-static int g_paths;                     /* --paths: also draw through a view with no GPU target */
+static int g_paths;                     /* --paths: also draw through a view with no GPU target, and gpu_paths */
 static const float FX = 1.30f;                  /* 1 / tan(75 degrees / 2) */
 static psp_xform g_xf;
 
@@ -318,6 +319,62 @@ static uint32_t floor_light(vec3 p) {
     const float d2 = p.x * p.x + p.z * p.z;
     const float pool = expf(-d2 / 22.0f);
     return shade(0.62f + 0.25f * pool, 0.58f + 0.62f * pool, 0.55f + 0.75f * pool, 1);
+}
+
+/* --paths, on the GPU's side: a picture drawn off screen and then used as a texture (packed and
+ * decoded by compute shaders), a texture over the picture and the depth buffer (depth packed by
+ * compute where the GPU can sample it), and blends the fixed function can't do (absolute difference, a logic
+ * op), which read their target in the shader. main reads the depth buffer back after. */
+static void gpu_paths(float t) {
+    bpr_backend.set_target(OFF, 64, 3);
+    psp_draw_state o = base();
+    o.sc_x1 = o.sc_y1 = 63;
+    o.zaddr = 0;
+    o.zbw = 0;
+    psp_draw_state oc = o;
+    oc.clear = oc.clear_color = oc.clear_alpha = 1;
+    const psp_vertex ov[2] = { sv(0, 0, 0, 0, 0, 0xFF301008), sv(64, 64, 0, 0, 0, 0xFF301008) };
+    bpr_backend.draw(PSP_PRIM_SPRITES, ov, 2, &oc);
+    const float a = 2 * PI * t;
+    psp_vertex q[4];
+    for (int i = 0; i < 4; i++) {
+        const float c = cosf(a + i * PI / 2), d = sinf(a + i * PI / 2);
+        static const uint32_t COL[4] = { 0xFF20C0FF, 0xFFFF6040, 0xFF40FF80, 0xFFF0F0F0 };
+        q[i] = sv(32 + 26 * c, 32 + 26 * d, 0, 0, 0, COL[i]);
+    }
+    bpr_backend.draw(PSP_PRIM_TRIANGLE_FAN, q, 4, &o);
+    bpr_backend.set_target(FB, 512, 3);
+
+    psp_draw_state pic = textured(OFF, 64);             /* the picture, as a texture */
+    const psp_vertex pv[2] = { sv(404, 8, 0, 0, 0, 0xFFFFFFFF), sv(468, 72, 0, 64, 64, 0xFFFFFFFF) };
+    bpr_backend.draw(PSP_PRIM_SPRITES, pv, 2, &pic);
+
+    /* The frame's last 16 rows and the 240 after them, as one 64 x 256 texture: the depth buffer
+     * packed in beside the picture (a texel row reads the left 128 pixels of every other depth
+     * row), and the picture drawn off screen after it. */
+    psp_draw_state dz = textured(FB + 256u * 512u * 4u, 64);
+    dz.tex_bw = dz.tex_mip_bw[0] = 512;
+    dz.tex_h = dz.tex_mip_h[0] = 256;
+    dz.tex_min_linear = dz.tex_mag_linear = 0;
+    dz.tex_alpha = 0;
+    const psp_vertex zv[2] = { sv(404, 80, 0, 0, 0, 0xFFFFFFFF), sv(468, 144, 0, 64, 256, 0xFFFFFFFF) };
+    bpr_backend.draw(PSP_PRIM_SPRITES, zv, 2, &dz);
+
+    psp_draw_state ab = base();                         /* absolute difference, writing depth */
+    ab.ztest = ab.zwrite = 1;                           /* depth newer than the texture's pack: main reads it back */
+    ab.zfunc = 1;                                       /* always (the GE writes depth only with its test on) */
+    ab.blend = 1;
+    ab.blend_op = 5;
+    ab.blend_src = ab.blend_dst = 10;
+    ab.blend_sfix = ab.blend_dfix = 0xFFFFFF;
+    const psp_vertex av[2] = { sv(12, 200, 40000, 0, 0, 0xFF80C0E0), sv(92, 260, 40000, 0, 0, 0xFF80C0E0) };
+    bpr_backend.draw(PSP_PRIM_SPRITES, av, 2, &ab);
+
+    psp_draw_state lx = base();                         /* XOR */
+    lx.logic = 1;
+    lx.logic_op = 6;
+    const psp_vertex lv[2] = { sv(100, 200, 0, 0, 0, 0xFF5AA5F0), sv(180, 260, 0, 0, 0, 0xFF5AA5F0) };
+    bpr_backend.draw(PSP_PRIM_SPRITES, lv, 2, &lx);
 }
 
 static void draw_frame(int f, int frames) {
@@ -479,6 +536,7 @@ static void draw_frame(int f, int frames) {
         const psp_vertex sp[2] = { sv(sx - rad, sy - rad, c.z, 0, 0, col), sv(sx + rad, sy + rad, c.z, 32, 32, col) };
         bpr_backend.draw(PSP_PRIM_SPRITES, sp, 2, &pt);
     }
+    if (g_paths) gpu_paths(t);
     bpr_backend.finish();
     bpr_backend.present(FB, 512, 3);
 }
@@ -554,6 +612,7 @@ int main(int argc, char **argv) {
     int missing = 0;
     for (int f = 0; f < frames; f++) {
         draw_frame(f, frames);
+        if (g_paths) psp_render_vram_access(ZBUF, 512u * 272u * 2u, 0);   /* the CPU reads depth: it comes back */
         int w, h;
         uint32_t *shot = bpr_backend_screenshot(&w, &h);
         if (shot) {
