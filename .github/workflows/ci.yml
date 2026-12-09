@@ -24,7 +24,7 @@ jobs:
             libxtst-dev libxfixes-dev libwayland-dev libxkbcommon-dev libdecor-0-dev libegl-dev libdrm-dev \
             libgbm-dev libasound2-dev libpulse-dev libpipewire-0.3-dev libudev-dev
       - name: Configure
-        run: cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
+        run: cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DBPR_BUILD_DEMO=${{ runner.os == 'macOS' && 'ON' || 'OFF' }}
       - name: Build
         run: cmake --build build --config Release --parallel
       - name: Test
@@ -33,10 +33,13 @@ jobs:
       # frame, then once more at 2x with 4x MSAA and anisotropic filtering, unchecked.
       - name: Metal (bpr_demo under BPR_CHECK)
         if: runner.os == 'macOS'
+        shell: bash
+        env:
+          BPR_GPU_DEBUG: '1'
         run: |
-          cmake -S . -B build-demo -DCMAKE_BUILD_TYPE=Release -DBPR_BUILD_DEMO=ON
-          cmake --build build-demo --config Release --target bpr_demo --parallel
-          DEMO=$(find build-demo -name bpr_demo -type f -perm -u+x | head -n 1)
+          set -euo pipefail
+          cmake --build build --config Release --target bpr_demo --parallel
+          DEMO=$(find build -name bpr_demo -type f -perm -u+x | head -n 1)
           mkdir -p metal/checked metal/diff metal/scaled
           BPR_CHECK=1 BPR_CHECK_DIR=metal/diff "$DEMO" metal/checked --frames 60 2>&1 | tee metal/checked.log
           grep -q 'GPU backend on metal' metal/checked.log
@@ -46,11 +49,11 @@ jobs:
           fs = sorted(glob.glob(os.path.join(sys.argv[1], 'g*.ppm')))
           bad = [g for g in fs if rd(g) != rd(os.path.join(sys.argv[1], 's' + os.path.basename(g)[1:]))]
           print(len(fs), 'frames,', len(bad), 'unlike the software')
-          sys.exit(1 if not fs or bad else 0)
+          sys.exit(1 if len(fs) != 60 or bad else 0)
           EOF
           "$DEMO" metal/scaled --frames 30 --scale 2 --msaa 4 --aniso 16 2>&1 | tee metal/scaled.log
-          grep -q 'GPU backend on metal' metal/scaled.log
-          test -f metal/scaled/g0029.ppm
+          grep -q 'GPU backend on metal.*2x, MSAA 4x' metal/scaled.log
+          test "$(ls metal/scaled/g*.ppm | wc -l)" -eq 30
       - name: Metal frames
         if: runner.os == 'macOS' && always()
         uses: actions/upload-artifact@v4
