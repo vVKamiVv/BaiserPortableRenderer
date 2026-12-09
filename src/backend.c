@@ -27,6 +27,7 @@
 
 #include "shaders/ge_dxil.h"
 #include "shaders/ge_spirv.h"
+#include "shaders/ge_msl.h"
 
 #define TW 512              /* every render target's texture: the widest PSP framebuffer */
 #define TH 512              /* a redrawn frame's pictures (smoothing) */
@@ -2715,6 +2716,7 @@ static int bpr_init(int width, int height) {
         const SDL_PropertiesID pr = SDL_CreateProperties();
         SDL_SetBooleanProperty(pr, SDL_PROP_GPU_DEVICE_CREATE_SHADERS_DXIL_BOOLEAN, true);
         SDL_SetBooleanProperty(pr, SDL_PROP_GPU_DEVICE_CREATE_SHADERS_SPIRV_BOOLEAN, true);
+        SDL_SetBooleanProperty(pr, SDL_PROP_GPU_DEVICE_CREATE_SHADERS_MSL_BOOLEAN, true);
         SDL_SetBooleanProperty(pr, SDL_PROP_GPU_DEVICE_CREATE_PREFERLOWPOWER_BOOLEAN,
                                SDL_getenv("BPR_LOW_POWER") && SDL_getenv("BPR_LOW_POWER")[0] == '1');
         dev = SDL_CreateGPUDeviceWithProperties(pr);
@@ -2727,50 +2729,56 @@ static int bpr_init(int width, int height) {
         SDL_DestroyProperties(pr);
         if (!dev) { SDL_Log("bpr: no GPU device: %s", SDL_GetError()); return -1; }
     }
+    /* Direct3D 12 takes DXIL, Vulkan SPIR-V, Metal MSL (source, compiled by the driver at init). */
     const SDL_GPUShaderFormat have = SDL_GetGPUShaderFormats(dev);
-    const int dxil = (have & SDL_GPU_SHADERFORMAT_DXIL) != 0;
-    if (!dxil && !(have & SDL_GPU_SHADERFORMAT_SPIRV)) { SDL_Log("bpr: the GPU takes neither DXIL nor SPIR-V"); return -1; }
+    const int k = (have & SDL_GPU_SHADERFORMAT_DXIL) ? 0 : (have & SDL_GPU_SHADERFORMAT_SPIRV) ? 1
+                : (have & SDL_GPU_SHADERFORMAT_MSL) ? 2 : -1;
+    if (k < 0) { SDL_Log("bpr: the GPU takes none of DXIL, SPIR-V and MSL"); return -1; }
+#define CODE(n) (k == 0 ? ge_##n##_dxil : k == 1 ? ge_##n##_spirv : ge_##n##_msl)
+#define SIZE(n) (k == 0 ? sizeof ge_##n##_dxil : k == 1 ? sizeof ge_##n##_spirv : sizeof ge_##n##_msl)
     g_dev = dev;
     const SDL_GPUShaderCreateInfo vs = {
-        .code_size = dxil ? sizeof ge_vs_dxil : sizeof ge_vs_spirv, .code = dxil ? ge_vs_dxil : ge_vs_spirv,
-        .entrypoint = "vs_main", .format = dxil ? SDL_GPU_SHADERFORMAT_DXIL : SDL_GPU_SHADERFORMAT_SPIRV,
+        .code_size = SIZE(vs), .code = CODE(vs), .entrypoint = "vs_main",
+        .format = k == 0 ? SDL_GPU_SHADERFORMAT_DXIL : k == 1 ? SDL_GPU_SHADERFORMAT_SPIRV : SDL_GPU_SHADERFORMAT_MSL,
         .stage = SDL_GPU_SHADERSTAGE_VERTEX };
     const SDL_GPUShaderCreateInfo ps = {
-        .code_size = dxil ? sizeof ge_ps_dxil : sizeof ge_ps_spirv, .code = dxil ? ge_ps_dxil : ge_ps_spirv,
+        .code_size = SIZE(ps), .code = CODE(ps),
         .entrypoint = "ps_main", .format = vs.format, .stage = SDL_GPU_SHADERSTAGE_FRAGMENT,
         .num_samplers = 1, .num_storage_buffers = 1, .num_uniform_buffers = 1 };
     g_vs = SDL_CreateGPUShader(g_dev, &vs);
     g_ps = SDL_CreateGPUShader(g_dev, &ps);
     SDL_GPUShaderCreateInfo pz = ps;
-    pz.code_size = dxil ? sizeof ge_pz_dxil : sizeof ge_pz_spirv;
-    pz.code = dxil ? ge_pz_dxil : ge_pz_spirv;
+    pz.code_size = SIZE(pz);
+    pz.code = CODE(pz);
     pz.entrypoint = "ps_depth";
     g_pz = SDL_CreateGPUShader(g_dev, &pz);
     SDL_GPUShaderCreateInfo pm = ps;
-    pm.code_size = dxil ? sizeof ge_pm_dxil : sizeof ge_pm_spirv;
-    pm.code = dxil ? ge_pm_dxil : ge_pm_spirv;
+    pm.code_size = SIZE(pm);
+    pm.code = CODE(pm);
     pm.entrypoint = "ps_msaa";
     g_pm = SDL_CreateGPUShader(g_dev, &pm);
     SDL_GPUComputePipelineCreateInfo ci = {
-        .code_size = dxil ? sizeof ge_ck_dxil : sizeof ge_ck_spirv, .code = dxil ? ge_ck_dxil : ge_ck_spirv,
+        .code_size = SIZE(ck), .code = CODE(ck),
         .entrypoint = "cs_pack", .format = vs.format, .num_samplers = 1, .num_readwrite_storage_buffers = 1,
         .num_uniform_buffers = 1, .threadcount_x = 64, .threadcount_y = 1, .threadcount_z = 1 };
     g_pack = SDL_CreateGPUComputePipeline(g_dev, &ci);
-    ci.code_size = dxil ? sizeof ge_cd_dxil : sizeof ge_cd_spirv;
-    ci.code = dxil ? ge_cd_dxil : ge_cd_spirv;
+    ci.code_size = SIZE(cd);
+    ci.code = CODE(cd);
     ci.entrypoint = "cs_decode";
     ci.num_samplers = 0;
     ci.num_readwrite_storage_buffers = 2;
     ci.threadcount_x = ci.threadcount_y = 8;
     g_decode = SDL_CreateGPUComputePipeline(g_dev, &ci);
-    ci.code_size = dxil ? sizeof ge_cz_dxil : sizeof ge_cz_spirv;
-    ci.code = dxil ? ge_cz_dxil : ge_cz_spirv;
+    ci.code_size = SIZE(cz);
+    ci.code = CODE(cz);
     ci.entrypoint = "cs_zpack";
     ci.num_samplers = 1;
     ci.num_readwrite_storage_buffers = 1;
     ci.threadcount_x = 64;
     ci.threadcount_y = 1;
     g_zpack = SDL_CreateGPUComputePipeline(g_dev, &ci);     /* none: depth under such textures is read back */
+#undef CODE
+#undef SIZE
     if (!g_pack || !g_decode) SDL_Log("bpr: no compute pipeline (%s): textures over GPU pictures are read back", SDL_GetError());
     g_zfmt = SDL_GPUTextureSupportsFormat(g_dev, SDL_GPU_TEXTUREFORMAT_D16_UNORM, SDL_GPU_TEXTURETYPE_2D,
                                           SDL_GPU_TEXTUREUSAGE_DEPTH_STENCIL_TARGET)
