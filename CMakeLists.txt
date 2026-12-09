@@ -19,13 +19,17 @@ endif()
 # every multiply and add on its own: GCC and Clang (clang-cl too) fuse a * b + c into one FMA
 # where the CPU has it (ARM64, as on Apple silicon), which moves the software's results. MSVC
 # doesn't fuse. Applied to BPR's own targets and psprecomp, not to the third-party libraries.
+# The flag is worked out here, where C is enabled, and kept for the deferred call below, which
+# runs in the top-level directory.
+set(_bpr_no_fma "")
+if(CMAKE_C_COMPILER_ID MATCHES "Clang|GNU")
+    set(_bpr_no_fma $<IF:$<BOOL:${MSVC}>,/clang:-ffp-contract=off,-ffp-contract=off>)
+endif()
+set_property(GLOBAL PROPERTY BPR_NO_FMA "${_bpr_no_fma}")
 function(bpr_no_fma target)
-    if(CMAKE_C_COMPILER_ID MATCHES "Clang|GNU")
-        if(MSVC)
-            target_compile_options(${target} PRIVATE /clang:-ffp-contract=off)
-        else()
-            target_compile_options(${target} PRIVATE -ffp-contract=off)
-        endif()
+    get_property(flag GLOBAL PROPERTY BPR_NO_FMA)
+    if(flag)
+        target_compile_options(${target} PRIVATE ${flag})
     endif()
 endfunction()
 
