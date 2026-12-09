@@ -3,6 +3,14 @@
 BaiserPortableRenderer follows [semantic versioning](https://semver.org/) with `include/bpr/bpr.h`
 and `include/bpr/platform.h` as the contract. Before 1.0, a minor version may also change the API.
 
+## Unreleased
+
+### Tools
+- `bpr_demo --paths` also draws through the compute shaders (pictures and depth used as
+  textures), draws that read their target and a depth read-back; the macOS CI job runs it on
+  Metal (the 60-frame run checked against the software rasterizer, the 2x / 4x MSAA run not) and
+  fails unless the report shows each GPU-side path ran on the GPU.
+
 ## 0.1.0 (2026-12-09)
 
 The first release.
