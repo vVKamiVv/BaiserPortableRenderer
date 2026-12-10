@@ -6,6 +6,22 @@ and `include/bpr/platform.h` as the contract. Before 1.0, a minor version may al
 ## Unreleased
 
 ### Changed
+- Projected textures with a vertex q at or below 0 are drawn on the GPU: such a primitive keeps
+  w and passes u, v and q per vertex, and the shader divides u and v by q per pixel. 1x stays
+  exact against the software.
+- A primitive that reaches past its target's stride (on the PSP it goes on into the next rows)
+  is drawn on the GPU, once for each stride it reaches, moved back a stride and down a row each
+  time and cut to the stride, the dither matrix taken at the pixel's place before the move.
+- Left to the software, one primitive at a time: mip levels past 1024 texels (or more than 7
+  levels; only out-of-range registers reach it) and, past the stride, a primitive as wide as the
+  stride or wider, one with a vertex behind the eye, or one using depth of another stride. None
+  of the game runs logged reaches them. The report's clause reads "(mip levels past 1024 texels;
+  past a target's stride as wide as it, behind the eye or with depth of another stride)".
+- When another target was drawn over a target's bytes (another stride or format over the same
+  VRAM), its picture goes to VRAM and the target takes the overlapped rows back before its next
+  draw, so both show what the PSP's one memory holds. `bpr_backend_report` counts these as "N
+  syncs for a target drawn over another's bytes" (0 in Monster Hunter Freedom Unite and Kingdom
+  Hearts Birth by Sleep runs).
 - Geometry-aware reverb: the room estimate (the kept triangles and the 128 rays) runs on a thread
   of its own, "bpr room", started at the first estimate and stopped by the backend's shutdown.
   The drawing path only copies the triangles and hands them over; in Monster Hunter Freedom
@@ -13,6 +29,11 @@ and `include/bpr/platform.h` as the contract. Before 1.0, a minor version may al
   reverb one estimate (four shown frames) later. Without the thread, the estimate runs on the drawing path as before
   (logged once). `BPR_ROOM_LOG` lines end with the time on the drawing path and on the room's
   thread.
+
+### Tools
+- `bpr_demo --paths` also draws a dithered strip past a 64-wide target's stride and a projected
+  triangle with one vertex's q below 0; both match the software exactly under `BPR_CHECK` on
+  Direct3D 12 and Vulkan. `test_backend` checks how a projected triangle's q is passed.
 
 ### Website
 - A site on GitHub Pages (`site/`, published by `.github/workflows/pages.yml`): the demos as videos,

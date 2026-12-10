@@ -42,8 +42,9 @@ typedef struct {
     float fog;
     float lin;          /* the software's sampling choice: bit 0 bilinear, bits 1-3 the mip
                            level, bits 4-7 the 1/16 toward the next; bit 8: the shader takes
-                           it per pixel from sw (slope mode) */
+                           it per pixel from sw (slope mode); bit 9: u and v over pq, per pixel */
     float sw;           /* the vertex's w, for slope mode */
+    float pq;           /* texture projection's q, with lin's bit 9 (1 without) */
     bpr_exact ex;       /* a triangle's (flags 0 for the rest) */
 } bpr_vert;
 

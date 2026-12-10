@@ -201,6 +201,7 @@ static uint64_t g_seq;              /* counts GPU draws, for target and zbuf's s
 static int g_sw;
 static int g_one;                       /* the software draws this primitive (software_one) */
 static int g_blend_rounds = 1;          /* the GPU's blend unit rounds a product as mul8 (blend_rounds) */
+static uint64_t g_taken;           /* take_over's syncs: another target drawn over a target's bytes */
 static uint64_t g_untextured, g_soft, g_syncs, g_cmiss, g_dreads, g_zsyncs, g_zmiss, g_from_gpu, g_relaid;
 
 SDL_GPUTexture *bpr_backend_picture(int *scale) {
@@ -1236,6 +1237,8 @@ static void zsync(zbuf *zb);
 static void resolve(target *t);
 static void vram_read(uint32_t addr, uint32_t size);
 static void sync_older(uint32_t addr, uint32_t size, uint64_t before);
+static void take_over(target *t);
+static void overdrawn(const target *u);
 static void bpr_vram_access(uint32_t addr, uint32_t size, int write);
 static int newer_over(uint32_t a, uint64_t seq);
 static uint32_t vram_addr(uint32_t a);
@@ -1433,6 +1436,7 @@ static SDL_GPUCommandBuffer *vm_cmd(uint32_t lo, uint32_t hi, const int *over, i
         const int32_t xe = t->dx1 < (int)t->stride ? t->dx1 : (int)t->stride;     /* the pixels vram_sync writes */
         t->stale = 0;
         if (t->dy1 <= t->dy0 || xe <= t->dx0) continue;
+        overdrawn(t);
         const uint32_t bytes = t->fmt == 3 ? 4u : 2u, rowb = t->stride * bytes;
         const uint32_t words = t->stride * (uint32_t)(t->dy1 - t->dy0) / (4 / bytes);
         const int32_t u[8] = { (int32_t)(t->addr - 0x04000000u), (int32_t)t->stride, t->fmt | g_scale << 4, 0x00200000,
@@ -1748,17 +1752,17 @@ static SDL_GPUGraphicsPipeline *create_pipeline(uint32_t key, uint64_t *dt) {
         { 0, 0, SDL_GPU_VERTEXELEMENTFORMAT_FLOAT4, 0 },
         { 1, 0, SDL_GPU_VERTEXELEMENTFORMAT_FLOAT4, 16 },
         { 2, 0, SDL_GPU_VERTEXELEMENTFORMAT_FLOAT4, 32 },
-        { 3, 0, SDL_GPU_VERTEXELEMENTFORMAT_FLOAT, 48 },
-        { 4, 0, SDL_GPU_VERTEXELEMENTFORMAT_UINT4, 52 },      /* bpr_exact: positions, 1 / area, flags */
-        { 5, 0, SDL_GPU_VERTEXELEMENTFORMAT_UINT4, 68 },
-        { 6, 0, SDL_GPU_VERTEXELEMENTFORMAT_UINT4, 84 },      /* colours */
-        { 7, 0, SDL_GPU_VERTEXELEMENTFORMAT_FLOAT4, 100 },
-        { 8, 0, SDL_GPU_VERTEXELEMENTFORMAT_FLOAT4, 116 },
-        { 9, 0, SDL_GPU_VERTEXELEMENTFORMAT_FLOAT4, 132 },
-        { 10, 0, SDL_GPU_VERTEXELEMENTFORMAT_FLOAT4, 148 },
-        { 11, 0, SDL_GPU_VERTEXELEMENTFORMAT_FLOAT4, 164 },
+        { 3, 0, SDL_GPU_VERTEXELEMENTFORMAT_FLOAT2, 48 },     /* sw, pq */
+        { 4, 0, SDL_GPU_VERTEXELEMENTFORMAT_UINT4, 56 },      /* bpr_exact: positions, 1 / area, flags */
+        { 5, 0, SDL_GPU_VERTEXELEMENTFORMAT_UINT4, 72 },
+        { 6, 0, SDL_GPU_VERTEXELEMENTFORMAT_UINT4, 88 },      /* colours */
+        { 7, 0, SDL_GPU_VERTEXELEMENTFORMAT_FLOAT4, 104 },
+        { 8, 0, SDL_GPU_VERTEXELEMENTFORMAT_FLOAT4, 120 },
+        { 9, 0, SDL_GPU_VERTEXELEMENTFORMAT_FLOAT4, 136 },
+        { 10, 0, SDL_GPU_VERTEXELEMENTFORMAT_FLOAT4, 152 },
+        { 11, 0, SDL_GPU_VERTEXELEMENTFORMAT_FLOAT4, 168 },
     };
-    SDL_COMPILE_TIME_ASSERT(vert, sizeof(bpr_vert) == 180 && offsetof(bpr_vert, ex) == 52);
+    SDL_COMPILE_TIME_ASSERT(vert, sizeof(bpr_vert) == 184 && offsetof(bpr_vert, ex) == 56);
     const SDL_GPUColorTargetDescription ct = {
         .format = SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM,
         .blend_state = {
@@ -2221,31 +2225,55 @@ static void reach(target *t, int rows) {
     t->h = rows;
 }
 
+static psp_vertex *g_wrapv;             /* a primitive moved back a stride (gpu_draw) */
+static int g_cwrapv;
+
 static void gpu_draw(int prim, const psp_vertex *v, int count, const psp_draw_state *st) {
     if (g_cur < 0 || count <= 0) return;
     const int lines = prim == PSP_PRIM_POINTS || prim == PSP_PRIM_LINES || prim == PSP_PRIM_LINE_STRIP;
     const int room = lines ? BPR_LINE_MAX : BPR_TRIS_MAX(count < PIECE ? count : PIECE);
-    const int x0 = st->sc_x0 < 0 ? 0 : st->sc_x0, y0 = st->sc_y0 < 0 ? 0 : st->sc_y0;
+    int x0 = st->sc_x0 < 0 ? 0 : st->sc_x0, y0 = st->sc_y0 < 0 ? 0 : st->sc_y0;
     int x1 = st->sc_x1 > DRAW_COLS - 1 ? DRAW_COLS - 1 : st->sc_x1;
     int y1 = st->sc_y1 > DRAW_ROWS - 1 ? DRAW_ROWS - 1 : st->sc_y1;
     if (x1 < x0 || y1 < y0) return;
     /* The lowest row and the rightmost column it can reach, within the scissor: a target covers
      * VRAM that far down, and past its stride a pixel lands in the next rows, as on the PSP. */
-    int bottom = y0, right = x0;
+    int bottom = y0, right = x0, left = x1;
     for (int i = 0; i < count; i++) {
         const int y = lines ? v[i].y >> 4 : (v[i].y - 1) >> 4;      /* an edge on a row's top leaves it */
         const int x = lines ? v[i].x >> 4 : (v[i].x - 1) >> 4;
         bottom = v[i].behind ? y1 : SDL_max(bottom, SDL_min(y, y1));
         right = v[i].behind ? x1 : SDL_max(right, SDL_min(x, x1));
+        left = v[i].behind ? x0 : SDL_min(left, SDL_max(v[i].x >> 4, x0));
     }
     const int stride = (int)g_t[g_cur].stride, wrap = right >= stride;
     /* At most DRAW_ROWS: snapshot's buffer and check()'s are that tall. */
     reach(&g_t[g_cur], SDL_min(bottom + 1 + (wrap ? right / stride : 0), DRAW_ROWS));
     /* Nothing is drawn below or right of it: the box a copy-back writes stays within the rows
-     * the target covers. Wrapping, the software draws it (below). */
+     * the target covers. */
     x1 = right;
     y1 = wrap ? bottom : SDL_min(bottom, g_t[g_cur].rows - 1);
     if (y1 < y0) return;
+    /* Past the stride a pixel lands in the next rows, as on the PSP: x - stride, a row down. The
+     * primitive is drawn once for each stride it reaches (k0 to k1), moved back by k strides and
+     * k rows down, and cut to the stride (below). Its depth wraps the same way only with the same
+     * stride; a vertex behind the eye is clipped from its clip-space position, which the move
+     * would miss: those the software draws. So does one as wide as the stride or wider: its
+     * copies land on the same bytes, where the software's last row drawn is on top, each
+     * triangle's in turn. wx0..wy1: the primitive's own box. */
+    if (wrap) x0 = SDL_min(left, x1);
+    const int k0 = wrap ? x0 / stride : 0, k1 = wrap ? x1 / stride : 0;
+    const int wx0 = x0, wy0 = y0, wx1 = x1, wy1 = y1;
+    const int zused = st->zaddr && st->zbw > 0 && (st->clear ? st->clear_depth : st->ztest || st->zwrite);
+    int behind = wrap && x1 - x0 >= stride;    /* (with the vertex behind the eye, below) */
+    for (int i = 0; wrap && i < count; i++) behind |= v[i].behind;
+    if (wrap && !behind && !(zused && st->zbw != stride)) {
+        x0 = k0 == k1 ? x0 - k0 * stride : 0;      /* the box drawn into, for copy-backs */
+        x1 = k0 == k1 ? x1 - k0 * stride : stride - 1;
+        y0 += k0;
+        y1 = SDL_min(y1 + k1, g_t[g_cur].rows - 1);
+        if (y1 < y0) return;
+    }
     /* GE features this path doesn't draw yet: the software draws the
      * primitive into VRAM, which replaces the target before the next GPU draw. */
     const uint32_t keep = gpu_keep_mask(st);
@@ -2268,10 +2296,9 @@ static void gpu_draw(int prim, const psp_vertex *v, int count, const psp_draw_st
                  (st->blend_src == 8 || st->blend_src == 9 || st->blend_dst == 8 || st->blend_dst == 9);
         if (st->tex_enable) {
             soft |= gpu_levels(st) < 0;
-            for (int i = 0; st->tex_proj && i < count; i++) soft |= !(v[i].q > 0.0f);   /* q > 0: prims.c's w / q */
         }
     }
-    soft |= wrap;                       /* past the stride, into the next rows as the PSP */
+    soft |= wrap && (behind || (zused && st->zbw != stride));
     if (soft) {
         software_one(v, count, st, x0, y0, x1, y1);    /* bpr_draw then draws it, into VRAM made current */
         return;
@@ -2511,8 +2538,33 @@ static void gpu_draw(int prim, const psp_vertex *v, int count, const psp_draw_st
                (uint32_t)(st->blend_op == 0 ? SDL_GPU_BLENDOP_REVERSE_SUBTRACT : SDL_GPU_BLENDOP_ADD) << 9 |
                (key & 7u << 12) | zk;      /* the first pass's colour channels, after the write mask */
     }
-    record(&d, rest, prim, v, count, st);
-    emit(&g_b, flush, &d, rest, prim, v, count, st);
+    if (!wrap) {
+        record(&d, rest, prim, v, count, st);
+        emit(&g_b, flush, &d, rest, prim, v, count, st);
+        return;
+    }
+    /* Past the stride (above): a copy for each stride reached, cut to it, the dither matrix
+     * taken at the pixel's place before the move (u2.w). A kept frame can't move them with a
+     * camera, so one with them is not drawn again (bpr_backend_smooth). */
+    if (st->xf) g_rec.ok = 0;
+    psp_vertex *mv = grow(g_wrapv, &g_cwrapv, count, sizeof *mv);
+    if (!mv) return;
+    g_wrapv = mv;
+    for (int k = k0; k <= k1; k++) {
+        const int cx0 = SDL_max(wx0, k * stride) - k * stride, cx1 = SDL_min(wx1, (k + 1) * stride - 1) - k * stride;
+        const int cy0 = wy0 + k, cy1 = SDL_min(wy1 + k, t->rows - 1);
+        if (cx1 < cx0 || cy1 < cy0) continue;
+        draw_rec dk = d;
+        dk.sc = (SDL_Rect){ cx0 * g_scale, cy0 * g_scale, (cx1 - cx0 + 1) * g_scale, (cy1 - cy0 + 1) * g_scale };
+        dk.u.u2[3] = (uint32_t)(k * stride) | (uint32_t)k << 16;
+        for (int i = 0; i < count; i++) {
+            mv[i] = v[i];
+            mv[i].x -= k * stride * 16;
+            mv[i].y += k * 16;
+        }
+        if (!st->xf) record(&dk, rest, prim, mv, count, st);
+        emit(&g_b, flush, &dk, rest, prim, mv, count, st);
+    }
 }
 
 /* b's vertices, then `nup` uploads, into their buffers. */
@@ -3416,7 +3468,43 @@ static void bpr_set_target(uint32_t addr, uint32_t stride, int fmt) {
         g_t[i].dirty = 1;
         g_t[i].wx0 = g_t[i].wx1 = 0;    /* the next snapshot takes all of VRAM */
     }
+    take_over(&g_t[i]);
     g_cur = i;
+}
+
+/* Another picture drawn over t's bytes after t was (a target of another stride or format over
+ * the same VRAM, as a texture drawn into a buffer's rows) goes to VRAM before t is drawn into
+ * again, and t takes those rows from there (overdrawn), so what t doesn't draw over shows what
+ * the PSP's one memory holds. */
+static void take_over(target *t) {
+    const uint32_t row = t->stride * (t->fmt == 3 ? 4u : 2u), ta = vram_addr(t->addr), tl = row * (uint32_t)t->h;
+    for (int j = 0; j < g_nt; j++) {
+        const target *u = &g_t[j];
+        if (u == t || !u->stride || !u->stale || u->seq <= t->seq) continue;
+        const uint32_t urow = u->stride * (u->fmt == 3 ? 4u : 2u), ua = vram_addr(u->addr);
+        if (SDL_max(ta, ua + urow * (uint32_t)u->dy0) < SDL_min(ta + tl, ua + urow * (uint32_t)u->dy1)) {
+            if (g_sw && !g_check) { overdrawn(u); continue; }  /* VRAM exact already: no read-back */
+            g_taken++;
+            sync_older(ta, tl, UINT64_MAX);     /* t's own picture first where it is older */
+            return;
+        }
+    }
+}
+
+/* u's picture, its box, just went to VRAM: targets last drawn before it over the same bytes take
+ * those rows from VRAM before their next draw (written); newer ones keep their own. shortcut: one
+ * still stale (drawn since VRAM had it) keeps its picture there too, as its own pixels would go;
+ * sync_older syncs the older ones first, so only a texture's pack (gpu_texels) can leave one. */
+static void overdrawn(const target *u) {
+    const uint32_t urow = u->stride * (u->fmt == 3 ? 4u : 2u), ua = vram_addr(u->addr);
+    const uint32_t lo = ua + urow * (uint32_t)u->dy0, hi = ua + urow * (uint32_t)u->dy1;
+    for (int j = 0; j < g_nt; j++) {
+        target *t = &g_t[j];
+        if (t == u || !t->stride || t->stale || t->seq >= u->seq) continue;
+        const uint32_t row = t->stride * (t->fmt == 3 ? 4u : 2u), ta = vram_addr(t->addr);
+        const uint32_t a = SDL_max(ta, lo), b = SDL_min(ta + row * (uint32_t)t->h, hi);
+        if (a < b) written(t, 0, (int)t->stride, (int)((a - ta) / row), (int)((b - ta + row - 1) / row));
+    }
 }
 
 /* The rows the software can draw a primitive into: its vertices' (a row wider; the scissor's
@@ -3516,6 +3604,7 @@ static void vram_sync(target *t) {
     uint32_t *gpu = download(t->tex, t->dy1);
     if (!gpu) return;                   /* still stale: the next read tries again */
     t->stale = 0;
+    overdrawn(t);                       /* VRAM holds t's picture there now (the software's under BPR_CHECK) */
     g_syncs++;
     tex_written(t->addr, t->stride * (uint32_t)t->dy1 * (t->fmt == 3 ? 4u : 2u));
     long miss = 0;
@@ -3709,8 +3798,8 @@ static void written(target *t, int x0, int x1, int y0, int y1) {
     t->wx0 = x0; t->wx1 = x1; t->wy0 = y0; t->wy1 = y1;
 }
 
-/* A primitive this path leaves to the software (mip levels past 1024 texels, q <= 0,
- * past the target's stride): the target's picture and depth go to
+/* A primitive this path leaves to the software (mip levels past 1024 texels; past the target's
+ * stride and as wide as it, with a vertex behind the eye, or with depth of another stride): the target's picture and depth go to
  * VRAM, the software draws the primitive into it (bpr_draw), and the box it can cover
  * goes back to the GPU before the next GPU draw, at the PSP's size there. The GPU draws
  * everything else on. */
@@ -3802,15 +3891,16 @@ void bpr_backend_report(void) {
     const uint64_t pipe_ns = g_pipe_ns, pipe_worst = g_pipe_worst, warm_ns = g_warm_ns;
     SDL_UnlockMutex(g_pipe_mu);
     fprintf(stderr, "bpr: %d targets, %d pipelines (%.1f ms making them while drawing, %.1f ms the slowest; %d of %d listed made at start in %.1f ms); not drawn: %llu textures; "
-            "%llu primitives drawn in software (mip levels past 1024 texels, q <= 0, past a target's stride); "
+            "%llu primitives drawn in software (mip levels past 1024 texels; past a target's stride as wide as it, behind the eye or with depth of another stride); "
             "%llu runs read their target; %llu pictures copied back to VRAM (%llu pixels unlike the software's); "
-            "%llu depth buffers copied back (%llu pixels unlike the software's); "
+            "%llu depth buffers copied back (%llu pixels unlike the software's); %llu syncs for a target drawn over another's bytes; "
             "%llu textures, %llu new layouts and %llu depth buffers taken from the GPU instead, %llu VRAM pages read back after; "
             "%llu pack images let go for the budget; %.1f s waiting on read-backs (%.1f s for depth; %.1f ms in the worst frame)\n",
             g_nt, npipes, (double)pipe_ns / 1e6, (double)pipe_worst / 1e6, warmed, g_nwarm, (double)warm_ns / 1e6,
             (unsigned long long)g_untextured, (unsigned long long)g_soft,
-            (unsigned long long)g_dreads, (unsigned long long)g_syncs, (unsigned long long)g_cmiss, (unsigned long long)g_zsyncs,
-            (unsigned long long)g_zmiss, (unsigned long long)g_from_gpu, (unsigned long long)g_relaid, (unsigned long long)g_zpacked, (unsigned long long)g_vm_read,
+            (unsigned long long)g_dreads, (unsigned long long)g_syncs, (unsigned long long)g_cmiss,
+            (unsigned long long)g_zsyncs,
+            (unsigned long long)g_zmiss, (unsigned long long)g_taken, (unsigned long long)g_from_gpu, (unsigned long long)g_relaid, (unsigned long long)g_zpacked, (unsigned long long)g_vm_read,
             (unsigned long long)g_img_evicted, (double)g_dl_ns / 1e9, (double)g_zdl_ns / 1e9, (double)g_dl_worst / 1e6);
     if (g_smooth)
         fprintf(stderr, "bpr: frames in between: %u frames kept, %u of them repaint only part, "
