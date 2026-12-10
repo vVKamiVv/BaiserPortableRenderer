@@ -269,7 +269,10 @@ the samples are resolved into the picture once, when something reads it (the win
 copy-back, a draw that reads its target), not after every batch. VRAM stays at 1x; VRAM the CPU
 wrote is drawn into the scaled target nearest-neighbour. Above 1x a line is one straight quad, a
 PSP pixel wide across its minor axis, rather than PSP-sized steps (`bpr_line_smooth`); points
-stay one PSP pixel.
+stay one PSP pixel. A triangle is moved a sixteenth of a PSP pixel to sample where the software
+does, so with MSAA it covers samples just past its last pixel centre; each draw's scissor reaches
+one PSP column and row further there (within the game's own), so where two triangles meet, as in
+a movie or a screen drawn in strips, every sample between them is drawn and no seam shows.
 
 `bpr_backend_anisotropy(samples)` (1 to 16, from any thread at any time, taking effect from the
 next draw) turns on anisotropic filtering. Where a linearly filtered texture is seen at a slant,
@@ -470,8 +473,9 @@ rasterizer's is saved beside it as `sNNNN.ppm`. `--paths` also draws, each frame
 1024-wide view of the picture, which has no GPU target, so the software alone draws it, and the
 paths a GPU picture takes back: a picture drawn off screen used as a texture, one texture over
 the frame's last rows, the depth buffer and that picture (built by the compute shaders), an
-absolute-difference blend and an XOR logic op (which read their target), and a read of the depth
-buffer after the frame (copied back). The report at the end counts each. `--audio WAV` turns on
+absolute-difference blend and an XOR logic op (which read their target), a read of the depth
+buffer after the frame (copied back), and an image drawn as four triangle strips side by side (at
+a scale with MSAA, their seams should match the picture without it). The report at the end counts each. `--audio WAV` turns on
 the geometry-aware reverb: for the second half of the loop a hall closes round the scene, a ping
 every half second goes through the reverb, the sound is saved as 44.1 kHz stereo WAV, and the
 room and the reverb's tail in each half are printed (in the open about 11 m, two thirds open, a
