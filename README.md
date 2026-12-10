@@ -269,10 +269,10 @@ the samples are resolved into the picture once, when something reads it (the win
 copy-back, a draw that reads its target), not after every batch. VRAM stays at 1x; VRAM the CPU
 wrote is drawn into the scaled target nearest-neighbour. Above 1x a line is one straight quad, a
 PSP pixel wide across its minor axis, rather than PSP-sized steps (`bpr_line_smooth`); points
-stay one PSP pixel. A triangle is moved a sixteenth of a PSP pixel to sample where the software
-does, so with MSAA it covers samples just past its last pixel centre; each draw's scissor reaches
-one PSP column and row further there (within the game's own), so where two triangles meet, as in
-a movie or a screen drawn in strips, every sample between them is drawn and no seam shows.
+stay one PSP pixel. Without MSAA a triangle is moved a sixteenth of a PSP pixel, so the GPU's
+pixel centre is where the software samples; with MSAA the samples decide coverage, so triangles
+stay where the GE puts them: a shape's edge on a pixel boundary stays sharp, and where two meet,
+as in a movie or a screen drawn in strips, no seam shows.
 
 `bpr_backend_anisotropy(samples)` (1 to 16, from any thread at any time, taking effect from the
 next draw) turns on anisotropic filtering. Where a linearly filtered texture is seen at a slant,

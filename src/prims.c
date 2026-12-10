@@ -73,6 +73,7 @@ static void exact(const psp_vertex *a, const psp_vertex *b, const psp_vertex *c,
 }
 
 int bpr_prims_cover;
+int bpr_prims_msaa;
 
 static int floor16(int v) { return v >= 0 ? v / SUB : -((SUB - 1 - v) / SUB); }
 
@@ -109,7 +110,9 @@ static uint32_t cover(const psp_vertex *a, const psp_vertex *b, const psp_vertex
 /* The software samples a pixel 7/16 into it, a GPU at its centre: moving the
  * triangle a sixteenth right and down makes the two the same point, and the
  * top-left rule then leaves right edges and flat bottoms to the neighbour, as
- * the software's IsRightSideOrFlatBottomLine does. */
+ * the software's IsRightSideOrFlatBottomLine does. Not with MSAA: there the samples
+ * decide, and moved, a shape whose edge lies on a pixel's would cover a sixteenth of the
+ * next row and column (a fringe at 4x, and between two that meet, samples neither draws). */
 static int tri(const psp_vertex *a, const psp_vertex *b, const psp_vertex *c, const psp_draw_state *st,
                int cull, int tw, int th, bpr_vert *out) {
     if (a->behind || b->behind || c->behind) return 0;
@@ -147,7 +150,8 @@ static int tri(const psp_vertex *a, const psp_vertex *b, const psp_vertex *c, co
         /* Projected (q > 0, the backend checks): u/q and v/q with w/q, so the GPU's
          * perspective-correct u and v come out as the software's sum of u over sum of q. */
         const float pq = st->tex_proj ? q->q : 1.0f;
-        put(&out[i], (float)(q->x + 1) / SUB, (float)(q->y + 1) / SUB, q->z, w / pq,
+        const int sh = bpr_prims_msaa ? 0 : 1;
+        put(&out[i], (float)(q->x + sh) / SUB, (float)(q->y + sh) / SUB, q->z, w / pq,
             st->gouraud ? q->rgba : c->rgba, q->u / pq, q->v / pq, q->fog, lin, tw, th);
         out[i].sw = q->w;
         out[i].ex = ex;

@@ -6,12 +6,14 @@ and `include/bpr/platform.h` as the contract. Before 1.0, a minor version may al
 ## Unreleased
 
 ### Fixed
-- MSAA: no more seams where triangles meet. Each draw was clipped at the last pixel whose centre
-  its triangles cover, but a triangle, moved a sixteenth of a pixel to sample where the software
-  does, also covers samples in the next column and row; where two met, the samples between them
-  were drawn by neither. Persona's movies and screens, drawn in strips 64 pixels wide, showed a
-  dark line every 64 pixels at 4x with MSAA. The GPU's scissor now reaches one column and row
-  further, within the game's own. `bpr_demo --paths` draws such strips.
+- MSAA: no more seams where triangles meet, and no fringe past a shape's edge. Triangles are
+  moved a sixteenth of a pixel so that the GPU's pixel centre is the software's sample point;
+  with MSAA the samples decide instead, and a moved shape whose edge lay on a pixel's covered a
+  sixteenth of the next column and row. Each draw is clipped at its last pixel, so where two
+  shapes met those samples were drawn by neither: Persona's movies, drawn in strips 64 pixels
+  wide, showed a dark line every 64 pixels at 4x. With MSAA triangles now stay where the GE
+  puts them. (A first fix widened the clip instead, which let a single shape's edge bleed a
+  quarter of an output row into the next.) `bpr_demo --paths` draws such strips.
 
 ### Licence
 - The renderer is now under the Mozilla Public License 2.0 (it was MIT): a game can use it
