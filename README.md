@@ -426,9 +426,14 @@ the screen, as rays from the camera would meet what the view shows.
 a game gives a reverb send) through a reverb in the manner of Freeverb, set by that room, and adds
 it to the mix: no decay or all open, nothing. `src/acoustics.c` holds the estimate and the
 reverb, tested without a GPU in `test_acoustics`. Past 32768 triangles a frame the rest are left
-out, at most 65536 are kept (those drawn longest ago go first), and the decay stops at 8 s. It runs on
-the drawing path: in MHFU a frame that estimates took about 3 ms in the house (5,000 triangles)
-and 7 ms, at most 11, in the village (20,000). `bpr_demo --audio`
+out, at most 65536 are kept (those drawn longest ago go first), and the decay stops at 8 s. The
+rays are cast on a thread of their own ("bpr room", started at the first estimate and stopped
+by the backend's shutdown); the drawing path only copies the frame's triangles and hands them over, and a
+present that finds the last estimate still running waits for it, so every estimate is made in
+order. The room reaches the reverb one estimate (four shown frames) after the frame it was
+measured in. In MHFU's house (about 6,600 triangles drawn, 7,200 kept) that left 0.23 to 0.28 ms
+on the drawing path per estimate, from 5.7 to 5.9 ms, with 5.0 to 5.4 ms on the room's thread. If
+the thread can't be made, the estimate runs on the drawing path as before. `bpr_demo --audio`
 shows it: a ping every half second in the open, then in a hall that closes round the scene
 (below).
 
@@ -450,8 +455,7 @@ sound effects (not the music) through it instead.
 
 The feature is complete for now, opt-in and not yet shipped in a game. What it leaves open:
 
-- It runs on the drawing path: every fourth frame, 3 to 7 ms in the scenes above, up to 11 in a
-  busy one. A game that turns it on by default should have it moved off that thread first.
+- The room the reverb hears is one estimate (four shown frames) behind the picture.
 - Only what a game draws is known: a fixed camera that never shows the walls behind it reads more
   open there than the room is.
 - A host gives the game's units in a metre (measured, not read from the game), and decides what
@@ -469,7 +473,7 @@ The feature is complete for now, opt-in and not yet shipped in a game. What it l
 | 5. The rest of the GE: stencil, colour test, logic ops, write masks, skinning, block transfers, mip levels, texture projection, environment mapping | Done: each added to the software rasterizer first (its `docs/RENDERER.md`, "Later GE features"), then here. The colour test, environment mapping, texture projection, mip levels (slope mode too), the stencil, logic ops and write masks are drawn on the GPU; the rest through the software, a primitive at a time. Bezier and spline patches reach the backend as triangles, lines or points |
 | 6. More games: recomps beyond Persona | Under way (see [Tested with games](#tested-with-games)) |
 | 7. Geometry-aware reverb: rays from the camera against each frame's geometry give the room's size, openness and decay, for a reverb on the sound a game sends to it; opt-in, a module beside the renderer. Positional sound needs a game's own hooks and is not part of it | Complete for now, opt-in (`bpr_backend_room`, `bpr_reverb`, with psprecomp's `psp_sas_set_effect`); tried in local Monster Hunter Freedom Unite and God of War: Chains of Olympus builds, not yet shipped in a game (see [its limits](#geometry-aware-reverb)) |
-| 8. The reverb's room estimate on a worker thread, off the drawing thread (up to 11 ms every fourth frame in Monster Hunter Freedom Unite's village) | Planned |
+| 8. The reverb's room estimate on a worker thread, off the drawing thread | Done: in Monster Hunter Freedom Unite's house, 0.23 to 0.28 ms on the drawing path per estimate, from 5.7 to 5.9 ms |
 | 9. The last GE cases drawn through the software, one primitive at a time, drawn on the GPU | Planned |
 | 10. Widescreen, opt-in: a wider projection and viewport for 3D, with 2D kept at the PSP's aspect; the HUD needs a per-game setting | Planned |
 | 11. Post-processing, opt-in: sharpening, FXAA or SMAA where MSAA is off, CRT and LCD filters | Planned |
@@ -527,7 +531,7 @@ buffer after the frame (copied back), and an image drawn as four triangle strips
 a scale with MSAA, their seams should match the picture without it). The report at the end counts each. `--audio WAV` turns on
 the geometry-aware reverb: for the second half of the loop a hall closes round the scene, a ping
 every half second goes through the reverb, the sound is saved as 44.1 kHz stereo WAV, and the
-room and the reverb's tail in each half are printed (in the open about 10 m, 97% open, a 0.1 s
+room and the reverb's tail in each half are printed (in the open about 11 m, 96% open, a 0.1 s
 decay and no tail; in the hall about 14 m, closed, 2 s). The demo hands the GE's transform over as
 a game does (world positions, the camera in the view matrix).
 `--pipes FILE` keeps the pipeline list there (a second run makes them at start).

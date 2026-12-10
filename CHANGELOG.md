@@ -5,6 +5,15 @@ and `include/bpr/platform.h` as the contract. Before 1.0, a minor version may al
 
 ## Unreleased
 
+### Changed
+- Geometry-aware reverb: the room estimate (the kept triangles and the 128 rays) runs on a thread
+  of its own, "bpr room", started at the first estimate and stopped by the backend's shutdown.
+  The drawing path only copies the triangles and hands them over; in Monster Hunter Freedom
+  Unite's house it takes 0.23 to 0.28 ms per estimate, from 5.7 to 5.9 ms. The room reaches the
+  reverb one estimate (four shown frames) later. Without the thread, the estimate runs on the drawing path as before
+  (logged once). `BPR_ROOM_LOG` lines end with the time on the drawing path and on the room's
+  thread.
+
 ### Website
 - A site on GitHub Pages (`site/`, published by `.github/workflows/pages.yml`): the demos as videos,
   sliders to compare the PSP's resolution with 4x, MSAA, anisotropic filtering and a texture pack,
