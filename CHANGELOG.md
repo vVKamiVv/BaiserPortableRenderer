@@ -5,6 +5,11 @@ and `include/bpr/platform.h` as the contract. Before 1.0, a minor version may al
 
 ## Unreleased
 
+### Website
+- A site on GitHub Pages (`site/`, published by `.github/workflows/pages.yml`): the demos as videos,
+  sliders to compare the PSP's resolution with 4x, MSAA, anisotropic filtering and a texture pack,
+  and the reverb's recording, all from `bpr_demo`.
+
 ### Fixed
 - Geometry-aware reverb: a sky drawn round the camera (a model with its origin at the eye) is left
   out of the room, as it would close every ray. Found in a local God of War: Chains of Olympus test,
