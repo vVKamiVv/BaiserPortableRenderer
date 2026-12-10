@@ -5,6 +5,10 @@ A GPU renderer for PSP static recompilations built on
 was asked to draw, on Direct3D 12, Vulkan or Metal, at the PSP's resolution or up to 8 times it, and
 checks itself frame by frame against psprecomp's software rasterizer.
 
+**[Website](https://vvkamivv.github.io/BaiserPortableRenderer/)**: the demos as videos, sliders to
+compare the PSP's resolution with 4x, MSAA, anisotropic filtering and a texture pack, and the
+reverb's recording.
+
 > **Work in progress.** The GPU backend and the SDL3 window, input and audio are in place and
 > drive [Persona's recomp](https://github.com/vVKamiVv/persona-psp-recomp). Other games' recomps
 > are being tested with it (see [Tested with games](#tested-with-games)). The latest release is
@@ -18,10 +22,8 @@ tests use no game files.
 `bpr_demo` (in [demo/](demo/)) is an original scene drawn the way a recomp draws: GE primitives,
 draw states and matrices handed to the backend, with psprecomp's software rasterizer running
 beside it under `BPR_CHECK`. Stone floor with mip levels and fog, lit cubes, a see-through
-crystal and additive particles; the camera makes one turn round it. The
-[website](https://vvkamivv.github.io/BaiserPortableRenderer/) shows the demos as videos, with sliders
-comparing the PSP's resolution with 4x, MSAA, anisotropic filtering and a texture pack, and plays the
-reverb's recording.
+crystal and additive particles; the camera makes one turn round it. Watch it, and
+compare it side by side, on the [website](https://vvkamivv.github.io/BaiserPortableRenderer/).
 
 | | |
 |---|---|
