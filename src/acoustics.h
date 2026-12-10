@@ -18,8 +18,11 @@ typedef struct {
 
 /* n triangles (3n vertices) on a width x height screen, sampled at 16 x 9 points: at each, the
  * nearest triangle's distance from the camera, interpolated as the GPU does (perspective
- * correct). A point with no triangle, or one past 100 m, is open. */
-bpr_room bpr_room_estimate(const bpr_acv *v, int n, int width, int height);
+ * correct). A point with no triangle, or one past 100 m, is open. up (view space, any length;
+ * NULL for none) is the world's up: a point whose nearest triangle faces it is floor, which
+ * encloses nothing, so the room is the rest of the view (open ground under the sky is open),
+ * unless floor fills all but an eighth of it (looking down: then floor counts as before). */
+bpr_room bpr_room_estimate(const bpr_acv *v, int n, int width, int height, const float up[3]);
 
 /* A reverb in the manner of Freeverb (Jezar at Dreampoint, public domain): eight combs and four
  * all-passes a channel, the combs' feedback set for the room's decay. */

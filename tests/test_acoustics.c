@@ -22,6 +22,8 @@ static bpr_acv proj(float x, float y, float z) {
     return v;
 }
 
+static const float UP[3] = { 0, 1, 0 };   /* the camera level: the world's up is the view's +y */
+
 static bpr_acv *g_v;
 static int g_n;
 
@@ -68,7 +70,7 @@ int main(void) {
     g_v = malloc(sizeof *g_v * 3 * 20000);
 
     /* Nothing: all open, no reverb. */
-    bpr_room r = bpr_room_estimate(g_v, 0, 480, 272);
+    bpr_room r = bpr_room_estimate(g_v, 0, 480, 272, UP);
     CHECK(r.open == 1 && r.size == 0 && r.decay == 0, "empty: open %g size %g decay %g", r.open, r.size, r.decay);
 
     /* A slanted wall, z = 10 + x / 2: each sample's distance as a ray meets the plane. */
@@ -78,7 +80,7 @@ int main(void) {
         tri(a, b, c);
         tri(a, c, d);
     }
-    r = bpr_room_estimate(g_v, g_n, 480, 272);
+    r = bpr_room_estimate(g_v, g_n, 480, 272, UP);
     double want = 0;
     for (int j = 0; j < 9; j++)
         for (int i = 0; i < 16; i++) {
@@ -100,19 +102,99 @@ int main(void) {
         face(o1, y, z);         /* left */
         face(o4, y, z);         /* right */
     }
-    const bpr_room box = bpr_room_estimate(g_v, g_n, 480, 272);
+    const bpr_room box = bpr_room_estimate(g_v, g_n, 480, 272, UP);
     CHECK(box.open == 0 && box.size >= 9 && box.size <= 14.2f && box.decay > 1,
           "box: open %g size %g decay %g", box.open, box.size, box.decay);
 
-    /* Open ground: a floor 1.6 m down to 60 m away; above the horizon is open. */
+    /* Open ground: a floor 1.6 m down to 60 m away; above the horizon is open. Floor encloses
+     * nothing, so it is all open; without up, the floor counts as a wall, half the view. */
     g_n = 0;
     {
         const float o[3] = { -60, -1.6f, 0.1f }, x[3] = { 120, 0, 0 }, z[3] = { 0, 0, 60 };
         face(o, x, z);
     }
-    const bpr_room ground = bpr_room_estimate(g_v, g_n, 480, 272);
-    CHECK(ground.open > 0.5f && ground.open < 0.6f && ground.decay < box.decay,
-          "ground: open %g size %g decay %g (box %g)", ground.open, ground.size, ground.decay, box.decay);
+    const bpr_room ground = bpr_room_estimate(g_v, g_n, 480, 272, UP);
+    CHECK(ground.open == 1 && ground.decay == 0, "ground: open %g size %g decay %g", ground.open, ground.size, ground.decay);
+    const bpr_room ground_noup = bpr_room_estimate(g_v, g_n, 480, 272, NULL);
+    CHECK(ground_noup.open > 0.5f && ground_noup.open < 0.6f && ground_noup.decay < box.decay,
+          "ground, no up: open %g size %g decay %g (box %g)", ground_noup.open, ground_noup.size, ground_noup.decay, box.decay);
+    /* A zero or NaN up finds no floor: the same as none. */
+    {
+        const float zero[3] = { 0, 0, 0 }, nan_up[3] = { NAN, 1, 0 };
+        const bpr_room z = bpr_room_estimate(g_v, g_n, 480, 272, zero), w = bpr_room_estimate(g_v, g_n, 480, 272, nan_up);
+        CHECK(z.open == ground_noup.open && z.size == ground_noup.size && w.open == ground_noup.open && w.size == ground_noup.size,
+              "zero or NaN up: %g %g, %g %g", z.open, z.size, w.open, w.size);
+    }
+    /* The camera pitched 30 degrees down (up then leans toward the view's -z): still floor. */
+    {
+        const float pitched[3] = { 0, 0.866f, -0.5f };
+        const bpr_room q = bpr_room_estimate(g_v, g_n, 480, 272, pitched);
+        CHECK(q.open == 1, "ground, pitched up vector: open %g", q.open);
+    }
+    /* Upside down (up is the view's -y): the ground faces away from up, so it is a ceiling. */
+    {
+        const float down[3] = { 0, -1, 0 };
+        const bpr_room q = bpr_room_estimate(g_v, g_n, 480, 272, down);
+        CHECK(q.open > 0.5f && q.open < 0.6f, "ground as a ceiling: open %g", q.open);
+    }
+
+    /* A street: the ground and a wall either side, 6 m apart and 8 m high, 40 m long; the sky
+     * above open. Between ground (open) and a box (closed). */
+    g_n = 0;
+    {
+        const float o[3] = { -3, -1.6f, 0.1f }, x[3] = { 6, 0, 0 }, z[3] = { 0, 0, 40 }, y[3] = { 0, 8, 0 };
+        const float ol[3] = { -3, -1.6f, 0.1f }, orr[3] = { 3, -1.6f, 0.1f };
+        face(o, x, z);
+        face(ol, y, z);
+        face(orr, y, z);
+    }
+    const bpr_room street = bpr_room_estimate(g_v, g_n, 480, 272, UP);
+    CHECK(street.open > 0.05f && street.open < 0.95f && street.decay > 0 && street.decay < box.decay,
+          "street: open %g size %g decay %g (box %g)", street.open, street.size, street.decay, box.decay);
+
+    /* Looking down at the ground from 1.6 m: floor fills the view, so it counts (not all open). */
+    g_n = 0;
+    {
+        const float o[3] = { -40, -40, 1.6f }, x[3] = { 80, 0, 0 }, y[3] = { 0, 80, 0 };
+        face(o, x, y);          /* the plane z = 1.6 in front of a camera looking straight down */
+    }
+    {
+        const float up_back[3] = { 0, 0, -1 };   /* looking down: the world's up points back at the camera */
+        const bpr_room q = bpr_room_estimate(g_v, g_n, 480, 272, up_back);
+        CHECK(q.open == 0 && q.size > 1.5f, "looking down: open %g size %g", q.open, q.size);
+    }
+    /* The eighth: floor over all but the top two rows (32 of 144 points not floor) is skipped, so
+     * all open; over all but the top row (16, under an eighth) it counts. Up points back at the
+     * camera, which looks straight down at the plane z = 1.6 m. */
+    {
+        const float up_back[3] = { 0, 0, -1 };
+        for (int keep = 2; keep >= 1; keep--) {
+            g_n = 0;
+            const float sy_top = 272.0f * keep / 9;             /* the plane's top edge on screen */
+            const float yt = (136 - sy_top) / 240.0f * 1.6f;     /* y at the plane for that row */
+            const float o[3] = { -40, -40, 1.6f }, x[3] = { 80, 0, 0 }, y[3] = { 0, 40 + yt, 0 };
+            face(o, x, y);
+            const bpr_room q = bpr_room_estimate(g_v, g_n, 480, 272, up_back);
+            if (keep == 2) CHECK(q.open == 1, "floor but two rows: open %g", q.open);
+            else CHECK(fabsf(q.open - 16.0f / 144) < 1e-4f, "floor but one row: open %g", q.open);
+        }
+    }
+
+    /* A slope steeper than 45 degrees, facing up, is a wall, not floor: z = 10 + y / 2, 63 degrees
+     * from level, its near side toward the camera, up to y = 2 (the top third of the view open, so
+     * the eighth doesn't count the floor anyway); the same as with no up. */
+    g_n = 0;
+    {
+        const float a[3] = { -30, -6, 7 }, b[3] = { 30, -6, 7 }, c[3] = { 30, 2, 11 }, d[3] = { -30, 2, 11 };
+        tri(a, b, c);
+        tri(a, c, d);
+    }
+    {
+        const bpr_room q = bpr_room_estimate(g_v, g_n, 480, 272, UP);
+        const bpr_room q0 = bpr_room_estimate(g_v, g_n, 480, 272, NULL);
+        CHECK(q.open == q0.open && q.size == q0.size && q.open > 0.1f && q.open < 0.6f,
+              "steep slope: open %g size %g, as a wall %g %g", q.open, q.size, q0.open, q0.size);
+    }
 
     /* The slanted wall wound the other way round: the same. */
     {
@@ -121,7 +203,7 @@ int main(void) {
         tri(a, c, b);
         tri(a, d, c);
     }
-    r = bpr_room_estimate(g_v, g_n, 480, 272);
+    r = bpr_room_estimate(g_v, g_n, 480, 272, UP);
     CHECK(r.open == 0 && fabs(r.size - want) < 1e-3 * want, "slanted wall, wound back: size %g, want %g", r.size, want);
 
     /* Triangles off screen, huge, degenerate or NaN: left out, the room as it was; no screen: open. */
@@ -134,9 +216,9 @@ int main(void) {
         bad[3].sx = 1e30f, bad[4].sy = 1e30f;          /* the area overflows */
         bad[6].sx = NAN;                                 /* NaN */
         /* 9..11: all at one point, degenerate */
-        const bpr_room q = bpr_room_estimate(bad, 4, 480, 272);
+        const bpr_room q = bpr_room_estimate(bad, 4, 480, 272, UP);
         CHECK(q.open == 1 && q.decay == 0, "bad triangles: open %g decay %g", q.open, q.decay);
-        const bpr_room z = bpr_room_estimate(g_v, g_n, 0, 272);
+        const bpr_room z = bpr_room_estimate(g_v, g_n, 0, 272, UP);
         CHECK(z.open == 1, "no screen: open %g", z.open);
     }
 
@@ -147,7 +229,7 @@ int main(void) {
         g_n = 0;
         for (int i = 0; i < 20000; i++) tri(a, b, c);
         const clock_t t0 = clock();
-        const bpr_room w = bpr_room_estimate(g_v, g_n, 480, 272);
+        const bpr_room w = bpr_room_estimate(g_v, g_n, 480, 272, UP);
         const double ms = (double)(clock() - t0) * 1000.0 / CLOCKS_PER_SEC;
         CHECK(g_n == 20000 && w.open == 0 && w.size >= 10 && w.size < 14.2f, "worst case: open %g size %g", w.open, w.size);
         printf("worst case: %.1f ms\n", ms);
