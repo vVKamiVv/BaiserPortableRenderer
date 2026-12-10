@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: MPL-2.0
 // A texture over framebuffers the GPU drew, built on the GPU as a copy-back to VRAM and
 // psp_tex_fetch would build it (backend.c, gpu_texels), with no read-back: guest VRAM's bytes
 // over the texture's span are uploaded to S, cs_zpack writes the depth the GPU drew there

@@ -1,3 +1,4 @@
+/* SPDX-License-Identifier: MPL-2.0 */
 /* See prims.h. Each rule here is the software rasterizer's (psprecomp
  * src/render.c), restated for a GPU that samples pixel centres and fills by
  * the top-left rule. */

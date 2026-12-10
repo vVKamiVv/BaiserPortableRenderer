@@ -1,3 +1,4 @@
+/* SPDX-License-Identifier: MPL-2.0 */
 /* The platform layer's arithmetic: where the picture goes in a window, and a
  * stick to the PSP's axes. No window is opened, so this runs anywhere. */
 

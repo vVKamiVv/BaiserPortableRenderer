@@ -1,3 +1,4 @@
+/* SPDX-License-Identifier: MPL-2.0 */
 /* BaiserPortableRenderer -- the SDL3 platform layer.
  *
  * A window that shows the PSP display, turns the keyboard and a gamepad into

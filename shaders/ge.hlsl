@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: MPL-2.0
 // The GE's per-pixel work, as psprecomp's software rasterizer does it
 // (its src/render.c, fragment()): texture function, alpha test, fog, dither and
 // the framebuffer format, in the same integer steps, so a GPU frame can be

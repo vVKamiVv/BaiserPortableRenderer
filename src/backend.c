@@ -1,3 +1,4 @@
+/* SPDX-License-Identifier: MPL-2.0 */
 /* The GPU backend, at the PSP's resolution or a whole multiple of it. See include/bpr/bpr.h.
  *
  * The GPU draws every primitive into a render target per VRAM framebuffer, and

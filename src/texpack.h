@@ -1,3 +1,4 @@
+/* SPDX-License-Identifier: MPL-2.0 */
 /* Texture replacement packs in PPSSPP's format: a folder with textures.ini
  * and images, keyed by the texture's address, palette and data the way
  * PPSSPP keys them, so packs made for PPSSPP work unchanged. The rules were

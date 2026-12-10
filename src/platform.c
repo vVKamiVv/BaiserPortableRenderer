@@ -1,3 +1,4 @@
+/* SPDX-License-Identifier: MPL-2.0 */
 /* The SDL3 platform layer. See include/bpr/platform.h. */
 
 #include "bpr/platform.h"

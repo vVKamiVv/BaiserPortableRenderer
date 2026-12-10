@@ -1,3 +1,4 @@
+/* SPDX-License-Identifier: MPL-2.0 */
 /* Texture-pack rules: the hashes against vectors from xxHash's reference
  * code and PPSSPP's quick hash, the cache key and data hash a texture gets,
  * and textures.ini's lookups. A fake 2 MB RAM at 0x08800000 stands in for

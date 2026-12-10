@@ -1,3 +1,4 @@
+/* SPDX-License-Identifier: MPL-2.0 */
 /* BaiserPortableRenderer -- a GPU backend for psprecomp's GE interpreter.
  *
  * psprecomp walks the display lists and hands assembled primitives plus the

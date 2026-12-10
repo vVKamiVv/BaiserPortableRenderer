@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: MPL-2.0
 """Makes a texture pack for bpr_demo from its own sharper textures.
 
     bpr_demo <frames> --frames 1 --dump <dump>     the textures as the renderer names them
