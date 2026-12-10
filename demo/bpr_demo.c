@@ -410,9 +410,8 @@ static void gpu_paths(float t) {
 }
 
 /* --paths: an image drawn in strips, as PSP games draw movies: 4 triangle strips side by side,
- * each 16 pixels wide and a quarter of the texture, 1:1. With MSAA the left strip, moved a
- * sixteenth (prims.c), covers samples in the right one's first column: they must still be
- * drawn, or a dark line shows where the strips meet. */
+ * each 16 pixels wide and a quarter of the texture, 1:1. With MSAA no seam may show where
+ * they meet, and no fringe past the band's right and bottom edges (prims.c, tri()). */
 static void strips(void) {
     psp_draw_state st = textured(TEX_FLOOR, 64);
     st.zaddr = 0;

@@ -2047,7 +2047,6 @@ static void gpu_draw(int prim, const psp_vertex *v, int count, const psp_draw_st
         right = v[i].behind ? x1 : SDL_max(right, SDL_min(x, x1));
     }
     const int stride = (int)g_t[g_cur].stride, wrap = right >= stride;
-    const int sc_x1 = x1, sc_y1 = y1;   /* the state's scissor, for the GPU's below */
     /* At most DRAW_ROWS: snapshot's buffer and check()'s are that tall. */
     reach(&g_t[g_cur], SDL_min(bottom + 1 + (wrap ? right / stride : 0), DRAW_ROWS));
     /* Nothing is drawn below or right of it: the box a copy-back writes stays within the rows
@@ -2139,13 +2138,8 @@ static void gpu_draw(int prim, const psp_vertex *v, int count, const psp_draw_st
     }
     SDL_GPUBuffer *tex = te ? te->buf : NULL;
 
-    /* With MSAA a triangle, moved a sixteenth (prims.c), covers samples in the column and row
-     * past its last pixel centre: the GPU's scissor reaches one further, within the state's,
-     * or where two meet the samples between them are drawn by neither (a seam). */
-    const int gx1 = ms && !lines ? SDL_min(x1 + 1, sc_x1) : x1;
-    const int gy1 = ms && !lines ? SDL_min(SDL_min(y1 + 1, sc_y1), g_t[g_cur].rows - 1) : y1;
     draw_rec d = { .t = g_cur, .z = z, .tex = tex,
-                   .sc = { x0 * g_scale, y0 * g_scale, (gx1 - x0 + 1) * g_scale, (gy1 - y0 + 1) * g_scale },
+                   .sc = { x0 * g_scale, y0 * g_scale, (x1 - x0 + 1) * g_scale, (y1 - y0 + 1) * g_scale },
                    .bc = { 1, 1, 1, 1 }, .rows = t->rows };
     uint32_t fl = 0, key;
     const int blend = st->blend && !st->clear;
@@ -3148,6 +3142,7 @@ static int bpr_init(int width, int height) {
     g_blend_rounds = blend_rounds();
     if (!g_blend_rounds) SDL_Log("bpr: the GPU's blending rounds unlike the software's: those blends read the target");
     bpr_prims_cover = g_scale == 1 && g_samples == SDL_GPU_SAMPLECOUNT_1;  /* the shader's exact path (u6.w bit 3) */
+    bpr_prims_msaa = g_samples != SDL_GPU_SAMPLECOUNT_1;
     bpr_pack_close();
     for (int i = 0; i < g_npack_dirs; i++) {    /* the first, the first looked in */
         const char *dir = g_pack_dirs[i];

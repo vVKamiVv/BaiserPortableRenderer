@@ -54,6 +54,9 @@ typedef struct {
  * (drawing at 1x without MSAA), so BPR_EX_COVER may be used. */
 extern int bpr_prims_cover;
 
+/* Set by the backend with MSAA: triangles stay where the GE puts them (see tri() in prims.c). */
+extern int bpr_prims_msaa;
+
 /* Appends the triangles of one primitive to `out` (room for
  * BPR_TRIS_MAX(count)) and returns how many vertices it wrote, a multiple of
  * three. Points and lines are bpr_line's: *skipped counts them. */
