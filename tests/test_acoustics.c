@@ -66,7 +66,258 @@ static float tail(float decay, float open) {
     return (float)e;
 }
 
+/* ---- the world kept across frames (bpr_world) ---- */
+
+static float *g_w;          /* world triangles, 9 floats each */
+static int g_wn, g_wcap;
+
+static void wtri(float ax, float ay, float az, float bx, float by, float bz, float cx, float cy, float cz) {
+    if (g_wn >= g_wcap) {
+        g_wcap = g_wcap ? 2 * g_wcap : 1024;
+        g_w = realloc(g_w, sizeof *g_w * 9 * (size_t)g_wcap);
+    }
+    const float p[9] = { ax, ay, az, bx, by, bz, cx, cy, cz };
+    memcpy(&g_w[9 * g_wn++], p, sizeof p);
+}
+
+/* An axis-aligned quad in the plane axis = at, from (a0, b0) to (a1, b1) in the next two axes
+ * round, cut into n x n cells, two triangles each. */
+static void wquad(int axis, float at, float a0, float b0, float a1, float b1, int n) {
+    for (int i = 0; i < n; i++)
+        for (int j = 0; j < n; j++) {
+            const float u0 = a0 + (a1 - a0) * i / n, u1 = a0 + (a1 - a0) * (i + 1) / n;
+            const float v0 = b0 + (b1 - b0) * j / n, v1 = b0 + (b1 - b0) * (j + 1) / n;
+            const float uv[4][2] = { { u0, v0 }, { u1, v0 }, { u1, v1 }, { u0, v1 } };
+            float q[4][3];
+            for (int k = 0; k < 4; k++) {
+                q[k][axis] = at;
+                q[k][(axis + 1) % 3] = uv[k][0];
+                q[k][(axis + 2) % 3] = uv[k][1];
+            }
+            wtri(q[0][0], q[0][1], q[0][2], q[1][0], q[1][1], q[1][2], q[2][0], q[2][1], q[2][2]);
+            wtri(q[0][0], q[0][1], q[0][2], q[2][0], q[2][1], q[2][2], q[3][0], q[3][1], q[3][2]);
+        }
+}
+
+/* A camera at e looking down -z, 90 degrees, unit scale: the GE's view and projection. */
+static void look(const float e[3], float view[12], float proj[16]) {
+    const float v[12] = { 1, 0, 0, 0, 1, 0, 0, 0, 1, -e[0], -e[1], -e[2] };
+    const float p[16] = { 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, -1, 0, 0, 0, 0 };   /* w = -z */
+    memcpy(view, v, sizeof v);
+    memcpy(proj, p, sizeof p);
+}
+
+/* The room at e for the triangles in g_w, through a fresh cache. */
+static bpr_room world_room(const float e[3], int *ok) {
+    bpr_world *w = bpr_world_new(1 << 17);
+    float view[12], proj[16];
+    look(e, view, proj);
+    bpr_world_update(w, g_w, NULL, g_wn, view, proj, NULL, 1);
+    bpr_room r = { -1, -1, -1 };
+    *ok = bpr_world_room(w, &r);
+    bpr_world_free(w);
+    return r;
+}
+
+static void world_tests(void) {
+    const float eye[3] = { 0, 1.7f, 0 };
+    int ok;
+    bpr_room r;
+
+    /* a closed room, 10 x 4 x 10 m: no ray gets out */
+    g_wn = 0;
+    wquad(1, 0, -5, -5, 5, 5, 8);           /* floor (y = 0; the quad spans z, x) */
+    wquad(1, 4, -5, -5, 5, 5, 8);           /* ceiling */
+    wquad(0, -5, 0, -5, 4, 5, 8);           /* walls (x = +-5 spanning y, z; z = +-5 spanning x, y) */
+    wquad(0, 5, 0, -5, 4, 5, 8);
+    wquad(2, -5, -5, 0, 5, 4, 8);
+    wquad(2, 5, -5, 0, 5, 4, 8);
+    r = world_room(eye, &ok);
+    CHECK(ok && r.open == 0 && r.size > 2 && r.size < 6 && r.decay > 0.3f, "closed room: ok %d open %.2f size %.2f decay %.2f",
+          ok, r.open, r.size, r.decay);
+    const float closed_decay = r.decay;
+
+    /* the same walls with no ceiling: open overhead */
+    g_wn = 0;
+    wquad(1, 0, -5, -5, 5, 5, 8);
+    wquad(0, -5, 0, -5, 4, 5, 8);
+    wquad(0, 5, 0, -5, 4, 5, 8);
+    wquad(2, -5, -5, 0, 5, 4, 8);
+    wquad(2, 5, -5, 0, 5, 4, 8);
+    r = world_room(eye, &ok);
+    CHECK(ok && r.open > 0.3f && r.open < 0.9f && r.decay < closed_decay, "roofless: open %.2f decay %.2f", r.open, r.decay);
+
+    /* open ground: the floor encloses nothing */
+    g_wn = 0;
+    wquad(1, 0, -60, -60, 60, 60, 24);
+    r = world_room(eye, &ok);
+    CHECK(ok && r.open == 1 && r.decay == 0, "open ground: open %.2f decay %.2f", r.open, r.decay);
+    {   /* the same ground seen by a camera pitched down 50 degrees that the game puts in the world
+         * matrix: its space's +y is not up. Given the world's up it is open; taken as +y, not. */
+        const float c = cosf(0.87f), sn = sinf(0.87f), up[3] = { 0, c, -sn };
+        float *t = malloc(sizeof *t * 9 * (size_t)g_wn);
+        for (int i = 0; i < 3 * g_wn; i++) {    /* about x by 50 degrees, round the eye */
+            const float y = g_w[3 * i + 1] - eye[1], z = g_w[3 * i + 2];
+            t[3 * i] = g_w[3 * i];
+            t[3 * i + 1] = c * y + sn * z;
+            t[3 * i + 2] = -sn * y + c * z;
+        }
+        const float id[12] = { 1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0 }, pj[16] = { 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, -1, 0, 0, 0, 0 };
+        bpr_world *w = bpr_world_new(1 << 14);
+        bpr_world_update(w, t, NULL, g_wn, id, pj, up, 1);
+        ok = bpr_world_room(w, &r);
+        CHECK(ok && r.open == 1, "pitched camera, up given: open %.2f", r.open);
+        bpr_world_clear(w);
+        bpr_world_update(w, t, NULL, g_wn, id, pj, NULL, 1);
+        ok = bpr_world_room(w, &r);
+        CHECK(ok && r.open < 1, "pitched camera, up taken as +y: open %.2f", r.open);
+        bpr_world_free(w);
+        free(t);
+    }
+
+    /* a street: ground and two long walls 8 m apart */
+    g_wn = 0;
+    wquad(1, 0, -60, -60, 60, 60, 24);
+    wquad(0, -4, 0, -60, 10, 60, 16);
+    wquad(0, 4, 0, -60, 10, 60, 16);
+    r = world_room(eye, &ok);
+    CHECK(ok && r.open > 0.2f && r.open < 0.8f, "street: open %.2f", r.open);
+
+    /* walls 150 m away read open: past 100 m nothing encloses */
+    g_wn = 0;
+    wquad(1, 0, -100, -100, 100, 100, 8);
+    wquad(0, -150, 0, -150, 300, 150, 4);
+    wquad(0, 150, 0, -150, 300, 150, 4);
+    r = world_room(eye, &ok);
+    CHECK(ok && r.open == 1, "far walls: open %.2f", r.open);
+
+    /* too little kept: no answer */
+    g_wn = 0;
+    wquad(1, 4, -5, -5, 5, 5, 2);
+    r = world_room(eye, &ok);
+    CHECK(!ok, "8 triangles gave an answer");
+
+    /* the cache: kept once, out of view kept, in view and not drawn let go, a new place, cap */
+    {
+        float view[12], proj[16];
+        look(eye, view, proj);
+        bpr_world *w = bpr_world_new(4096);
+        g_wn = 0;
+        wquad(2, -6, -3, 0, 3, 3, 4);       /* 32 in front (z = -6) */
+        const int front = g_wn;
+        wquad(2, 6, -3, 0, 3, 3, 4);        /* 32 behind */
+        bpr_world_update(w, g_w, NULL, g_wn, view, proj, NULL, 1);
+        bpr_world_update(w, g_w, NULL, g_wn, view, proj, NULL, 1);
+        CHECK(bpr_world_count(w) == 2 * front, "drawn twice: %d kept, not %d", bpr_world_count(w), 2 * front);
+        bpr_world_update(w, NULL, NULL, 0, view, proj, NULL, 1);
+        CHECK(bpr_world_count(w) == g_wn - front, "nothing drawn: %d kept, not the %d out of view", bpr_world_count(w),
+              g_wn - front);
+        float nan9[9];
+        for (int i = 0; i < 9; i++) nan9[i] = NAN;
+        bpr_world_update(w, nan9, NULL, 1, view, proj, NULL, 1);
+        CHECK(bpr_world_count(w) == g_wn - front, "a NaN triangle kept: %d", bpr_world_count(w));
+        g_wn = 0;
+        wquad(2, 6, -3, 4, 3, 7, 8);        /* 128 new ones, behind: a new place */
+        CHECK(bpr_world_update(w, g_w, NULL, g_wn, view, proj, NULL, 1) == 1 && bpr_world_count(w) == g_wn,
+              "new place: %d kept, not %d", bpr_world_count(w), g_wn);
+        bpr_world_free(w);
+
+        w = bpr_world_new(64);
+        g_wn = 0;
+        wquad(2, 6, -3, 0, 3, 3, 4);        /* 32 (drawn twice: they stay), then 40 others, behind: 8 of the first go */
+        bpr_world_update(w, g_w, NULL, g_wn, view, proj, NULL, 1);
+        bpr_world_update(w, g_w, NULL, g_wn, view, proj, NULL, 1);
+        g_wn = 0;
+        wquad(2, 6, -3, 4, 3, 7, 4);
+        for (int i = 0; i < 8; i++) wtri(0, 0, 9.0f + i, 1, 0, 9.0f + i, 0, 1, 9.0f + i);
+        bpr_world_update(w, g_w, NULL, g_wn, view, proj, NULL, 1);
+        CHECK(bpr_world_count(w) == 64, "cap 64: %d kept", bpr_world_count(w));
+        bpr_world_update(w, g_w, NULL, g_wn, view, proj, NULL, 1);         /* the 40 again: all still kept */
+        CHECK(bpr_world_count(w) == 64, "cap 64, drawn again: %d kept", bpr_world_count(w));
+        g_wn = 0;                           /* something drawn once and not again goes, out of view or not */
+        wtri(0, 0, 20, 1, 0, 20, 0, 1, 20);
+        bpr_world_update(w, g_w, NULL, g_wn, view, proj, NULL, 1);
+        const int with = bpr_world_count(w);
+        bpr_world_update(w, NULL, NULL, 0, view, proj, NULL, 1);
+        bpr_world_update(w, NULL, NULL, 0, view, proj, NULL, 1);
+        CHECK(bpr_world_count(w) == with - 1, "drawn once: %d kept, not %d", bpr_world_count(w), with - 1);
+        bpr_world_free(w);
+        CHECK(!bpr_world_new(8) && !bpr_world_new(-1), "a tiny cache made");
+        bpr_world_free(NULL);
+    }
+
+    /* the camera in the world matrix (view identity): a closed room drawn from the eye, then
+     * from 1.5 m on and turned 40 degrees, only what lies ahead. The camera's move is found and
+     * the room stays whole and closed; a frame of other models is a new place. */
+    {
+        g_wn = 0;
+        wquad(1, 0, -5, -5, 5, 5, 8);
+        wquad(1, 4, -5, -5, 5, 5, 8);
+        wquad(2, -5, -5, 0, 5, 4, 8);
+        wquad(2, 5, -5, 0, 5, 4, 8);
+        wquad(0, -5, 0, -5, 4, 5, 8);
+        wquad(0, 5, 0, -5, 4, 5, 8);
+        const int all = g_wn;
+        float *fr = malloc(sizeof *fr * 9 * (size_t)all), *lo = malloc(sizeof *lo * 9 * (size_t)all);
+        const float id[12] = { 1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0 }, proj[16] = { 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, -1, 0, 0, 0, 0 };
+        bpr_world *w = bpr_world_new(1 << 14);
+        for (int pass = 0; pass < 3; pass++) {
+            const float a = pass ? 0.7f : 0, e[3] = { pass ? 1.5f : 0, 1.7f, pass ? 1.0f : 0 }, c = cosf(a), sn = sinf(a);
+            int n = 0;
+            for (int t = 0; t < all; t++) {
+                float q[9], cz = 0;
+                for (int v = 0; v < 3; v++) {   /* into the camera's space: turned by -a about y */
+                    const float *p = &g_w[9 * t + 3 * v], d[3] = { p[0] - e[0], p[1] - e[1], p[2] - e[2] };
+                    q[3 * v] = c * d[0] - sn * d[2];
+                    q[3 * v + 1] = d[1];
+                    q[3 * v + 2] = sn * d[0] + c * d[2];
+                    cz += q[3 * v + 2];
+                }
+                if (pass && cz > 0) continue;   /* behind the camera: not drawn */
+                memcpy(&fr[9 * n], q, sizeof q);
+                memcpy(&lo[9 * n], &g_w[9 * t], sizeof q);
+                if (pass == 2) lo[9 * n] += 100;    /* other models */
+                n++;
+            }
+            const int cut = bpr_world_update(w, fr, lo, n, id, proj, NULL, 1);
+            ok = bpr_world_room(w, &r);
+            if (pass == 1)
+                CHECK(!cut && n < all && bpr_world_count(w) > all * 95 / 100 && bpr_world_count(w) <= all && ok && r.open < 0.05f,
+                      "camera in the world: cut %d, %d of %d drawn, %d kept, open %.2f", cut, n, all, bpr_world_count(w), r.open);
+            if (pass == 2) CHECK(cut, "camera in the world: other models not a new place");
+        }
+        bpr_world_free(w);
+        free(fr);
+        free(lo);
+    }
+
+    /* speed: 60,000 triangles round the camera */
+    {
+        g_wn = 0;
+        srand(7);
+        wquad(1, 0, -50, -50, 50, 50, 64);  /* 8192 */
+        while (g_wn < 60000) {
+            const float x = (float)(rand() % 2000) / 10 - 100, z = (float)(rand() % 2000) / 10 - 100, y = (float)(rand() % 100) / 10;
+            wtri(x, y, z, x + 1, y, z, x, y + 1, z + 0.5f);
+        }
+        float view[12], proj[16];
+        look(eye, view, proj);
+        bpr_world *w = bpr_world_new(1 << 17);
+        bpr_world_update(w, g_w, NULL, g_wn, view, proj, NULL, 1);
+        const clock_t c0 = clock();
+        for (int i = 0; i < 10; i++) bpr_world_update(w, g_w, g_w, g_wn, view, proj, NULL, 1);   /* matched as well */
+        const clock_t c1 = clock();
+        for (int i = 0; i < 10; i++) bpr_world_room(w, &r);
+        const double up = (double)(c1 - c0) * 1000.0 / CLOCKS_PER_SEC / 10, ray = (double)(clock() - c1) * 1000.0 / CLOCKS_PER_SEC / 10;
+        printf("world: %d triangles kept and drawn again %.2f ms, 128 rays %.2f ms\n", g_wn, up, ray);
+        CHECK(up + ray < 50, "world: %.1f ms a frame", up + ray);
+        bpr_world_free(w);
+    }
+    free(g_w);
+}
+
 int main(void) {
+    world_tests();
     g_v = malloc(sizeof *g_v * 3 * 20000);
 
     /* Nothing: all open, no reverb. */

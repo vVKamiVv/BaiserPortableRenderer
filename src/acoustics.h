@@ -24,6 +24,45 @@ typedef struct {
  * unless floor fills all but an eighth of it (looking down: then floor counts as before). */
 bpr_room bpr_room_estimate(const bpr_acv *v, int n, int width, int height, const float up[3]);
 
+/* The world as the game has drawn it, kept across frames, and rays cast through it from the
+ * camera in every direction: the room heard where the camera is, sky overhead and walls behind it
+ * included, which a sample of the view alone can't see. Triangles are in world space, in metres;
+ * the world's up is +y, as the PSP's games build theirs. */
+typedef struct bpr_world bpr_world;
+
+/* A cache of at most cap triangles (NULL if out of memory); bpr_world_free(NULL) does nothing. */
+bpr_world *bpr_world_new(int cap);
+void bpr_world_free(bpr_world *w);
+void bpr_world_clear(bpr_world *w);
+int bpr_world_count(const bpr_world *w);
+
+/* A frame's opaque triangles (tri: 9 floats each, world space in metres; NaN, infinite or huge
+ * ones left out), drawn through view and proj (the GE's order, column by column, in the game's
+ * units; s metres to a unit). A triangle drawn again is kept once. One kept but not drawn this
+ * frame while it lies in view is gone (moved, or taken away) and is let go; one out of view
+ * stays. A frame that draws at least 64 triangles of which under a tenth are kept already is a
+ * new place (a cut, a load): what was kept is let go. Past cap, those drawn longest ago go.
+ * Returns 1 if the frame was a new place.
+ * local (or NULL): the same triangles in model space (9 floats each, before the world matrix).
+ * A game that puts the camera in the world matrix (its view identity) draws a still room at new
+ * world places as the camera moves: the triangles drawn once in both this frame and the last,
+ * matched by their model space positions, give the camera's move (the rigid move most of them
+ * agree on), and the frame is taken back by it. No such move after a frame that had one: a new
+ * place. A model drawn again within a quarter metre of where it was kept is the one kept; one
+ * drawn in a single update and not the next (it moves on its own) is let go.
+ * up (or NULL: +y): the world's up in the frame's space (where a draw's world matrix takes a
+ * model's +y, as the PSP's games build their models); surfaces facing it are floor, which
+ * encloses nothing. */
+int bpr_world_update(bpr_world *w, const float *tri, const float *local, int n, const float view[12], const float proj[16],
+                     const float up[3], float s);
+
+/* The room at the camera of the last update: 128 rays in every direction, through the kept
+ * triangles out to 100 m. A ray that meets a surface facing up (within 45 degrees) has met the
+ * floor, which encloses nothing, and is left out; of the rest, one that meets nothing is open, and
+ * the others' mean distance is the size. Returns 0, leaving *r, while fewer than 32 triangles are
+ * kept or the camera is unknown. */
+int bpr_world_room(bpr_world *w, bpr_room *r);
+
 /* A reverb in the manner of Freeverb (Jezar at Dreampoint, public domain): eight combs and four
  * all-passes a channel, the combs' feedback set for the room's decay. */
 typedef struct {

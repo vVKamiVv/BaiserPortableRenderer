@@ -265,15 +265,28 @@ static vec3 to_view(vec3 p) {
     return v3(dot(d, g_right), dot(d, g_up), dot(d, g_fwd));
 }
 
-/* A transformed vertex at world position p, as the GE hands one over. World and view are
- * identity in g_xf and pos is view space, so a redraw through g_xf gets the same place. */
+/* The camera as the GE's view matrix (column by column, translation last): view space is
+ * (right, up, forward) from the eye. The world matrix stays identity. */
+static void set_view(void) {
+    const vec3 b[3] = { g_right, g_up, g_fwd };
+    for (int e = 0; e < 3; e++) {
+        g_xf.view[e] = b[e].x;
+        g_xf.view[3 + e] = b[e].y;
+        g_xf.view[6 + e] = b[e].z;
+        g_xf.view[9 + e] = -dot(g_eye, b[e]);
+    }
+}
+
+/* A transformed vertex at world position p, as the GE hands one over: pos is p, and g_xf's
+ * view takes it to view space, so a redraw through g_xf (and the reverb's world) gets the same
+ * place. */
 static psp_vertex xv(vec3 p, float u, float v, uint32_t c) {
     const vec3 q = to_view(p);
     psp_vertex o;
     memset(&o, 0, sizeof o);
-    o.pos[0] = q.x;
-    o.pos[1] = q.y;
-    o.pos[2] = q.z;
+    o.pos[0] = p.x;
+    o.pos[1] = p.y;
+    o.pos[2] = p.z;
     o.clip[0] = FX * q.x;
     o.clip[1] = FX * 240.0f / 136.0f * q.y;
     o.clip[2] = 0.2f * q.z + 0.9f;
@@ -332,7 +345,11 @@ static uint32_t shade(float r, float g, float b, float a) { return rgba(r * 255,
 
 /* Triangles nearer than NEAR are left out: the scene keeps them off screen. */
 static void tri(const psp_draw_state *st, psp_vertex a, psp_vertex b, psp_vertex c) {
-    if (a.w < NEAR || b.w < NEAR || c.w < NEAR) return;
+    /* A corner too near or behind the eye: handed over all the same, marked behind, as the GE's
+     * are (nothing is drawn of it; the reverb's world still has it). */
+    a.behind |= a.w < NEAR;
+    b.behind |= b.w < NEAR;
+    c.behind |= c.w < NEAR;
     const psp_vertex v[3] = { a, b, c };
     psp_draw_state x = *st;     /* with their transform, as the GE's are: fog, and the reverb's room */
     x.xf = &g_xf;
@@ -432,6 +449,7 @@ static void draw_frame(int f, int frames) {
     g_fwd = norm(sub(v3(0, 1.6f, 0), g_eye));
     g_right = norm(cross(v3(0, 1, 0), g_fwd));
     g_up = cross(g_fwd, g_right);
+    set_view();
 
     bpr_backend.set_target(FB, 512, 3);
     psp_draw_state cl = base();                 /* clear colour, stencil and depth (0: far) */

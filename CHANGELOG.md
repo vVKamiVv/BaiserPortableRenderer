@@ -3,6 +3,20 @@
 BaiserPortableRenderer follows [semantic versioning](https://semver.org/) with `include/bpr/bpr.h`
 and `include/bpr/platform.h` as the contract. Before 1.0, a minor version may also change the API.
 
+## Unreleased
+
+### Geometry-aware reverb
+- The room comes from rays cast round the camera through the triangles kept across frames, not
+  only from what the view shows: walls behind the camera and a ceiling above it count once they
+  have been drawn, and open sky above reads as open. A game that puts the camera in the world
+  matrix (Monster Hunter Freedom Unite) has its camera's move found from the triangles drawn in
+  two frames in a row; things that move on their own are let go. Up comes from each draw's world
+  matrix, not the camera's, for these rays and the view's estimate, which stands in while the
+  store fills. Estimated every fourth frame. In MHFU's village the reverb's level is now under a
+  third of the house's (it had been nearly the same). `BPR_ROOM_LOG=1` logs how it was measured.
+- `bpr_demo` hands the GE's transform over as a game does: world positions, the camera in the
+  view matrix, and triangles reaching behind the eye handed over and marked, not dropped.
+
 ## 0.1.1 (2026-12-10)
 
 ### Fixed

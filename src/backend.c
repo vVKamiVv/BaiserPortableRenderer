@@ -262,8 +262,18 @@ static bpr_acv *g_acv;                  /* the frame's triangles, 3 vertices eac
 static uint32_t *g_actgt;               /* the target each was drawn into */
 static int g_nac;                       /* triangles kept */
 static uint32_t g_room_tgt[16];         /* the targets drawn into since the last present */
-static float g_room_up[16][3];          /* each one's world +y in view space, from its last draw that kept triangles */
-static int g_room_has_up[16];
+static float g_room_view[16][12];       /* each one's view and projection, from its last draw that kept triangles */
+static float g_room_proj[16][16];
+static int g_room_has_xf[16];
+static float g_room_upsum[16][3];       /* the world's up as each draw's world matrix has it, by triangles */
+#define ROOM_EVERY 4                    /* drawn frames to an estimate: the others keep nothing */
+#define WORLD_TRIS 65536                /* the world kept across frames (bpr_world) */
+static float *g_acw;                    /* the frame's triangles in world space, metres, 9 floats each */
+static float *g_acl;                    /* and in model space (as handed over), to match them across frames */
+static uint32_t *g_awtgt;               /* the target each was drawn into */
+static int g_naw;
+static bpr_world *g_world;
+static unsigned g_room_tick;            /* drawn frames shown: an estimate at each ROOM_EVERY-th */
 static int g_room_ntgt, g_room_ovf;     /* ovf: more targets than the set holds */
 static SDL_SpinLock g_room_lock;
 static bpr_room g_room = { 0, 1, 0 }, g_room_eased = { 0, 1, 0 };
@@ -296,8 +306,9 @@ void bpr_backend_room(float units_per_metre) {
 static int room_sync(void) {
     const int gen = SDL_GetAtomicInt(&g_room_gen);
     if (gen != g_room_seen) {
-        g_nac = g_room_ntgt = g_room_ovf = g_room_set = 0;
+        g_nac = g_naw = g_room_ntgt = g_room_ovf = g_room_set = 0;
         g_room_eased = (bpr_room){ 0, 1, 0 };
+        bpr_world_clear(g_world);
         g_room_seen = gen;
     }
     return gen;
@@ -329,15 +340,24 @@ static void room_keep(int prim, const psp_vertex *v, int count, const psp_draw_s
         if (g_room_ntgt < 16) {
             slot = g_room_ntgt++;
             g_room_tgt[slot] = tgt;
-            g_room_has_up[slot] = 0;
+            g_room_has_xf[slot] = 0;
+            g_room_upsum[slot][0] = g_room_upsum[slot][1] = g_room_upsum[slot][2] = 0;
         } else g_room_ovf = 1;
     }
     if (!st->xf || st->clear || !st->ztest || !st->zwrite) return;
     if (prim != PSP_PRIM_TRIANGLES && prim != PSP_PRIM_TRIANGLE_STRIP && prim != PSP_PRIM_TRIANGLE_FAN) return;
+    if (g_room_tick % ROOM_EVERY) return;  /* not a frame the room is estimated from */
     if (!g_acv) {
         g_acv = malloc(sizeof *g_acv * 3 * ROOM_TRIS);
         g_actgt = malloc(sizeof *g_actgt * ROOM_TRIS);
-        if (!g_acv || !g_actgt) { free(g_acv); free(g_actgt); g_acv = NULL; g_actgt = NULL; return; }
+        g_acw = malloc(sizeof *g_acw * 9 * ROOM_TRIS);
+        g_acl = malloc(sizeof *g_acl * 9 * ROOM_TRIS);
+        g_awtgt = malloc(sizeof *g_awtgt * ROOM_TRIS);
+        if (!g_acv || !g_actgt || !g_acw || !g_acl || !g_awtgt) {
+            free(g_acv), free(g_actgt), free(g_acw), free(g_acl), free(g_awtgt);
+            g_acv = NULL, g_actgt = NULL, g_acw = NULL, g_acl = NULL, g_awtgt = NULL;
+            return;
+        }
     }
     const int cull = st->cull ? (st->cull_ccw ? 1 : -1) : 0;   /* as prims.c's bpr_triangles */
     float m[12];
@@ -367,12 +387,33 @@ static void room_keep(int prim, const psp_vertex *v, int count, const psp_draw_s
         }
         g_actgt[g_nac++] = tgt;
     }
-    /* The world's up, taken as +y (as the PSP's games build their worlds): where the view matrix
-     * turns it, for this target, from a draw that kept triangles. The estimate treats surfaces
-     * facing it as floor. */
-    if (slot >= 0 && g_nac > kept0) {
-        for (int e = 0; e < 3; e++) g_room_up[slot][e] = st->xf->view[3 + e];
-        g_room_has_up[slot] = 1;
+    /* All of its triangles in world space, for the world kept across frames: behind the eye, off
+     * screen or facing away, they are still there to be heard. */
+    const int kept_w = g_naw;
+    const float *wm = st->xf->world;
+    for (int t = 0; t < n && g_naw < ROOM_TRIS; t++) {
+        const int k[3] = { prim == PSP_PRIM_TRIANGLES ? 3 * t : prim == PSP_PRIM_TRIANGLE_FAN ? 0 : t,
+                           prim == PSP_PRIM_TRIANGLES ? 3 * t + 1 : t + 1, prim == PSP_PRIM_TRIANGLES ? 3 * t + 2 : t + 2 };
+        float *o = &g_acw[9 * g_naw];
+        for (int j = 0; j < 3; j++) {
+            const float *q = v[k[j]].pos;
+            memcpy(&g_acl[9 * g_naw + 3 * j], q, sizeof *q * 3);
+            for (int e = 0; e < 3; e++) o[3 * j + e] = (wm[e] * q[0] + wm[3 + e] * q[1] + wm[6 + e] * q[2] + wm[9 + e]) * s;
+        }
+        g_awtgt[g_naw++] = tgt;
+    }
+    /* The world's up in this space: where the world matrix takes the model's +y (as the PSP's
+     * games build their models; a camera the game puts there turns it), weighted by the triangles
+     * drawn. Surfaces facing it are floor. */
+    const float yl = sqrtf(wm[3] * wm[3] + wm[4] * wm[4] + wm[5] * wm[5]);
+    if (slot >= 0 && g_naw > kept_w && yl > 0 && isfinite(yl))
+        for (int e = 0; e < 3; e++) g_room_upsum[slot][e] += wm[3 + e] / yl * (float)(g_naw - kept_w);
+    /* This target's view and projection, from a draw that kept triangles: the rays start at its
+     * eye. */
+    if (slot >= 0 && (g_nac > kept0 || g_naw > kept_w)) {
+        memcpy(g_room_view[slot], st->xf->view, sizeof g_room_view[slot]);
+        memcpy(g_room_proj[slot], st->xf->proj, sizeof g_room_proj[slot]);
+        g_room_has_xf[slot] = 1;
     }
 }
 
@@ -384,32 +425,63 @@ static void room_frame(uint32_t addr) {
     if (room_upm() <= 0) return;
     const uint32_t shown = vram_addr(addr);
     int drawn = g_room_ovf;             /* the set overflowed: it may have been */
-    float up[3];
-    int has_up = 0;
+    int xf = -1;
     for (int i = 0; i < g_room_ntgt; i++)
         if (g_room_tgt[i] == shown) {
             drawn = 1;
-            if (g_room_has_up[i]) {
-                for (int e = 0; e < 3; e++) up[e] = g_room_up[i][e];
-                has_up = 1;
-            }
+            if (g_room_has_xf[i]) xf = i;
         }
     if (!drawn) {
         /* shown again, or a picture copied rather than drawn: nothing new for it. A full buffer
          * nothing shown has used is let go, so the next frames are kept. */
-        if (g_nac >= ROOM_TRIS) g_nac = g_room_ntgt = 0;
+        if (g_nac >= ROOM_TRIS || g_naw >= ROOM_TRIS) g_nac = g_naw = g_room_ntgt = 0;
         return;
     }
     g_room_ntgt = g_room_ovf = 0;
-    int n = 0;
+    if (g_room_tick++ % ROOM_EVERY) {   /* nothing kept for this one */
+        g_nac = g_naw = 0;
+        return;
+    }
+    int n = 0, nw = 0;
     for (int t = 0; t < g_nac; t++)     /* those drawn into another target (a shadow map, say) out */
         if (g_actgt[t] == shown) {
             if (n != t) memmove(&g_acv[3 * n], &g_acv[3 * t], sizeof *g_acv * 3);
             n++;
         }
-    const bpr_room e = bpr_room_estimate(g_acv, n, 480, 272, has_up ? up : NULL);
-    g_nac = 0;
-    const float k = g_room_set ? 0.15f : 1.0f;
+    for (int t = 0; t < g_naw; t++)
+        if (g_awtgt[t] == shown) {
+            if (nw != t) {
+                memmove(&g_acw[9 * nw], &g_acw[9 * t], sizeof *g_acw * 9);
+                memmove(&g_acl[9 * nw], &g_acl[9 * t], sizeof *g_acl * 9);
+            }
+            nw++;
+        }
+    /* The world kept across frames, and rays from the camera in every direction through it; the
+     * view alone until enough is kept (or out of memory). */
+    bpr_room e = { 0, 1, 0 };
+    if (!g_world) g_world = bpr_world_new(WORLD_TRIS);
+    int ok = 0, cut = 0;
+    float up[3] = { 0, 1, 0 }, upv[3];  /* world space, and view space */
+    if (xf >= 0) {
+        const float *u = g_room_upsum[xf], l = sqrtf(u[0] * u[0] + u[1] * u[1] + u[2] * u[2]);
+        if (l > 0 && isfinite(l))
+            for (int j = 0; j < 3; j++) up[j] = u[j] / l;
+        const float *v = g_room_view[xf];
+        for (int j = 0; j < 3; j++) upv[j] = v[j] * up[0] + v[3 + j] * up[1] + v[6 + j] * up[2];
+    }
+    if (g_world && xf >= 0) {
+        cut = bpr_world_update(g_world, g_acw, g_acl, nw, g_room_view[xf], g_room_proj[xf], up, 1.0f / room_upm());
+        ok = bpr_world_room(g_world, &e);
+    }
+    if (!ok) e = bpr_room_estimate(g_acv, n, 480, 272, xf >= 0 ? upv : NULL);
+    static int log = -1;                /* BPR_ROOM_LOG=1: how it was measured, about once a second */
+    static unsigned logged;
+    if (log < 0) log = SDL_getenv("BPR_ROOM_LOG") != NULL;
+    if (log && (cut || logged++ % 16 == 0))
+        SDL_Log("bpr room: %s, %d triangles drawn, %d kept%s: %.1f m, %.0f%% open, decay %.2f s", ok ? "rays" : "view",
+                nw, bpr_world_count(g_world), cut ? " (a new place)" : "", e.size, e.open * 100, e.decay);
+    g_nac = g_naw = 0;
+    const float k = g_room_set ? 0.45f : 1.0f;     /* about 0.15 a frame */
     g_room_eased.size += (e.size - g_room_eased.size) * k;
     g_room_eased.open += (e.open - g_room_eased.open) * k;
     g_room_eased.decay += (e.decay - g_room_eased.decay) * k;
