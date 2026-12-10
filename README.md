@@ -469,6 +469,13 @@ The feature is complete for now, opt-in and not yet shipped in a game. What it l
 | 5. The rest of the GE: stencil, colour test, logic ops, write masks, skinning, block transfers, mip levels, texture projection, environment mapping | Done: each added to the software rasterizer first (its `docs/RENDERER.md`, "Later GE features"), then here. The colour test, environment mapping, texture projection, mip levels (slope mode too), the stencil, logic ops and write masks are drawn on the GPU; the rest through the software, a primitive at a time. Bezier and spline patches reach the backend as triangles, lines or points |
 | 6. More games: recomps beyond Persona | Under way (see [Tested with games](#tested-with-games)) |
 | 7. Geometry-aware reverb: rays from the camera against each frame's geometry give the room's size, openness and decay, for a reverb on the sound a game sends to it; opt-in, a module beside the renderer. Positional sound needs a game's own hooks and is not part of it | Complete for now, opt-in (`bpr_backend_room`, `bpr_reverb`, with psprecomp's `psp_sas_set_effect`); tried in local Monster Hunter Freedom Unite and God of War: Chains of Olympus builds, not yet shipped in a game (see [its limits](#geometry-aware-reverb)) |
+| 8. The reverb's room estimate on a worker thread, off the drawing thread (up to 11 ms every fourth frame in Monster Hunter Freedom Unite's village) | Planned |
+| 9. The last GE cases drawn through the software, one primitive at a time, drawn on the GPU | Planned |
+| 10. Widescreen, opt-in: a wider projection and viewport for 3D, with 2D kept at the PSP's aspect; the HUD needs a per-game setting | Planned |
+| 11. Post-processing, opt-in: sharpening, FXAA or SMAA where MSAA is off, CRT and LCD filters | Planned |
+| 12. Upscaled textures without a pack: an xBRZ-style filter applied as textures are loaded | Planned |
+| 13. VRAM's swizzled depth view (0x04200000 and 0x04600000), once a game is found that reads it | Planned |
+| 14. Android and iOS, through SDL3's GPU layer (Vulkan and Metal) | Planned |
 
 ## Building
 
