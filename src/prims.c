@@ -388,3 +388,51 @@ int bpr_line_smooth(const psp_vertex *a, const psp_vertex *b, const psp_draw_sta
     out[3] = e0; out[4] = e1; out[5] = s1;
     return 6;
 }
+
+/* a - s * p, for the map t = s * p + c, a whole number of texels (within a 64th)? */
+static int whole(float c) { return fabsf(c - rintf(c)) < 1.0f / 64; }
+
+/* One texel a pixel along each axis, mirrored or not, the offset whole: u = +-x + cu,
+ * v = +-y + cv, from the triangle a, b, c (positions in 1/16 pixel). Degenerate: no. */
+static int tri_one_to_one(const psp_vertex *a, const psp_vertex *b, const psp_vertex *c) {
+    const float x1 = (float)(b->x - a->x) / 16, y1 = (float)(b->y - a->y) / 16;
+    const float x2 = (float)(c->x - a->x) / 16, y2 = (float)(c->y - a->y) / 16;
+    const float det = x1 * y2 - x2 * y1;
+    if (det == 0) return 0;
+    const float u1 = b->u - a->u, u2 = c->u - a->u, v1 = b->v - a->v, v2 = c->v - a->v;
+    const float ux = (u1 * y2 - u2 * y1) / det, uy = (u2 * x1 - u1 * x2) / det;
+    const float vx = (v1 * y2 - v2 * y1) / det, vy = (v2 * x1 - v1 * x2) / det;
+    const float e = 1.0f / 256;
+    if (fabsf(fabsf(ux) - 1) > e || fabsf(uy) > e || fabsf(vx) > e || fabsf(fabsf(vy) - 1) > e) return 0;
+    const float su = ux > 0 ? 1.0f : -1.0f, sv = vy > 0 ? 1.0f : -1.0f;
+    return whole(a->u - su * (float)a->x / 16) && whole(a->v - sv * (float)a->y / 16);
+}
+
+int bpr_one_to_one(int prim, const psp_vertex *v, int count) {
+    if (prim == PSP_PRIM_SPRITES) {
+        if (count < 2) return 0;
+        for (int i = 0; i + 1 < count; i += 2) {
+            const psp_vertex *a = &v[i], *b = &v[i + 1];
+            const float dx = (float)(b->x - a->x) / 16, dy = (float)(b->y - a->y) / 16;
+            const float du = b->u - a->u, dv = b->v - a->v;
+            if (dx == 0 || dy == 0 || fabsf(fabsf(du) - fabsf(dx)) > 1.0f / 256 || fabsf(fabsf(dv) - fabsf(dy)) > 1.0f / 256)
+                return 0;
+            if (!whole(a->u - (du * dx > 0 ? 1.0f : -1.0f) * (float)a->x / 16) ||
+                !whole(a->v - (dv * dy > 0 ? 1.0f : -1.0f) * (float)a->y / 16))
+                return 0;
+        }
+        return 1;
+    }
+    if (prim != PSP_PRIM_TRIANGLES && prim != PSP_PRIM_TRIANGLE_STRIP && prim != PSP_PRIM_TRIANGLE_FAN) return 0;
+    const int n = prim == PSP_PRIM_TRIANGLES ? count / 3 : count - 2;
+    int any = 0;
+    for (int t = 0; t < n; t++) {
+        const psp_vertex *a = &v[prim == PSP_PRIM_TRIANGLES ? 3 * t : prim == PSP_PRIM_TRIANGLE_FAN ? 0 : t];
+        const psp_vertex *b = &v[prim == PSP_PRIM_TRIANGLES ? 3 * t + 1 : t + 1], *c = &v[prim == PSP_PRIM_TRIANGLES ? 3 * t + 2 : t + 2];
+        const int64_t area = ((int64_t)b->x - a->x) * ((int64_t)c->y - a->y) - ((int64_t)b->y - a->y) * ((int64_t)c->x - a->x);
+        if (area == 0) continue;            /* draws nothing */
+        if (!tri_one_to_one(a, b, c)) return 0;
+        any = 1;
+    }
+    return any;
+}

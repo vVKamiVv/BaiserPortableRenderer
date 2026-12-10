@@ -2233,6 +2233,12 @@ static void gpu_draw(int prim, const psp_vertex *v, int count, const psp_draw_st
             if (st->tex_clamp_v) fl |= F_CLAMPV;
             if (te->filter) fl |= te->filter == 1 ? F_NEAREST : F_LINEAR;
             if (g_scale > 1 && !te->nlev && video_texture(st->tex_addr)) fl |= F_VIDEO;   /* drawn larger: bicubic */
+            /* Drawn larger, a 2D draw that maps the game's texture one texel to one PSP pixel takes
+             * the nearest texel: the GE's bilinear filter has nothing to blend there, and between
+             * the PSP's pixels it would reach past a sprite's edge into the texels beside it (a
+             * font's next glyph, the far side of a tile), a line at every edge. */
+            else if (g_scale > 1 && !st->xf && !te->filter && te->buf == te->own && bpr_one_to_one(prim, v, count))
+                fl |= F_NEAREST;
         }
         if (tex && te->buf == te->own && te->nlev) fl |= F_MIPS;   /* the game's levels */
         if (st->atest) fl |= F_ATEST;
