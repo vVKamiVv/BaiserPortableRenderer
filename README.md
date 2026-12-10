@@ -388,33 +388,44 @@ when the camera hook moved it) half a frame later.
 
 ### Geometry-aware reverb
 
-`bpr_backend_room(units_per_metre)` (opt-in, from any thread) keeps each frame's opaque 3D
-triangles: transformed, depth tested and written, not culled, drawn into the picture then
-shown. At each present after new draws it samples them at 16 x 9 points through the screen, as
-rays from the camera would meet them (each point's nearest triangle, its distance interpolated
-as the GPU interpolates, perspective correct). A point whose triangle faces up (the world's +y,
-from the game's view matrix) is floor, which encloses nothing: the room is the rest of the view,
-so open ground under the sky is open and a street between walls part open, unless floor fills all
-but an eighth of the view (a camera looking down), when it counts. The mean distance gives the
-room's size; the points that meet nothing within 100 m how open it is; the two give a decay time
-(Eyring's formula, one absorption for every surface). The estimate eases over a few frames.
+`bpr_backend_room(units_per_metre)` (opt-in, from any thread) keeps the opaque 3D triangles
+(transformed, depth tested and written) drawn into the picture then shown, every fourth frame, in
+world space, and keeps them across frames: a triangle drawn again is kept once, one that should
+be in view but isn't drawn is let go (it moved or was taken away), one drawn once and not again
+(a character, an effect) is let go, and one out of view stays, so the walls behind the camera
+and the ceiling above it are still there. 128 rays from the camera in every direction go through
+them (a grid, up to 100 m): a ray that meets nothing counts as open, a ray that meets floor (a
+surface facing up within 45 degrees) is left out, as floor encloses nothing, and the rest give the
+room's size by their mean distance. Openness and size give a decay time (Eyring's formula, one
+absorption for every surface), and the estimate eases over a few frames.
+
+Up is where each draw's world matrix takes its model's +y (as the PSP's games build their
+models), weighted by triangles. A game that puts the camera in the world matrix (its view
+identity, as Monster Hunter Freedom Unite does) draws a still room at new places as the camera
+moves: the triangles drawn in two frames in a row, matched by their model space positions, give
+the camera's move (the rigid move most of them agree on), and the frame is taken back by it. No
+such move, or a frame of almost all new triangles, is a new place (a load, a cut), and what was
+kept is let go. Until 32 triangles are kept the older estimate stands in: 16 x 9 points through
+the screen, as rays from the camera would meet what the view shows.
 
 `bpr_reverb(send, mix, frames, rate)` runs the sound a host sends to it (on the PSP, the voices
 a game gives a reverb send) through a reverb in the manner of Freeverb, set by that room, and adds
 it to the mix: no decay or all open, nothing. `src/acoustics.c` holds the estimate and the
-reverb, tested without a GPU in `test_acoustics`. Only what the camera sees is sampled, and a
-triangle with a corner behind the eye is left out, not clipped; past 32768 triangles or 500,000
-point tests a frame, the rest are left out too, and the decay stops at 8 s. `bpr_demo --audio`
+reverb, tested without a GPU in `test_acoustics`. Past 32768 triangles a frame the rest are left
+out, at most 65536 are kept (those drawn longest ago go first), and the decay stops at 8 s. It runs on
+the drawing path: in MHFU a frame that estimates took about 3 ms in the house (5,000 triangles)
+and 7 ms, at most 11, in the village (20,000). `bpr_demo --audio`
 shows it: a ping every half second in the open, then in a hall that closes round the scene
 (below).
 
 With psprecomp, `psp_sas_set_effect(bpr_reverb)` feeds it the reverb sends a game gives its SAS
 voices, and the game's effect volume and on/off switches still apply to what comes back. Tried in
 a local Monster Hunter Freedom Unite build (100 of its units to the metre): in the player's house
-it gives a room of about 6 to 7.6 m, closed, a decay of 0.85 to 1.06 s, and a reverb about 10 dB
-under the game's dry SAS mix. In Pokke village, before floor was left out, it read 9 to 16 m and
-only 3 to 22% open, nearly as closed as the house: the ground had counted as a wall. It is not yet
-shipped in a game.
+it reads about 6.6 m and 16% open with a decay of 0.58 s; in Pokke village 20 to 40 m and about
+half open (the sky, and the gaps between buildings), with a quieter tail (the reverb's level
+falls with openness: under a third of the house's). With the camera fixed, the game never draws what
+is behind it, so from some places in the house the walls there are never known and it reads 20
+to 50% open. It is not yet shipped in a game.
 
 ## Roadmap
 
@@ -478,8 +489,9 @@ buffer after the frame (copied back), and an image drawn as four triangle strips
 a scale with MSAA, their seams should match the picture without it). The report at the end counts each. `--audio WAV` turns on
 the geometry-aware reverb: for the second half of the loop a hall closes round the scene, a ping
 every half second goes through the reverb, the sound is saved as 44.1 kHz stereo WAV, and the
-room and the reverb's tail in each half are printed (in the open about 11 m, two thirds open, a
-0.3 s decay; in the hall about 28 m, closed, 3.9 s, its tail some 200 times louder).
+room and the reverb's tail in each half are printed (in the open about 10 m, 97% open, a 0.1 s
+decay and no tail; in the hall about 14 m, closed, 2 s). The demo hands the GE's transform over as
+a game does (world positions, the camera in the view matrix).
 `--pipes FILE` keeps the pipeline list there (a second run makes them at start).
 `tools/demo_pack.py` makes the texture pack shown above from the demo's own textures at 8 times
 their size (its header gives the steps).
@@ -489,7 +501,7 @@ their size (its header gives the steps).
 | `backend` (`test_backend`) | Primitives to triangles and lines (no GPU) |
 | `texpack` (`test_texpack`) | Texture-pack hashes, keys, `textures.ini` and `textures.zip` lookups, levels, `[games]`, several packs at once, DDS and ZIM images |
 | `frames` (`test_frames`) | Matrix blending, drawing a primitive again through other matrices, pairing primitives across frames |
-| `acoustics` (`test_acoustics`) | The geometry-aware reverb: distances against a plane's exact ones, a closed box, open ground, both windings, off-screen, overflowing, NaN and degenerate triangles, the worst case's cost; the reverb's tail, nothing with no decay or all open, bad rates and room values |
+| `acoustics` (`test_acoustics`) | The geometry-aware reverb: the rays through a closed room, one without a roof, open ground (also seen by a camera pitched down 50 degrees), a street and far walls; the kept triangles (drawn again, in and out of view, drawn once, NaN, a new place, past the cap), a camera the game puts in the world matrix that moves and turns, and 60,000 triangles' cost; the view's estimate: distances against a plane's exact ones, a closed box, open ground, both windings, off-screen, overflowing, NaN and degenerate triangles, the worst case's cost; the reverb's tail, nothing with no decay or all open, bad rates and room values |
 | `platform` (`test_platform`) | With SDL3: letterbox maths and stick mapping (it opens no window) |
 
 The generated shaders (`ge_dxil.h`, `ge_spirv.h` and the MSL source `ge_msl.h`) are checked in

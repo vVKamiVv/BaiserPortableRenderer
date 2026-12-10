@@ -198,8 +198,8 @@ the game's, and a frame the hook moved on by one game frame is compared with the
 
 `bpr_backend_room(units_per_metre)` turns it on: the game's units in a metre (1 if the game
 works in metres; a guess within a factor of two still gives a plausible room). From then on the
-backend keeps each frame's opaque 3D triangles and, at each present after new draws, estimates
-the room the camera sees. The host sends sound through it from its audio thread:
+backend keeps the opaque 3D triangles it draws across frames and, every fourth frame, casts rays
+from the camera through them in every direction to estimate the room round it. The host sends sound through it from its audio thread:
 
 ```c
 bpr_backend_room(1.0f);                       /* the game's units are metres */
@@ -220,12 +220,13 @@ psp_sas_set_effect(bpr_reverb);               /* psprecomp's SAS reverb sends, i
 `bpr_backend_room_now()` gives the estimate (`size` in metres, `open` 0 to 1, `decay` in
 seconds), from any thread.
 
-What it can't know: only what the camera sees is sampled, so a room behind the camera counts
-only once it comes into view; triangles with a corner behind the eye are left out, not clipped,
-so a big wall or ceiling quad reaching behind the camera can leave a gap; every surface absorbs
-the same. Floor is told by facing the world's +y, taken from the view matrix: a game whose world
-is up along another axis gets walls facing +y left out as floor (reading a little more open)
-and its real floor counted as before.
+What it can't know: what the game never draws. A room counts once its walls have been drawn
+(walls behind a camera that never turns stay unknown, and rays there read as open); every surface
+absorbs the same. Up is where the world matrix takes a model's +y: a game whose models are up
+along another axis gets walls facing +y left out as floor (reading a little more open) and its
+real floor counted as walls. `BPR_ROOM_LOG=1` logs, about once a second and at each new place,
+how the room was measured (`rays`, or `view` while the store fills), the triangles drawn and
+kept, and the estimate.
 
 ## Testing a new game
 
@@ -291,5 +292,6 @@ part, how many redraws started from the picture before, and the GPU buffers rene
 | `BPR_LOW_POWER=1` | Takes the low-power GPU where there are two, to test on another vendor's |
 | `BPR_GPU_DEBUG=1` | Turns on SDL's GPU validation (on macOS, Apple's Metal validation layer); off by default |
 | `BPR_PACK_MB` | The GPU memory budget for texture-pack images (default 512, 0 for no limit) |
+| `BPR_ROOM_LOG=1` | With the reverb on, logs how the room was measured, about once a second and at each new place |
 | `BPR_PACING=1` | On closing the window, prints the time between presents and the vblanks with no picture |
 | `SDL_GPU_DRIVER` | SDL's own: `direct3d12`, `vulkan` or `metal`, with no fallback |
