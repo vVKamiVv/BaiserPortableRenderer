@@ -28,6 +28,15 @@ static int faces_up(const bpr_acv *a, const bpr_acv *b, const bpr_acv *c, const 
     return d > 0 && d * d > 0.5f * nn * uu;                  /* cos > 0.707; NaN: not floor */
 }
 
+int bpr_room_at_eye(const float view[12], const float world[12], float s) {
+    float d = 0;
+    for (int e = 0; e < 3; e++) {
+        const float o = (view[e] * world[9] + view[3 + e] * world[10] + view[6 + e] * world[11] + view[9 + e]) * s;
+        d += o * o;
+    }
+    return d < 0.01f * 0.01f;
+}
+
 bpr_room bpr_room_estimate(const bpr_acv *v, int n, int width, int height, const float up[3]) {
     if (width <= 0 || height <= 0) return NONE;
     float best[GX * GY];

@@ -3,6 +3,14 @@
 BaiserPortableRenderer follows [semantic versioning](https://semver.org/) with `include/bpr/bpr.h`
 and `include/bpr/platform.h` as the contract. Before 1.0, a minor version may also change the API.
 
+## Unreleased
+
+### Fixed
+- Geometry-aware reverb: a sky drawn round the camera (a model with its origin at the eye) is left
+  out of the room, as it would close every ray. Found in a local God of War: Chains of Olympus test,
+  where the open fields read as a 5 m closed room; with the sky left out they read 26 to 41 m and
+  about 60 to 77% open, against 17 m in the throne room and 10 m in a hallway.
+
 ## 0.1.2 (2026-12-10)
 
 ### Fixed

@@ -517,6 +517,19 @@ int main(void) {
         free(s);
     }
 
+    {   /* a model at the eye is a sky that follows the camera; one a step away, or the camera put
+         * in the world matrix (view identity) with the model elsewhere, is not */
+        const float e[3] = { 3, 2, -7 };
+        float view[12], proj[16];
+        look(e, view, proj);
+        const float sky[12] = { 1, 0, 0, 0, 1, 0, 0, 0, 1, 3, 2, -7 }, wall[12] = { 1, 0, 0, 0, 1, 0, 0, 0, 1, 3, 2, -9 };
+        const float ident[12] = { 1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0 }, at0[12] = { 2, 0, 0, 0, 2, 0, 0, 0, 2, 0, 0, 0 };
+        CHECK(bpr_room_at_eye(view, sky, 1), "a model at the eye");
+        CHECK(!bpr_room_at_eye(view, wall, 1), "a model 2 m ahead");
+        CHECK(bpr_room_at_eye(ident, at0, 0.01f), "camera in the world matrix, a sky there (scaled)");
+        CHECK(!bpr_room_at_eye(ident, wall, 0.01f), "camera in the world matrix, a model 9 cm off");
+    }
+
     free(g_v);
     if (failures) printf("%d failures\n", failures);
     else printf("acoustics: all passed\n");

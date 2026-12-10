@@ -402,7 +402,10 @@ be in view but isn't drawn is let go (it moved or was taken away), one drawn onc
 and the ceiling above it are still there. 128 rays from the camera in every direction go through
 them (a grid, up to 100 m): a ray that meets nothing counts as open, a ray that meets floor (a
 surface facing up within 45 degrees) is left out, as floor encloses nothing, and the rest give the
-room's size by their mean distance. Openness and size give a decay time (Eyring's formula, one
+room's size by their mean distance. A model drawn with its origin at the eye (within a centimetre)
+is a sky that follows the camera, not a room, and is left out (`bpr_room_at_eye`): God of War:
+Chains of Olympus draws a dome a few metres round the camera with depth written, which would close
+every ray. Openness and size give a decay time (Eyring's formula, one
 absorption for every surface), and the estimate eases over a few frames.
 
 Up is where each draw's world matrix takes its model's +y (as the PSP's games build their
