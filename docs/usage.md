@@ -158,6 +158,7 @@ software rasterizer's VRAM is then compared with the GPU's.
 | `bpr_backend_textures(pack, dump)` | `pack`: a folder with `textures.ini` or hash-named images alone (or `textures.zip`, which needs `textures.ini`) in PPSSPP's format, or NULL; `dump`: a folder to save each decoded texture into under the name a pack would give it, or NULL. The README lists what a pack may hold |
 | `bpr_backend_texture_packs(dirs, n)` | Several packs at once in place of `bpr_backend_textures`' one, `dirs[0]` looked in first: the first pack with a replacement for a texture wins, each keying it with its own `textures.ini`. A missing folder is skipped. It keeps the dump folder; `bpr_backend_textures` replaces these packs, so call that first |
 | `bpr_backend_game(disc_id)` | The disc ID (`"ULUS10432"`), which picks a pack's per-game file |
+| `bpr_backend_pipeline_cache(path)` | A file for the game's list of pipelines (one per game, somewhere writable such as `SDL_GetPrefPath`'s folder): those made while drawing are added, and at the next start a thread makes them in the background, so the first use of an effect doesn't stall while its pipeline compiles. The backend's `shutdown` stops that thread; call it before exiting |
 | `bpr_backend_smooth(on)` | Frames in between the game's (below) |
 | `bpr_backend_camera(capture, move)` | The camera hook for frames in between (below) |
 | `bpr_backend_room(units_per_metre)` | The geometry-aware reverb (below), from any thread at any time; 0 turns it off |
@@ -259,7 +260,7 @@ every game, rather than worked around in the host.
 
 | Part | Means |
 |---|---|
-| targets, pipelines | Framebuffers drawn into, and GPU pipelines built |
+| targets, pipelines | Framebuffers drawn into, and GPU pipelines built: the time spent making them while the game drew (all, and the slowest), and how many of the pipeline list's were made at start, and in what time |
 | not drawn: N textures | Textured primitives whose texture couldn't be made, drawn without it |
 | N primitives drawn in software | Mip levels past 1024 texels, projected vertices with q <= 0, primitives past a target's stride: drawn by the software, one at a time |
 | runs read their target | Draws the fixed function can't do, in runs that read the target in the shader |

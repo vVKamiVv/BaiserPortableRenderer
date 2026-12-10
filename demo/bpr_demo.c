@@ -7,7 +7,7 @@
  * of light under a spinning crystal with a see-through shell, a ring of lit panels turning
  * around it, and glowing particles added on top. The camera circles it once in `frames`.
  *
- *   bpr_demo <out folder> [--frames N] [--scale N] [--msaa N] [--aniso N] [--full] [--paths] [--pack DIR] [--dump DIR] [--audio WAV]
+ *   bpr_demo <out folder> [--frames N] [--scale N] [--msaa N] [--aniso N] [--full] [--paths] [--pack DIR] [--dump DIR] [--audio WAV] [--pipes FILE]
  *   bpr_demo --textures <folder>
  *
  * Each frame is saved as gNNNN.ppm, as the GPU drew it (480 x 272 times the scale). Under
@@ -598,11 +598,11 @@ static void draw_frame(int f, int frames) {
 int main(int argc, char **argv) {
     if (argc >= 3 && strcmp(argv[1], "--textures") == 0) return write_textures(argv[2]);
     if (argc < 2 || argv[1][0] == '-') {
-        fprintf(stderr, "bpr_demo <out folder> [--frames N] [--scale N] [--msaa N] [--aniso N] [--full] [--paths] [--pack DIR] [--dump DIR] [--audio WAV]\n"
+        fprintf(stderr, "bpr_demo <out folder> [--frames N] [--scale N] [--msaa N] [--aniso N] [--full] [--paths] [--pack DIR] [--dump DIR] [--audio WAV] [--pipes FILE]\n"
                         "bpr_demo --textures <folder>\n");
         return 2;
     }
-    const char *out = argv[1], *pack = NULL, *dump = NULL, *wav = NULL;
+    const char *out = argv[1], *pack = NULL, *dump = NULL, *wav = NULL, *pipes = NULL;
     int frames = 150, scale = 1, msaa = 1, full = 0, aniso = 1;
     for (int i = 2; i < argc; i++) {
         const char *a = argv[i], *v = i + 1 < argc ? argv[i + 1] : NULL;
@@ -616,6 +616,7 @@ int main(int argc, char **argv) {
         else if (strcmp(a, "--pack") == 0) pack = v;
         else if (strcmp(a, "--dump") == 0) dump = v;
         else if (strcmp(a, "--audio") == 0) wav = v;
+        else if (strcmp(a, "--pipes") == 0) pipes = v;
         else { fprintf(stderr, "bpr_demo: unknown %s\n", a); return 2; }
         i++;
     }
@@ -660,6 +661,7 @@ int main(int argc, char **argv) {
     bpr_backend_options(scale, msaa, full);
     bpr_backend_anisotropy(aniso);
     if (pack || dump) bpr_backend_textures(pack, dump);
+    if (pipes) bpr_backend_pipeline_cache(pipes);
     g_audio = wav != NULL;
     if (g_audio && frames > 1000000) { fprintf(stderr, "bpr_demo: --audio takes up to 1000000 frames\n"); return 2; }
     if (g_audio) bpr_backend_room(1.0f);        /* the scene's units are metres */
@@ -714,6 +716,7 @@ int main(int argc, char **argv) {
             if (vram) write_ppm(path, vram, 480, 272, 512);
         }
     }
+    bpr_backend.shutdown();    /* waits for the pipeline list's thread */
     bpr_backend_report();
     if (g_audio) {
         write_wav(wav, snd, frames * BLOCK);

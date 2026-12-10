@@ -187,6 +187,20 @@ software chooses it, and in slope mode per pixel from the pixel's w, as the soft
 a triangle whose w varies. A projected texture (texture projection) is drawn on the GPU as well,
 its u and v divided by q per pixel (per corner on sprites).
 
+### Pipelines
+
+Each draw state the GPU needs (blending, depth test and write, write mask) is a pipeline, made
+the first time a draw wants it. The driver keeps compiled shaders on disk, but after a driver or
+renderer update that cache is empty and a new pipeline can take most of a second on Vulkan,
+which shows as a stall the first time an effect appears. `bpr_backend_pipeline_cache(path)`
+(opt-in, before init) keeps a list of the pipelines a game has made in a file; at the next start
+a thread makes the listed ones in the background, taking the lock draws use only to look in the
+table and to add one, so draws never wait for it; the backend's shutdown stops it. The list holds
+up to 128, each key checked before use, and a damaged file or one from another version is started
+afresh. The report gives the time spent making pipelines while drawing and at start: in the demo
+at 2x with 4x MSAA on Vulkan with the driver's cache empty, 2.5 s while drawing without the list
+and none with it.
+
 ### Blending, and drawing that reads the target
 
 Depth test and blending are fixed function. A source factor that needs no destination is applied
@@ -444,7 +458,7 @@ the same flag.
 ```
 cmake -S BaiserPortableRenderer -B build-demo -DBPR_BUILD_DEMO=ON
 cmake --build build-demo --config Release --target bpr_demo
-bpr_demo <folder> [--frames N] [--scale N] [--msaa N] [--aniso N] [--full] [--paths] [--pack DIR] [--dump DIR] [--audio WAV]
+bpr_demo <folder> [--frames N] [--scale N] [--msaa N] [--aniso N] [--full] [--paths] [--pack DIR] [--dump DIR] [--audio WAV] [--pipes FILE]
 ```
 
 The folder must exist. Each frame is saved as `gNNNN.ppm`; with `BPR_CHECK=1`, the software
@@ -458,6 +472,7 @@ the geometry-aware reverb: for the second half of the loop a hall closes round t
 every half second goes through the reverb, the sound is saved as 44.1 kHz stereo WAV, and the
 room and the reverb's tail in each half are printed (in the open about 18 m, a third open, a
 1 s decay; in the hall about 22 m, closed, 3 s, its tail 7 to 9 times louder).
+`--pipes FILE` keeps the pipeline list there (a second run makes them at start).
 `tools/demo_pack.py` makes the texture pack shown above from the demo's own textures at 8 times
 their size (its header gives the steps).
 

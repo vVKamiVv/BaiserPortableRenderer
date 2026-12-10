@@ -151,6 +151,14 @@ static zbuf g_z[MAX_ZBUFS];
 static int g_nz;
 static pipe g_pipes[MAX_PIPES];
 static int g_npipes;
+static uint64_t g_pipe_ns, g_pipe_worst;    /* making pipelines while drawing */
+static uint64_t g_warm_ns;                  /* making the ones listed, at start */
+static int g_nwarm, g_warmed;               /* listed; made by the start-up thread */
+#define MAX_WARM    (MAX_PIPES / 2)        /* the rest kept for what the game draws */
+static uint32_t g_warm[MAX_WARM];
+static char *g_pipe_path;                   /* bpr_backend_pipeline_cache */
+static int g_pipe_record;                   /* after init: new pipelines go on the list */
+#define PIPE_LIST_HEAD "bpr-pipelines 1"    /* the key's layout: a new one, a new number */
 static texent g_tex[MAX_TEX];
 static image *g_img;
 static int g_nimg;
@@ -1487,8 +1495,10 @@ static const texent *texture(const psp_draw_state *st, int max_v) {
 
 /* Key: blend on (bit 0), source factor (1-4), destination factor (5-8), op
  * (9-11), colour write mask (12-15), depth test (16), compare (17-20), depth
- * write (21). SDL's enums fit those widths. */
-static SDL_GPUGraphicsPipeline *make_pipeline(uint32_t key);
+ * write (21), the depth-copy shader (22). SDL's enums fit those widths. */
+static SDL_GPUGraphicsPipeline *make_pipeline(uint32_t key, int timed);
+static SDL_GPUGraphicsPipeline *create_pipeline(uint32_t key, uint64_t *dt);
+static void pipe_list_add(uint32_t key);
 
 /* Both threads draw: the game's, and the window's redrawn frames. */
 static SDL_GPUGraphicsPipeline *pipeline(uint32_t key) {
@@ -1496,13 +1506,26 @@ static SDL_GPUGraphicsPipeline *pipeline(uint32_t key) {
     SDL_GPUGraphicsPipeline *p = NULL;
     for (int i = 0; i < g_npipes && !p; i++)
         if (g_pipes[i].key == key) p = g_pipes[i].p;
-    if (!p) p = make_pipeline(key);
+    if (!p && (p = make_pipeline(key, 1)) && g_pipe_record) pipe_list_add(key);
     SDL_UnlockMutex(g_pipe_mu);
     return p;
 }
 
-static SDL_GPUGraphicsPipeline *make_pipeline(uint32_t key) {
+/* Under g_pipe_mu (or in init): made and put in the table; timed for the report unless init's own. */
+static SDL_GPUGraphicsPipeline *make_pipeline(uint32_t key, int timed) {
     if (g_npipes == MAX_PIPES) return NULL;
+    uint64_t dt;
+    SDL_GPUGraphicsPipeline *p = create_pipeline(key, &dt);
+    if (timed) {
+        g_pipe_ns += dt;
+        if (dt > g_pipe_worst) g_pipe_worst = dt;
+    }
+    if (p) g_pipes[g_npipes++] = (pipe){ key, p };
+    return p;
+}
+
+/* Made only: reads nothing that changes after init, so any thread may call it unlocked. */
+static SDL_GPUGraphicsPipeline *create_pipeline(uint32_t key, uint64_t *dt) {
     const SDL_GPUVertexBufferDescription vb = { .slot = 0, .pitch = sizeof(bpr_vert),
                                                 .input_rate = SDL_GPU_VERTEXINPUTRATE_VERTEX };
     const SDL_GPUVertexAttribute va[12] = {
@@ -1554,10 +1577,107 @@ static SDL_GPUGraphicsPipeline *make_pipeline(uint32_t key) {
         .target_info = { .color_target_descriptions = cts, .num_color_targets = g_samples != SDL_GPU_SAMPLECOUNT_1 ? 2 : 1,
                          .depth_stencil_format = g_zfmt, .has_depth_stencil_target = true },
     };
+    const uint64_t t0 = SDL_GetTicksNS();
     SDL_GPUGraphicsPipeline *p = SDL_CreateGPUGraphicsPipeline(g_dev, &pi);
-    if (!p) { SDL_Log("bpr: pipeline 0x%06X: %s", key, SDL_GetError()); return NULL; }
-    g_pipes[g_npipes++] = (pipe){ key, p };
+    *dt = SDL_GetTicksNS() - t0;
+    if (!p) SDL_Log("bpr: pipeline 0x%06X: %s", key, SDL_GetError());
     return p;
+}
+
+/* ---- the pipeline list (bpr_backend_pipeline_cache) ----------------------- */
+
+/* A key read back from the list: only values make_pipeline's fields can hold,
+ * so a damaged or foreign file can't hand the driver an enum it doesn't know. */
+static int pipe_key_ok(uint32_t k) {
+    /* 0 is SDL's INVALID: refused where the field is used (SDL's debug mode asserts on it) */
+    if (k & 1 && (!((k >> 1) & 15) || !((k >> 5) & 15) || !((k >> 9) & 7))) return 0;
+    if ((k >> 16) & 1 && !((k >> 17) & 15)) return 0;
+    return !(k >> 23) && ((k >> 1) & 15) <= SDL_GPU_BLENDFACTOR_SRC_ALPHA_SATURATE &&
+           ((k >> 5) & 15) <= SDL_GPU_BLENDFACTOR_SRC_ALPHA_SATURATE && ((k >> 9) & 7) <= SDL_GPU_BLENDOP_MAX &&
+           ((k >> 17) & 15) <= SDL_GPU_COMPAREOP_ALWAYS;
+}
+
+/* Under g_pipe_mu: a pipeline made while drawing, put on the list for the next start. */
+static void pipe_list_add(uint32_t key) {
+    static int added;
+    if (g_nwarm + added >= MAX_WARM) return;    /* full: the next load would leave the rest out */
+    for (int i = 0; i < g_nwarm; i++)
+        if (g_warm[i] == key) return;           /* listed, and drawn before the thread made it */
+    SDL_IOStream *f = SDL_IOFromFile(g_pipe_path, "ab");
+    if (!f) return;
+    if (SDL_IOprintf(f, "%06X\n", key) == 7) added++;
+    SDL_CloseIO(f);
+}
+
+/* The list read at init: its keys, checked and without repeats, and the file written
+ * again with them alone (a list from another layout, or none, starts afresh). */
+static int pipe_list_load(void) {
+    g_nwarm = 0;
+    size_t n = 0;
+    SDL_PathInfo pi;
+    /* 128 keys take under 1 KB: a bigger file isn't one of these lists */
+    char *t = SDL_GetPathInfo(g_pipe_path, &pi) && pi.type == SDL_PATHTYPE_FILE && pi.size <= 4096 ? SDL_LoadFile(g_pipe_path, &n) : NULL;
+    const size_t head = sizeof PIPE_LIST_HEAD - 1;
+    if (t && n >= head && !SDL_memcmp(t, PIPE_LIST_HEAD, head) && (n == head || t[head] == '\n' || t[head] == '\r')) {
+        for (char *line = t + head; line && *line && g_nwarm < MAX_WARM;) {
+            while (*line == '\n' || *line == '\r') line++;
+            if (!*line) break;
+            /* hex digits alone: strtoul would take spaces (newlines too), signs and 0x */
+            uint32_t k = 0;
+            int d = 0;
+            for (; d < 7 && SDL_isxdigit((unsigned char)line[d]); d++)
+                k = k << 4 | (uint32_t)(line[d] <= '9' ? line[d] - '0' : (line[d] | 32) - 'a' + 10);
+            const int whole = d >= 1 && d <= 6 && (line[d] == '\n' || line[d] == '\r' || !line[d]);
+            int seen = 0;
+            for (int i = 0; i < g_nwarm; i++) seen |= g_warm[i] == k;
+            if (whole && pipe_key_ok(k) && !seen) g_warm[g_nwarm++] = k;
+            line = SDL_strchr(line, '\n');
+        }
+    }
+    SDL_free(t);
+    SDL_IOStream *f = SDL_IOFromFile(g_pipe_path, "wb");
+    int ok = f && SDL_IOprintf(f, PIPE_LIST_HEAD "\n") == sizeof PIPE_LIST_HEAD;
+    for (int i = 0; ok && i < g_nwarm; i++) ok = SDL_IOprintf(f, "%06X\n", g_warm[i]) == 7;
+    if (f && !SDL_CloseIO(f)) ok = 0;
+    if (!ok) SDL_Log("bpr: pipeline list %s not written: %s", g_pipe_path, SDL_GetError());
+    return ok;      /* not written: nothing is added to it this run */
+}
+
+/* The start-up thread: the listed pipelines made one at a time, without the lock draws
+ * take (held only to look in the table and to put one in), so draws never wait on it;
+ * one the game made meanwhile is let go. bpr_shutdown stops it after the one it's on. */
+static SDL_Thread *g_pipe_th;
+static SDL_AtomicInt g_pipe_stop;
+static int SDLCALL pipe_warm(void *unused) {
+    (void)unused;
+    for (int i = 0; i < g_nwarm && !SDL_GetAtomicInt(&g_pipe_stop); i++) {
+        const uint32_t key = g_warm[i];
+        int have = 0;
+        SDL_LockMutex(g_pipe_mu);
+        for (int j = 0; j < g_npipes && !have; j++) have = g_pipes[j].key == key;
+        SDL_UnlockMutex(g_pipe_mu);
+        if (have) continue;
+        uint64_t dt;
+        SDL_GPUGraphicsPipeline *p = create_pipeline(key, &dt);
+        if (!p) continue;
+        SDL_LockMutex(g_pipe_mu);
+        g_warm_ns += dt;
+        for (int j = 0; j < g_npipes && !have; j++) have = g_pipes[j].key == key;
+        if (!have && g_npipes < MAX_PIPES) {
+            g_pipes[g_npipes++] = (pipe){ key, p };
+            g_warmed++;
+            p = NULL;
+        }
+        SDL_UnlockMutex(g_pipe_mu);
+        if (p) SDL_ReleaseGPUGraphicsPipeline(g_dev, p);
+    }
+    return 0;
+}
+
+void bpr_backend_pipeline_cache(const char *path) {
+    if (g_dev) return;
+    SDL_free(g_pipe_path);
+    g_pipe_path = path && *path ? SDL_strdup(path) : NULL;
 }
 
 /* A fixed blend colour as a factor: plain ONE and ZERO when it is white or
@@ -2797,7 +2917,7 @@ static int blend_rounds(void) {
         const uint32_t key = 1u | (uint32_t)(pass ? ge_factor(2, 1) : SDL_GPU_BLENDFACTOR_ONE) << 1 |
                              (uint32_t)(pass ? SDL_GPU_BLENDFACTOR_ONE : ge_factor(3, 0)) << 5 |
                              (uint32_t)SDL_GPU_BLENDOP_ADD << 9 | 7u << 12;
-        SDL_GPUGraphicsPipeline *pipe = make_pipeline(key);
+        SDL_GPUGraphicsPipeline *pipe = make_pipeline(key, 0);
         SDL_GPUCommandBuffer *cmd = pipe ? SDL_AcquireGPUCommandBuffer(g_dev) : NULL;
         if (!cmd) { ok = 0; break; }
         SDL_GPUCopyPass *cp = SDL_BeginGPUCopyPass(cmd);
@@ -3019,10 +3139,19 @@ static int bpr_init(int width, int height) {
             SDL_GetStringProperty(SDL_GetGPUDeviceProperties(g_dev), SDL_PROP_GPU_DEVICE_NAME_STRING, "?"), g_scale, g_msaa,
             g_full ? ", full colour" : "", g_smooth ? ", frames in between" : "",
             g_check ? ", checked against software" : g_sw ? ", software drawing too" : "");
+    if (g_pipe_path) {
+        g_pipe_record = pipe_list_load();
+        if (g_nwarm) g_pipe_th = SDL_CreateThread(pipe_warm, "bpr pipelines", NULL);
+    }
     return psp_render_software.init(width, height);
 }
 
-static void bpr_shutdown(void) { psp_render_software.shutdown(); }
+static void bpr_shutdown(void) {
+    SDL_SetAtomicInt(&g_pipe_stop, 1);
+    if (g_pipe_th) SDL_WaitThread(g_pipe_th, NULL);     /* after the one it's making */
+    g_pipe_th = NULL;
+    psp_render_software.shutdown();
+}
 
 static uint32_t g_sw_addr, g_sw_stride;     /* the software's target, which may have no GPU one */
 static int g_sw_fmt;
@@ -3444,13 +3573,18 @@ static void bpr_video(uint32_t addr, uint32_t size) {
 
 void bpr_backend_report(void) {
     if (!g_dev) return;
-    fprintf(stderr, "bpr: %d targets, %d pipelines; not drawn: %llu textures; "
+    SDL_LockMutex(g_pipe_mu);       /* the start-up thread may still be adding */
+    const int npipes = g_npipes, warmed = g_warmed;
+    const uint64_t pipe_ns = g_pipe_ns, pipe_worst = g_pipe_worst, warm_ns = g_warm_ns;
+    SDL_UnlockMutex(g_pipe_mu);
+    fprintf(stderr, "bpr: %d targets, %d pipelines (%.1f ms making them while drawing, %.1f ms the slowest; %d of %d listed made at start in %.1f ms); not drawn: %llu textures; "
             "%llu primitives drawn in software (mip levels past 1024 texels, q <= 0, past a target's stride); "
             "%llu runs read their target; %llu pictures copied back to VRAM (%llu pixels unlike the software's); "
             "%llu depth buffers copied back (%llu pixels unlike the software's); "
             "%llu textures, %llu new layouts and %llu depth buffers taken from the GPU instead, %llu VRAM pages read back after; "
             "%llu pack images let go for the budget; %.1f s waiting on read-backs (%.1f s for depth; %.1f ms in the worst frame)\n",
-            g_nt, g_npipes, (unsigned long long)g_untextured, (unsigned long long)g_soft,
+            g_nt, npipes, (double)pipe_ns / 1e6, (double)pipe_worst / 1e6, warmed, g_nwarm, (double)warm_ns / 1e6,
+            (unsigned long long)g_untextured, (unsigned long long)g_soft,
             (unsigned long long)g_dreads, (unsigned long long)g_syncs, (unsigned long long)g_cmiss, (unsigned long long)g_zsyncs,
             (unsigned long long)g_zmiss, (unsigned long long)g_from_gpu, (unsigned long long)g_relaid, (unsigned long long)g_zpacked, (unsigned long long)g_vm_read,
             (unsigned long long)g_img_evicted, (double)g_dl_ns / 1e9, (double)g_zdl_ns / 1e9, (double)g_dl_worst / 1e6);
