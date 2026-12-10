@@ -3,7 +3,7 @@
 BaiserPortableRenderer follows [semantic versioning](https://semver.org/) with `include/bpr/bpr.h`
 and `include/bpr/platform.h` as the contract. Before 1.0, a minor version may also change the API.
 
-## Unreleased
+## 0.1.1 (2026-12-10)
 
 ### Fixed
 - MSAA: no more seams where triangles meet, and no fringe past a shape's edge. Triangles are
