@@ -40,7 +40,7 @@ difference, times 32, stays black for the whole turn.
 | Higher resolution, MSAA, full colour | Done: up to 8x, 2 to 8 samples, no dithering or 16-bit rounding (`bpr_backend_options`) |
 | Anisotropic filtering | Done: up to 16 samples (`bpr_backend_anisotropy`) |
 | Frames in between | Done, opt-in (`bpr_backend_smooth`): a frame drawn again matches the game's exactly; one moved on by a camera hook differs from the game's next by a mean of 0.1 to 0.8 |
-| Geometry-aware reverb | In place, opt-in (`bpr_backend_room`, `bpr_reverb`): a reverb set by the room the camera sees, fed by psprecomp with the reverb sends a game gives its SAS voices (`psp_sas_set_effect`); tried in a local Monster Hunter Freedom Unite build, not yet shipped in one |
+| Geometry-aware reverb | Complete for now, opt-in (`bpr_backend_room`, `bpr_reverb`): a reverb set by the room the camera sees, fed by psprecomp with the reverb sends a game gives its SAS voices (`psp_sas_set_effect`); tried in local Monster Hunter Freedom Unite and God of War: Chains of Olympus builds, not yet shipped in a game |
 | Texture packs | PPSSPP's format, unchanged: PNG, DDS, KTX2 and ZIM images, hash ranges, mip levels, per-game files |
 | The rest of the GE | Stencil, colour test, logic ops, write masks, mip levels, texture projection and environment mapping drawn on the GPU; the few cases it can't draw go through the software, one primitive at a time |
 | Reading the GPU's pictures | Textures over pictures and depth the GPU drew are built on the GPU; copy-backs to guest VRAM only when the CPU side reads |
