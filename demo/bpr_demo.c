@@ -370,10 +370,12 @@ static uint32_t floor_light(vec3 p) {
     return shade(0.62f + 0.25f * pool, 0.58f + 0.62f * pool, 0.55f + 0.75f * pool, 1);
 }
 
-/* --paths, on the GPU's side: a picture drawn off screen and then used as a texture (packed and
- * decoded by compute shaders), a texture over the picture and the depth buffer (depth packed by
- * compute where the GPU can sample it), and blends the fixed function can't do (absolute difference, a logic
- * op), which read their target in the shader. main reads the depth buffer back after. */
+/* --paths, on the GPU's side: a picture drawn off screen, dithered past its stride (into the next
+ * rows, as the PSP goes on), and then used as a texture (packed and decoded by compute shaders), a
+ * texture over the picture and the depth buffer (depth packed by compute where the GPU can sample
+ * it), blends the fixed function can't do (absolute difference, a logic op), which read their
+ * target in the shader, and a projected texture with a corner past the projector's horizon
+ * (q < 0). main reads the depth buffer back after. */
 static void gpu_paths(float t) {
     bpr_backend.set_target(OFF, 64, 3);
     psp_draw_state o = base();
@@ -392,6 +394,15 @@ static void gpu_paths(float t) {
         q[i] = sv(32 + 26 * c, 32 + 26 * d, 0, 0, 0, COL[i]);
     }
     bpr_backend.draw(PSP_PRIM_TRIANGLE_FAN, q, 4, &o);
+    psp_draw_state ow = o;              /* past the stride: x - 64, a row down */
+    ow.sc_x1 = 191;
+    ow.dither = 1;
+    static const int8_t DITHER[16] = { -4, 0, -3, 1, 2, -2, 3, -1, -3, 1, -4, 0, 3, -1, 2, -2 };
+    memcpy(ow.dither_matrix, DITHER, sizeof DITHER);
+    const float wx = 40 + 30 * sinf(a);  /* narrower than the stride: wider, the software draws it */
+    const psp_vertex wv[4] = { sv(wx, 36, 0, 0, 0, 0xFF60E0E0), sv(wx + 48, 36, 0, 0, 0, 0xFFE060E0),
+                               sv(wx, 48, 0, 0, 0, 0xFFE0E060), sv(wx + 48, 48, 0, 0, 0, 0xFF6060E0) };
+    bpr_backend.draw(PSP_PRIM_TRIANGLE_STRIP, wv, 4, &ow);
     bpr_backend.set_target(FB, 512, 3);
 
     psp_draw_state pic = textured(OFF, 64);             /* the picture, as a texture */
@@ -424,6 +435,16 @@ static void gpu_paths(float t) {
     lx.logic_op = 6;
     const psp_vertex lv[2] = { sv(100, 200, 0, 0, 0, 0xFF5AA5F0), sv(180, 260, 0, 0, 0, 0xFF5AA5F0) };
     bpr_backend.draw(PSP_PRIM_SPRITES, lv, 2, &lx);
+
+    psp_draw_state pj = textured(TEX_FLOOR, 64);       /* projected: u / q, v / q per pixel */
+    pj.tex_proj = 1;
+    pj.zaddr = 0;
+    pj.zbw = 0;
+    psp_vertex pt[3] = { sv(196, 196, 0, 0, 0, 0xFFFFFFFF), sv(300, 204, 0, 64, 0, 0xFFF0D0B0),
+                         sv(224, 266, 0, 0, 48, 0xFFB0D0F0) };
+    const float pq[3] = { 1.0f, -0.5f + 0.25f * sinf(a), 2.0f };
+    for (int i = 0; i < 3; i++) { pt[i].q = pq[i]; pt[i].u *= pq[i]; pt[i].v *= pq[i]; }
+    bpr_backend.draw(PSP_PRIM_TRIANGLES, pt, 3, &pj);
 }
 
 /* --paths: an image drawn in strips, as PSP games draw movies: 4 triangle strips side by side,

@@ -273,10 +273,11 @@ every game, rather than worked around in the host.
 |---|---|
 | targets, pipelines | Framebuffers drawn into, and GPU pipelines built: the time spent making them while the game drew (all, and the slowest), and how many of the pipeline list's were made at start, and in what time |
 | not drawn: N textures | Textured primitives whose texture couldn't be made, drawn without it |
-| N primitives drawn in software | Mip levels past 1024 texels, projected vertices with q <= 0, primitives past a target's stride: drawn by the software, one at a time |
+| N primitives drawn in software | Mip levels past 1024 texels, and primitives past a target's stride that are as wide as it, have a vertex behind the eye or use depth of another stride: drawn by the software, one at a time |
 | runs read their target | Draws the fixed function can't do, in runs that read the target in the shader |
 | pictures copied back to VRAM | Copy-backs, each a wait on the GPU. Under `BPR_CHECK`, "pixels unlike the software's" should be 0 |
 | depth buffers copied back | The same for depth |
+| syncs for a target drawn over another's bytes | A target drawn over another's bytes (another stride or format over the same VRAM): its picture went to VRAM and the other target took those rows back before its next draw |
 | textures, new layouts and depth buffers taken from the GPU instead | Reads the GPU served from its own copy of VRAM, with no wait |
 | VRAM pages read back after | Pages of that copy read back later because the CPU side reached them |
 | pack images let go for the budget | Texture-pack images let go over `BPR_PACK_MB` |

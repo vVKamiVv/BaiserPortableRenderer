@@ -127,6 +127,11 @@ stride or format. A host whose CPU writes VRAM untrapped can find them by compar
 copy, put the old bytes back, report the write, then apply the changed bytes, so the GPU's
 pictures there still go first.
 
+Targets can share bytes (another stride or format over the same VRAM, as a texture drawn into a
+buffer's rows). When another target was drawn over a target's bytes after it, that picture goes to
+VRAM before the target is drawn into again, and the target takes the overlapped rows from there,
+so both show what the PSP's one memory holds (counted in `bpr_backend_report`).
+
 Depth goes back the same way: a read of a depth buffer (the CPU, a block transfer, a texture
 decoded on the CPU, as a game reads its depth through VRAM's mirror at 0x04600000) first gets the
 GPU's depth into VRAM, in the box the GPU wrote since, and so does a CPU write there before VRAM's
@@ -190,7 +195,9 @@ The game's mip levels are drawn on the GPU, each at its own size, and a CLUT4 te
 with a palette each; the level, and the 1/16 step toward the next, is chosen per primitive as the
 software chooses it, and in slope mode per pixel from the pixel's w, as the software takes it on
 a triangle whose w varies. A projected texture (texture projection) is drawn on the GPU as well,
-its u and v divided by q per pixel (per corner on sprites).
+its u and v divided by q per pixel (per corner on sprites). A vertex whose q is 0 or below (past
+the projector's horizon) keeps its w, and u, v and q go to the shader as they are, which divides
+u and v by q per pixel: the same sums, without putting the vertex behind the eye.
 
 ### Pipelines
 
@@ -240,9 +247,15 @@ dither, two terms rounded apart) are left to the fixed function there.
 
 ### What the software draws
 
-A mip level past 1024 texels, a projected vertex with q <= 0 and a primitive that reaches past
-its target's stride (on the PSP it goes on into the next rows, which no GPU column maps to) are
-drawn by the software, one primitive at a time: the target's picture goes to VRAM, the software
+A primitive that reaches past its target's stride goes on into the next rows on the PSP. The GPU
+draws it once for each stride it reaches, moved back a stride and down a row each time and cut
+to the stride, with the dither matrix taken at the pixel's place before the move.
+
+A few cases are drawn by the software, one primitive at a time: a mip level past 1024 texels (or
+more than 7 levels; only out-of-range registers reach it), and, past the stride, a primitive as
+wide as the stride or wider (its copies would land on the same bytes, where the software's row
+order decides), one with a vertex behind the eye, or one using depth of another stride. None of
+the game runs logged reaches them. The target's picture goes to VRAM, the software
 draws the primitive there, and the box it can cover goes back to the GPU before the next GPU draw
 (counted in the same report). The GPU draws everything else. The GPU's depth goes to VRAM first
 too, so the software tests against it. The depth buffer is loaded from VRAM the same way (with
@@ -383,7 +396,8 @@ A frame that begins by covering the 480 columns shown (clear sprites, or VRAM th
 drawn again from black. A frame that repaints only part of its buffer is drawn again from a copy
 of the buffer taken before its first primitive (not with MSAA, whose samples can't be copied:
 such a frame is shown as the game drew it). A frame with a primitive the software drew is not
-kept, since a redraw would leave that primitive out. A kept frame must still see the textures it
+kept, since a redraw would leave that primitive out, nor one with a 3D primitive drawn past its
+stride, whose copies a camera can't move. A kept frame must still see the textures it
 was drawn with, so while smoothing is on, texels that change (and VRAM snapshots) go into a new
 GPU buffer, and the old one is released three kept frames later, when no kept frame can name it.
 `bpr_backend_report` counts both.
@@ -474,7 +488,7 @@ The feature is complete for now, opt-in and not yet shipped in a game. What it l
 | 6. More games: recomps beyond Persona | Under way (see [Tested with games](#tested-with-games)) |
 | 7. Geometry-aware reverb: rays from the camera against each frame's geometry give the room's size, openness and decay, for a reverb on the sound a game sends to it; opt-in, a module beside the renderer. Positional sound needs a game's own hooks and is not part of it | Complete for now, opt-in (`bpr_backend_room`, `bpr_reverb`, with psprecomp's `psp_sas_set_effect`); tried in local Monster Hunter Freedom Unite and God of War: Chains of Olympus builds, not yet shipped in a game (see [its limits](#geometry-aware-reverb)) |
 | 8. The reverb's room estimate on a worker thread, off the drawing thread | Done: in Monster Hunter Freedom Unite's house, 0.23 to 0.28 ms on the drawing path per estimate, from 5.7 to 5.9 ms |
-| 9. The last GE cases drawn through the software, one primitive at a time, drawn on the GPU | Planned |
+| 9. The last GE cases drawn through the software, one primitive at a time, drawn on the GPU | Done: projected vertices with q at or below 0 and primitives past a target's stride are drawn on the GPU; left to the software are mip levels past 1024 texels and, past the stride, primitives as wide as it, behind the eye or with depth of another stride, which none of the game runs logged reaches |
 | 10. Widescreen, opt-in: a wider projection and viewport for 3D, with 2D kept at the PSP's aspect; the HUD needs a per-game setting | Planned |
 | 11. Post-processing, opt-in: sharpening, FXAA or SMAA where MSAA is off, CRT and LCD filters | Planned |
 | 12. Upscaled textures without a pack: an xBRZ-style filter applied as textures are loaded | Planned |
@@ -527,8 +541,9 @@ rasterizer's is saved beside it as `sNNNN.ppm`. `--paths` also draws, each frame
 paths a GPU picture takes back: a picture drawn off screen used as a texture, one texture over
 the frame's last rows, the depth buffer and that picture (built by the compute shaders), an
 absolute-difference blend and an XOR logic op (which read their target), a read of the depth
-buffer after the frame (copied back), and an image drawn as four triangle strips side by side (at
-a scale with MSAA, their seams should match the picture without it). The report at the end counts each. `--audio WAV` turns on
+buffer after the frame (copied back), an image drawn as four triangle strips side by side (at
+a scale with MSAA, their seams should match the picture without it), a dithered strip past a
+64-wide target's stride and a projected triangle with one vertex's q below 0. The report at the end counts each. `--audio WAV` turns on
 the geometry-aware reverb: for the second half of the loop a hall closes round the scene, a ping
 every half second goes through the reverb, the sound is saved as 44.1 kHz stereo WAV, and the
 room and the reverb's tail in each half are printed (in the open about 11 m, 96% open, a 0.1 s

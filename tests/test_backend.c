@@ -84,6 +84,25 @@ int main(void) {
           "flat shading takes the last vertex's colour");
     st.gouraud = 1;
 
+    /* Texture projection: with every q > 0, u/q and v/q over w/q (the GPU's perspective-correct
+     * sums); with one at or below 0, w stays and u, v and q go as they are, the shader dividing
+     * per pixel (lin's bit 9), so no vertex lands behind the eye. */
+    psp_vertex pj[3] = { vx(10, 10, 0), vx(20, 10, 0), vx(10, 20, 0) };
+    const float pq[3] = { 2.0f, 0.5f, 4.0f };
+    for (int i = 0; i < 3; i++) { pj[i].q = pq[i]; pj[i].u = 8.0f * i; pj[i].v = 4.0f; }
+    st.tex_proj = 1;
+    n = bpr_triangles(PSP_PRIM_TRIANGLES, pj, 3, &st, TW, TH, out, &skipped);
+    CHECK(n == 3 && fabsf(out[1].pos[3] - 2.0f) < 1e-6f && fabsf(out[1].uv[0] - 16.0f) < 1e-4f &&
+          !((uint32_t)out[1].lin & 512u) && out[1].pq == 1.0f,
+          "q > 0: w / q, u / q: w %f u %f lin %f pq %f", out[1].pos[3], out[1].uv[0], out[1].lin, out[1].pq);
+    pj[1].q = -0.5f;
+    n = bpr_triangles(PSP_PRIM_TRIANGLES, pj, 3, &st, TW, TH, out, &skipped);
+    CHECK(n == 3, "q <= 0 still drawn: %d", n);
+    for (int i = 0; n == 3 && i < 3; i++)
+        CHECK(out[i].pos[3] == 1.0f && ((uint32_t)out[i].lin & 512u) && out[i].pq == pj[i].q && out[i].uv[0] == pj[i].u,
+              "q <= 0, vertex %d: w %f lin %f pq %f u %f", i, out[i].pos[3], out[i].lin, out[i].pq, out[i].uv[0]);
+    st.tex_proj = 0;
+
     /* Culling, decided on the 12.4 edge function. This triangle's is > 0. */
     st.cull = 1;
     st.cull_ccw = 1;

@@ -43,6 +43,7 @@ static void put(bpr_vert *o, float sx, float sy, float z, float w, uint32_t rgba
     o->fog = fog;
     o->lin = lin;
     o->sw = 0.0f;
+    o->pq = 1.0f;
     memset(&o->ex, 0, sizeof o->ex);
 }
 
@@ -144,16 +145,20 @@ static int tri(const psp_vertex *a, const psp_vertex *b, const psp_vertex *c, co
         return 6;
     }
     const psp_vertex *p[3] = { a, b, c };
+    /* Projected with every q > 0: u/q and v/q with w/q, so the GPU's perspective-correct u and v
+     * come out as the software's sum of u over sum of q. A q at or below 0 (past the projector's
+     * horizon) would put the vertex behind the eye: u, v and q go as they are, over w, and the
+     * shader divides u and v by q per pixel (lin's bit 9), the same sums. */
+    const int qdiv = st->tex_proj && !(a->q > 0 && b->q > 0 && c->q > 0);
     for (int i = 0; i < 3; i++) {
         const psp_vertex *q = p[i];
         const float w = st->xf && q->w > 0 ? q->w : 1.0f;
-        /* Projected (q > 0, the backend checks): u/q and v/q with w/q, so the GPU's
-         * perspective-correct u and v come out as the software's sum of u over sum of q. */
-        const float pq = st->tex_proj ? q->q : 1.0f;
+        const float pq = st->tex_proj && !qdiv ? q->q : 1.0f;
         const int sh = bpr_prims_msaa ? 0 : 1;
         put(&out[i], (float)(q->x + sh) / SUB, (float)(q->y + sh) / SUB, q->z, w / pq,
-            st->gouraud ? q->rgba : c->rgba, q->u / pq, q->v / pq, q->fog, lin, tw, th);
+            st->gouraud ? q->rgba : c->rgba, q->u / pq, q->v / pq, q->fog, lin + (qdiv ? 512.0f : 0.0f), tw, th);
         out[i].sw = q->w;
+        if (qdiv) out[i].pq = q->q;
         out[i].ex = ex;
     }
     return 3;
@@ -377,13 +382,16 @@ int bpr_line_smooth(const psp_vertex *a, const psp_vertex *b, const psp_draw_sta
     const float ox = major_x ? 0.0f : 1.0f, oy = major_x ? 1.0f : 0.0f;
     const float lin = tex_linear(st, (b->u - a->u) / (float)steps, (b->v - a->v) / (float)steps, b->w);
     const uint32_t ca = st->gouraud ? a->rgba : b->rgba;
-    const float qa = st->tex_proj ? a->q : 1.0f, qb = st->tex_proj ? b->q : 1.0f;   /* as tri() */
+    const int qdiv = st->tex_proj && !(a->q > 0 && b->q > 0);    /* as tri(): the shader divides */
+    const float qa = st->tex_proj && !qdiv ? a->q : 1.0f, qb = st->tex_proj && !qdiv ? b->q : 1.0f;
     const float wa = (a->w > 0 ? a->w : 1.0f) / qa, wb = (b->w > 0 ? b->w : 1.0f) / qb;    /* attributes perspective-correct */
+    const float ll = lin + (qdiv ? 512.0f : 0.0f);
     bpr_vert s0, s1, e0, e1;
-    put(&s0, x0, y0, a->z, wa, ca, a->u / qa, a->v / qa, a->fog, lin, tw, th);
-    put(&s1, x0 + ox, y0 + oy, a->z, wa, ca, a->u / qa, a->v / qa, a->fog, lin, tw, th);
-    put(&e0, x1, y1, b->z, wb, b->rgba, b->u / qb, b->v / qb, b->fog, lin, tw, th);
-    put(&e1, x1 + ox, y1 + oy, b->z, wb, b->rgba, b->u / qb, b->v / qb, b->fog, lin, tw, th);
+    put(&s0, x0, y0, a->z, wa, ca, a->u / qa, a->v / qa, a->fog, ll, tw, th);
+    put(&s1, x0 + ox, y0 + oy, a->z, wa, ca, a->u / qa, a->v / qa, a->fog, ll, tw, th);
+    put(&e0, x1, y1, b->z, wb, b->rgba, b->u / qb, b->v / qb, b->fog, ll, tw, th);
+    put(&e1, x1 + ox, y1 + oy, b->z, wb, b->rgba, b->u / qb, b->v / qb, b->fog, ll, tw, th);
+    if (qdiv) s0.pq = s1.pq = a->q, e0.pq = e1.pq = b->q;
     out[0] = s0; out[1] = e0; out[2] = s1;
     out[3] = e0; out[4] = e1; out[5] = s1;
     return 6;

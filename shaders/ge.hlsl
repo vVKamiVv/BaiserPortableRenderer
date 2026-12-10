@@ -17,7 +17,7 @@ struct VSIn {
     [[vk::location(0)]] float4 pos : TEXCOORD0;   // clip space
     [[vk::location(1)]] float4 col : TEXCOORD1;   // 0..255 per channel
     [[vk::location(2)]] float4 uvf : TEXCOORD2;   // u, v (texels), fog, bilinear
-    [[vk::location(3)]] float sw : TEXCOORD3;     // w, for slope mode's level per pixel
+    [[vk::location(3)]] float2 swq : TEXCOORD3;   // w, for slope mode's level per pixel; projection's q (lin's bit 9)
     // A triangle as the software takes it (prims.h's bpr_exact), the same at its three vertices.
     [[vk::location(4)]] uint4 e0 : TEXCOORD4;     // a.x, a.y, b.x, b.y (12.4)
     [[vk::location(5)]] uint4 e1 : TEXCOORD5;     // c.x, c.y, 1 / area, flags
@@ -45,6 +45,7 @@ struct VSOut {
     [[vk::location(11)]] nointerpolation float4 e5 : TEXCOORD11;
     [[vk::location(12)]] nointerpolation float4 e6 : TEXCOORD12;
     [[vk::location(13)]] nointerpolation float4 e7 : TEXCOORD13;
+    [[vk::location(14)]] float pq : TEXCOORD14;                 // projection's q, as uv (lin's bit 9)
 };
 
 VSOut vs_main(VSIn i) {
@@ -54,7 +55,8 @@ VSOut vs_main(VSIn i) {
     o.uv = i.uvf.xy;
     o.fog = i.uvf.z;
     o.lin = i.uvf.w;
-    o.sw = i.sw;
+    o.sw = i.swq.x;
+    o.pq = i.swq.y;
     o.e0 = i.e0; o.e1 = i.e1; o.e2 = i.e2; o.e3 = i.e3;
     o.e4 = i.e4; o.e5 = i.e5; o.e6 = i.e6; o.e7 = i.e7;
     o.z = i.pos.z / i.pos.w * 65535.0;
@@ -74,7 +76,7 @@ uint T_at(int i) { return T.Load((uint)i * 4u); }
     uint4 u0;       // flags, texture environment colour, fog colour, framebuffer format
     uint4 u1;       // texture width, height, alpha test (func | ref << 8 | mask << 16), fixed source colour
     int4  dith[4];  // the dither matrix, row by row
-    uint4 u2;       // MINZ, MAXZ, the target's scale
+    uint4 u2;       // MINZ, MAXZ, the target's scale, a move back past the stride (backend.c)
     float4 u3;      // u and v scale: a pack's image over the texture's texels; its levels; anisotropic samples at most
     uint4 u4;       // colour test: function (0 never, 2 equal, 3 not equal), reference, mask
     uint4 u5;       // F_DREAD: blend and logic op, stencil, the bits kept (write mask), fixed destination colour
@@ -546,13 +548,17 @@ float zround(float z) { return clamp(floor(z + 0.5), 0.0, 65535.0); }
 
 float4 shade(VSOut i) {
     uint fl = u0.x;
+    // Projected with a q at or below 0 (prims.c): u and v over q here, per pixel.
+    if (((uint)i.lin & 512u) && !g_exact_uv) i.uv /= i.pq;
     // A pack's level from how fast (u, v) runs across the pixel, taken here,
     // before anything can discard; trilinear, as PPSSPP draws a pack's levels.
     float2 du = ddx(i.uv * u3.xy), dv = ddy(i.uv * u3.xy);
     float lod = clamp(0.5 * log2(max(max(dot(du, du), dot(dv, dv)), 1e-12)), 0.0, u3.z - 1.0);
     if (g_drop) discard;
     if (fl & F_COPY) return float4(texel((int)floor(i.uv.x), (int)floor(i.uv.y))) / 255.0;
-    int2 pix = int2(i.pos.xy) / max((int)u2.z, 1);      // PSP pixels
+    // PSP pixels; a primitive drawn past its stride, moved back a stride and down a row for
+    // each, at its place before the move (u2.w: the columns, and the rows << 16).
+    int2 pix = int2(i.pos.xy) / max((int)u2.z, 1) + int2((int)(u2.w & 0xFFFFu), -(int)(u2.w >> 16));
     if (fl & F_ZRANGE) {
         int z = (int)zround(i.z);
         if (z < (int)u2.x || z > (int)u2.y) discard;
@@ -568,7 +574,7 @@ float4 shade(VSOut i) {
             if (!g_exact_uv && abs(uv.x - g.x) < 1.0 / 1024.0) uv.x = g.x;
             if (!g_exact_uv && abs(uv.y - g.y) < 1.0 / 1024.0) uv.y = g.y;
             int4 t;
-            uint sel = (uint)i.lin;
+            uint sel = (uint)i.lin & 511u;
             if (sel & 256u) sel = slope_sel(i.sw);      // slope mode on a triangle whose w varies
             const bool lin = (fl & F_LINEAR) != 0 || ((fl & F_NEAREST) == 0 && (sel & 1u) != 0);
             // Anisotropic (bpr_backend_anisotropy): where a pixel covers a long thin run of
