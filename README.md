@@ -18,7 +18,10 @@ tests use no game files.
 `bpr_demo` (in [demo/](demo/)) is an original scene drawn the way a recomp draws: GE primitives,
 draw states and matrices handed to the backend, with psprecomp's software rasterizer running
 beside it under `BPR_CHECK`. Stone floor with mip levels and fog, lit cubes, a see-through
-crystal and additive particles; the camera makes one turn round it.
+crystal and additive particles; the camera makes one turn round it. The
+[website](https://vvkamivv.github.io/BaiserPortableRenderer/) shows the demos as videos, with sliders
+comparing the PSP's resolution with 4x, MSAA, anisotropic filtering and a texture pack, and plays the
+reverb's recording.
 
 | | |
 |---|---|
