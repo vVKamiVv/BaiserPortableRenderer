@@ -434,7 +434,24 @@ it reads about 6.6 m and 16% open with a decay of 0.58 s; in Pokke village 20 to
 half open (the sky, and the gaps between buildings), with a quieter tail (the reverb's level
 falls with openness: under a third of the house's). With the camera fixed, the game never draws what
 is behind it, so from some places in the house the walls there are never known and it reads 20
-to 50% open. It is not yet shipped in a game.
+to 50% open.
+
+Tried also in a local God of War: Chains of Olympus build, whose runtime is its own (not
+psprecomp): it links `src/acoustics.c` alone and hands it its opaque 3D draws and SAS mix. At about
+one unit to the metre (from the size of its characters), the fields of its first level read 26 to
+41 m and 60 to 77% open, its throne room 17 m and about a fifth open with a 1.35 s decay, and a
+hallway 10 m and closed. The game never turns the SAS reverb on, so that test sends a share of the
+sound effects (not the music) through it instead.
+
+The feature is complete for now, opt-in and not yet shipped in a game. What it leaves open:
+
+- It runs on the drawing path: every fourth frame, 3 to 7 ms in the scenes above, up to 11 in a
+  busy one. A game that turns it on by default should have it moved off that thread first.
+- Only what a game draws is known: a fixed camera that never shows the walls behind it reads more
+  open there than the room is.
+- A host gives the game's units in a metre (measured, not read from the game), and decides what
+  goes through the reverb when a game has no reverb sends of its own.
+- Heard in recorded runs, not yet played with in a window.
 
 ## Roadmap
 
@@ -446,7 +463,7 @@ to 50% open. It is not yet shipped in a game.
 | 4. Smooth frame rates: frames in between, from interpolated matrices or a host's camera hook, for games whose logic runs at 30 or 60 fps | In place, opt-in (`bpr_backend_smooth`) |
 | 5. The rest of the GE: stencil, colour test, logic ops, write masks, skinning, block transfers, mip levels, texture projection, environment mapping | Done: each added to the software rasterizer first (its `docs/RENDERER.md`, "Later GE features"), then here. The colour test, environment mapping, texture projection, mip levels (slope mode too), the stencil, logic ops and write masks are drawn on the GPU; the rest through the software, a primitive at a time. Bezier and spline patches reach the backend as triangles, lines or points |
 | 6. More games: recomps beyond Persona | Under way (see [Tested with games](#tested-with-games)) |
-| 7. Geometry-aware reverb: rays from the camera against each frame's geometry give the room's size, openness and decay, for a reverb on the sound a game sends to it; opt-in, a module beside the renderer. Positional sound needs a game's own hooks and is not part of it | In place, opt-in (`bpr_backend_room`, `bpr_reverb`, with psprecomp's `psp_sas_set_effect`); tried in a local Monster Hunter Freedom Unite build, not yet shipped in a game |
+| 7. Geometry-aware reverb: rays from the camera against each frame's geometry give the room's size, openness and decay, for a reverb on the sound a game sends to it; opt-in, a module beside the renderer. Positional sound needs a game's own hooks and is not part of it | Complete for now, opt-in (`bpr_backend_room`, `bpr_reverb`, with psprecomp's `psp_sas_set_effect`); tried in local Monster Hunter Freedom Unite and God of War: Chains of Olympus builds, not yet shipped in a game (see [its limits](#geometry-aware-reverb)) |
 
 ## Building
 
