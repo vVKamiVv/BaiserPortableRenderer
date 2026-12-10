@@ -272,7 +272,13 @@ PSP pixel wide across its minor axis, rather than PSP-sized steps (`bpr_line_smo
 stay one PSP pixel. Without MSAA a triangle is moved a sixteenth of a PSP pixel, so the GPU's
 pixel centre is where the software samples; with MSAA the samples decide coverage, so triangles
 stay where the GE puts them: a shape's edge on a pixel boundary stays sharp, and where two meet,
-as in a movie or a screen drawn in strips, no seam shows.
+as in a movie or a screen drawn in strips, no seam shows. Above 1x a 2D draw that maps the
+game's own texture one texel to one PSP pixel (text, menus, logos; `bpr_one_to_one`) takes the
+nearest texel even when the game asks for bilinear: at the PSP's size the filter has nothing to
+blend there (but a sixteenth, from where the PSP samples), while between the PSP's pixels it
+would reach past the sprite into the texels beside it, a font's next glyph or a tile's far side,
+and draw a line at every edge. Stretched or rotated sprites, a texture pack's images and videos
+keep their filtering.
 
 `bpr_backend_anisotropy(samples)` (1 to 16, from any thread at any time, taking effect from the
 next draw) turns on anisotropic filtering. Where a linearly filtered texture is seen at a slant,
@@ -498,7 +504,7 @@ their size (its header gives the steps).
 
 | Test (target) | Covers |
 |---|---|
-| `backend` (`test_backend`) | Primitives to triangles and lines (no GPU) |
+| `backend` (`test_backend`) | Primitives to triangles and lines, and which 2D draws map one texel to one pixel (no GPU) |
 | `texpack` (`test_texpack`) | Texture-pack hashes, keys, `textures.ini` and `textures.zip` lookups, levels, `[games]`, several packs at once, DDS and ZIM images |
 | `frames` (`test_frames`) | Matrix blending, drawing a primitive again through other matrices, pairing primitives across frames |
 | `acoustics` (`test_acoustics`) | The geometry-aware reverb: the rays through a closed room, one without a roof, open ground (also seen by a camera pitched down 50 degrees), a street and far walls; the kept triangles (drawn again, in and out of view, drawn once, NaN, a new place, past the cap), a camera the game puts in the world matrix that moves and turns, and 60,000 triangles' cost; the view's estimate: distances against a plane's exact ones, a closed box, open ground, both windings, off-screen, overflowing, NaN and degenerate triangles, the worst case's cost; the reverb's tail, nothing with no decay or all open, bad rates and room values |

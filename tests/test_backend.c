@@ -222,6 +222,33 @@ int main(void) {
         }
     }
 
+    /* One texel to one pixel (bpr_one_to_one): such 2D draws take the nearest texel when drawn
+     * larger. A sprite at (10, 20)-(26, 36) over texels (0, 0)-(16, 16); mirrored; stretched,
+     * offset by half a texel, or under 1/16 pixel: not. */
+    {
+        psp_vertex sp[2] = { vx(10, 20, 0xFFFFFFFF), vx(26, 36, 0xFFFFFFFF) };
+        sp[1].u = 16, sp[1].v = 16;
+        CHECK(bpr_one_to_one(PSP_PRIM_SPRITES, sp, 2), "a 1:1 sprite");
+        sp[0].u = 16, sp[1].u = 0;
+        CHECK(bpr_one_to_one(PSP_PRIM_SPRITES, sp, 2), "a 1:1 sprite, mirrored");
+        sp[0].u = 0, sp[1].u = 32;
+        CHECK(!bpr_one_to_one(PSP_PRIM_SPRITES, sp, 2), "a stretched sprite");
+        sp[1].u = 16, sp[0].v = 0.5f, sp[1].v = 16.5f;
+        CHECK(!bpr_one_to_one(PSP_PRIM_SPRITES, sp, 2), "half a texel off");
+        sp[0].v = 0, sp[1].v = 16, sp[0].x += 8, sp[1].x += 8;
+        CHECK(!bpr_one_to_one(PSP_PRIM_SPRITES, sp, 2), "half a pixel off");
+        sp[0].u = 0.5f, sp[1].u = 16.5f;
+        CHECK(bpr_one_to_one(PSP_PRIM_SPRITES, sp, 2), "half a pixel and half a texel off: texel centres on pixel centres");
+        psp_vertex q[4] = { vx(0, 0, 0), vx(64, 0, 0), vx(0, 64, 0), vx(64, 64, 0) };   /* a strip of two, as a movie's */
+        q[0].u = 64, q[1].u = 128, q[2].u = 64, q[3].u = 128, q[2].v = 64, q[3].v = 64;
+        CHECK(bpr_one_to_one(PSP_PRIM_TRIANGLE_STRIP, q, 4), "a 1:1 strip");
+        q[3].v = 63;
+        CHECK(!bpr_one_to_one(PSP_PRIM_TRIANGLE_STRIP, q, 4), "a strip with one triangle off");
+        q[0].u = 0, q[0].v = 64, q[1].u = 0, q[1].v = 0, q[2].u = 64, q[2].v = 64;   /* turned 90 degrees */
+        CHECK(!bpr_one_to_one(PSP_PRIM_TRIANGLES, q, 3), "a turned triangle");
+        CHECK(!bpr_one_to_one(PSP_PRIM_LINES, q, 2) && !bpr_one_to_one(PSP_PRIM_SPRITES, q, 1), "lines, or no whole sprite");
+    }
+
     if (failures) { fprintf(stderr, "backend: %d failure(s)\n", failures); return 1; }
     puts("backend: all tests passed");
     return 0;

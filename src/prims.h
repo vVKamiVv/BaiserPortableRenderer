@@ -71,6 +71,13 @@ int bpr_triangles(int prim, const psp_vertex *v, int count, const psp_draw_state
 void bpr_split(int prim, const psp_vertex *v, int count, int piece, psp_vertex *scratch,
                void (*fn)(void *ctx, const psp_vertex *v, int count), void *ctx);
 
+/* Whether a through-mode primitive maps its texture one texel to one PSP pixel throughout
+ * (each sprite or triangle; mirrored allowed, not turned or stretched), its texels' centres on
+ * the pixels': where the GE's bilinear filter has (but for a sixteenth) nothing to blend, so a
+ * picture drawn larger takes the nearest texel, as the PSP's pixels made larger. Sprites and
+ * triangles only. */
+int bpr_one_to_one(int prim, const psp_vertex *v, int count);
+
 /* Most vertices bpr_line writes: a line on screen covers at most 482 pixels. */
 #define BPR_LINE_MAX (6 * 484)
 

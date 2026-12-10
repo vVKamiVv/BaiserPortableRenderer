@@ -5,6 +5,12 @@ and `include/bpr/platform.h` as the contract. Before 1.0, a minor version may al
 
 ## Unreleased
 
+### Fixed
+- Drawn larger, text, menus and logos no longer show thin lines at their edges, nor blur: a 2D
+  draw that maps the game's texture one texel to one PSP pixel takes the nearest texel, as the
+  PSP's picture made larger, where the game's bilinear filter had reached into the texels beside
+  each sprite (Persona's title screen and Atlus logo). 1x is unchanged.
+
 ### Geometry-aware reverb
 - The room comes from rays cast round the camera through the triangles kept across frames, not
   only from what the view shows: walls behind the camera and a ceiling above it count once they
