@@ -520,7 +520,7 @@ frames at 2x with 4x MSAA and 16x anisotropic filtering, not compared with the s
 runs fail unless the report shows the GPU-side `--paths` draws ran on the GPU (nothing else left
 to the software, runs that read their target, textures and depth taken from the GPU, depth
 copied back each frame); the first also fails on a picture or depth copied back unlike the
-software's. A third run, `--audio` for 120 frames, fails unless the hall's reverb tail is more
+software's. A third run, `--audio` for 120 frames, fails unless the hall has a reverb tail more
 than three times the open field's and the WAV was written. The Metal device there is a virtual
 one (Apple's paravirtual GPU); no physical Mac has been tested. On Linux, SDL3 needs the X11,
 Wayland and audio dev packages listed there.

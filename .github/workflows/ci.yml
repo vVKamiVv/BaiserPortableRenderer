@@ -76,7 +76,7 @@ jobs:
           m = re.search(r'open field ([0-9.]+), hall ([0-9.]+)', open(sys.argv[1]).read())
           f, h = float(m.group(1)), float(m.group(2))
           print('reverb tail: open field', f, 'hall', h)
-          sys.exit(0 if h > 3 * f > 0 else 1)
+          sys.exit(0 if h > 0 and h > 3 * f else 1)   # the open field may have none
           EOF
           test -s metal/reverb.wav
       - name: Metal frames
