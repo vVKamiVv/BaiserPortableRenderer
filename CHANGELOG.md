@@ -5,6 +5,12 @@ and `include/bpr/platform.h` as the contract. Before 1.0, a minor version may al
 
 ## Unreleased
 
+### Licence
+- The renderer is now under the Mozilla Public License 2.0 (it was MIT): a game can use it
+  whatever its own licence, a changed file of the renderer is shared under the MPL, and a game
+  that ships it says where its source is. Each source file carries an SPDX line, and
+  `tools/shaders.py` writes one into the headers it generates. 0.1.0 stays MIT.
+
 ### Pipeline list (opt-in)
 - `bpr_backend_pipeline_cache(path)`: the pipelines a game makes are listed in a file, and the
   next start makes them on a thread in the background, so the first use of an effect doesn't

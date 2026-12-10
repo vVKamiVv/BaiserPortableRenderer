@@ -1,3 +1,4 @@
+/* SPDX-License-Identifier: MPL-2.0 */
 /* Geometry-aware reverb (src/acoustics.c): the room estimate from triangles in view space, and
  * the reverb's decay and openness. */
 

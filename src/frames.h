@@ -1,3 +1,4 @@
+/* SPDX-License-Identifier: MPL-2.0 */
 /* Frames drawn again between the game's: the maths, without the GPU. A
  * recorded transformed primitive keeps its model-space vertices and its
  * transform, so it can be drawn again through other matrices: the camera

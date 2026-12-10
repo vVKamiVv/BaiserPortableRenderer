@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: MPL-2.0
 // KTX2 images for texture packs, through Basis Universal's transcoder: one
 // layer, Basis-supercompressed (ETC1S or UASTC), decoded to RGBA8. As
 // PPSSPP's texture replacer reads them, ETC1S counts as opaque.

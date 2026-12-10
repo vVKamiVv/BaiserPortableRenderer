@@ -1,3 +1,4 @@
+/* SPDX-License-Identifier: MPL-2.0 */
 /* What the platform layer and the backend share inside the library. */
 #ifndef BPR_INTERNAL_H
 #define BPR_INTERNAL_H

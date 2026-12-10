@@ -1,3 +1,4 @@
+/* SPDX-License-Identifier: MPL-2.0 */
 /* The maths of frames drawn between the game's (src/frames.c): matrices,
  * drawing a primitive again through other matrices, and pairing primitives
  * across two frames. */

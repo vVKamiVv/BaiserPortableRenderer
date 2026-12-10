@@ -1,3 +1,4 @@
+/* SPDX-License-Identifier: MPL-2.0 */
 /* See texpack.h. The rules follow PPSSPP's texture replacer (GPU/Common/
  * TextureReplacer.cpp, TextureCacheCommon) and xxHash's published spec;
  * nothing is copied from either. */

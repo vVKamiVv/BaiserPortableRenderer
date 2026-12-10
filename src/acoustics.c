@@ -1,3 +1,4 @@
+/* SPDX-License-Identifier: MPL-2.0 */
 /* Geometry-aware reverb: see acoustics.h. */
 #include "acoustics.h"
 

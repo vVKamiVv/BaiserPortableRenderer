@@ -1,3 +1,4 @@
+/* SPDX-License-Identifier: MPL-2.0 */
 /* Geometry-aware reverb: the maths, without the GPU. backend.c keeps each frame's opaque 3D
  * triangles (screen position, 1 / w, and the position in view space, the camera at the origin);
  * bpr_room_estimate samples them through the screen as a ray from the camera would meet them,

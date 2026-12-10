@@ -1,3 +1,4 @@
+/* SPDX-License-Identifier: MPL-2.0 */
 /* GE primitives to GPU triangles, with psprecomp's software rasterizer's
  * rules (its src/render.c): culling and zero-area triangles decided on the
  * 12.4 positions, flat shading from the last vertex, near-plane cutting,

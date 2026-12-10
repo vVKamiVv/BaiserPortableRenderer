@@ -1,3 +1,4 @@
+/* SPDX-License-Identifier: MPL-2.0 */
 /* bpr_demo: an original scene drawn through BaiserPortableRenderer, headless, saved frame by
  * frame. No game is involved: the scene's geometry and textures are made here, and each
  * primitive goes to the backend as psprecomp's GE interpreter would hand it over (transformed

@@ -507,7 +507,16 @@ Wayland and audio dev packages listed there.
 
 ## Licence
 
-MIT. See [LICENSE](LICENSE). psprecomp is MIT as well (copyright sp00nznet). Texture-pack images
+[Mozilla Public License 2.0](LICENSE). A game can use the renderer whatever its own licence, closed
+ones included: a changed file of the renderer is shared under the MPL with the build that uses it,
+and a game that ships the renderer tells its players where its source is (a link to this
+repository is enough). Releases up to 0.1.0 were MIT, and stay MIT for those copies.
+
+The licence covers only the original code and documentation in this repository. It does not cover
+the games it draws, their data, or any code generated from them, which remain the property of
+their respective owners.
+
+psprecomp is MIT (copyright sp00nznet). Texture-pack images
 are read with [miniz](https://github.com/richgel999/miniz) (MIT),
 [bcdec](https://github.com/iOrange/bcdec) (MIT) and
 [Basis Universal](https://github.com/BinomialLLC/basis_universal)'s transcoder (Apache-2.0) with

@@ -1,3 +1,4 @@
+/* SPDX-License-Identifier: MPL-2.0 */
 /* DDS and ZIM images for texture packs, decoded to 0xAABBGGRR texels; KTX2
  * goes to ktx2.cpp. The formats are as PPSSPP's texture replacer reads them:
  * DDS with BC1, BC2, BC3 (DXT1/3/5 FourCCs) or BC7 (a DX10 header) and its

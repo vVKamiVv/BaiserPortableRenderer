@@ -1,3 +1,4 @@
+/* SPDX-License-Identifier: MPL-2.0 */
 /* GE primitives to GPU triangles (src/prims.c), checked without a GPU: the
  * software rasterizer's rules for winding, culling, flat shading, sprites,
  * the sample point and near-plane cutting. */
