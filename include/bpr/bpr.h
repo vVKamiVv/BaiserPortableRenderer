@@ -81,7 +81,8 @@ void bpr_backend_game(const char *disc_id);
  * wait for it to be compiled (up to most of a second each on Vulkan, after a
  * driver or renderer update empties the driver's own cache). One file per
  * game; a damaged one, or one from another version, starts afresh. The
- * backend's shutdown stops that thread: call it before exiting. */
+ * backend's shutdown stops that thread (and the reverb's, bpr_backend_room):
+ * call it before exiting, on the game's thread after its last present. */
 void bpr_backend_pipeline_cache(const char *path);
 
 /* Before init: frames in between the game's (on), so a display faster than
@@ -117,13 +118,13 @@ void bpr_backend_camera(bpr_camera_capture capture, bpr_camera_move move);
 uint32_t *bpr_backend_screenshot(int *w, int *h);
 
 /* Geometry-aware reverb (opt-in): with units_per_metre > 0 (the game's units in a metre; 0 turns
- * it off and makes the room open again), the backend keeps each frame's opaque 3D triangles
- * (transformed, depth tested and written, not culled, drawn into the picture then presented)
- * and, at each present that follows new draws, samples them at 16 x 9 points through the screen
- * as rays from the camera meet them; floor (what faces the world's +y) encloses nothing unless it
- * fills nearly the whole view. What it finds sets a reverb for the sound a host sends to
- * it (a game's reverb sends). Only what the camera sees is sampled, and a triangle with a corner
- * behind the eye is left out, not clipped. Before or after init, from any thread. */
+ * it off and makes the room open again), the backend keeps the opaque 3D triangles drawn into the
+ * picture presented (transformed, depth tested and written) across frames, and every fourth
+ * shown frame casts 128 rays from the camera through them; floor (what faces the world's up)
+ * encloses nothing. What they meet sets a reverb for the sound a host sends to it (a game's
+ * reverb sends). The rays are cast on a thread of their own, off the game's, so the room reaches
+ * the reverb one estimate (four shown frames) after the frame it was measured in. Before or after
+ * init, from any thread. */
 void bpr_backend_room(float units_per_metre);
 
 typedef struct {

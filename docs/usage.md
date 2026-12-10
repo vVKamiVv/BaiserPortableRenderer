@@ -226,7 +226,14 @@ absorbs the same. Up is where the world matrix takes a model's +y: a game whose 
 along another axis gets walls facing +y left out as floor (reading a little more open) and its
 real floor counted as walls. `BPR_ROOM_LOG=1` logs, about once a second and at each new place,
 how the room was measured (`rays`, or `view` while the store fills), the triangles drawn and
-kept, and the estimate.
+kept, the estimate, and its cost: `(X ms on the drawing path, Y on the room's thread)`.
+
+The rays are cast on a thread of their own ("bpr room"), started at the first estimate; the
+drawing path only copies the frame's triangles and hands them over, and waits only if the last
+estimate is still running. The room reaches the reverb one estimate (four shown frames) after the
+frame it was measured in. The backend's shutdown stops the thread: call it on the game's thread
+after its last present. If the thread can't be made, the estimate runs on the drawing path (logged
+once), and the log's last field reads `Y more on it`.
 
 ## Testing a new game
 

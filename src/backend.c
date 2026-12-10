@@ -273,13 +273,33 @@ static float *g_acw;                    /* the frame's triangles in world space,
 static float *g_acl;                    /* and in model space (as handed over), to match them across frames */
 static uint32_t *g_awtgt;               /* the target each was drawn into */
 static int g_naw;
-static bpr_world *g_world;
 static unsigned g_room_tick;            /* drawn frames shown: an estimate at each ROOM_EVERY-th */
 static int g_room_ntgt, g_room_ovf;     /* ovf: more targets than the set holds */
 static SDL_SpinLock g_room_lock;
-static bpr_room g_room = { 0, 1, 0 }, g_room_eased = { 0, 1, 0 };
-static int g_room_set;
+static bpr_room g_room = { 0, 1, 0 };   /* the room the reverb uses, under g_room_lock */
 static bpr_reverb_state g_reverb;       /* static: nothing allocated on the audio thread */
+static uint64_t g_room_ns;              /* time the estimate took on the drawing path (BPR_ROOM_LOG) */
+
+/* The estimate itself runs on a thread of its own (room_work), off the drawing path: at each
+ * ROOM_EVERY-th present the frame's triangles are handed over in g_job, whose buffers swap with
+ * the drawing path's. A present that finds the last one still being worked on waits for it, so
+ * every estimate is made, in order, as on the drawing path. Without the thread, room_work runs
+ * there. */
+typedef struct {
+    bpr_acv *acv;                       /* the triangles handed over, as room_keep kept them */
+    float *acw, *acl;
+    int n, nw, xf, gen;                 /* xf: view, proj, up and upv were known */
+    float view[12], proj[16], up[3], upv[3], s;
+    double ms;                          /* the drawing path's share, for the log */
+} room_job;
+static room_job g_job;
+static SDL_Thread *g_room_th;
+static SDL_Mutex *g_room_mu;
+static SDL_Condition *g_room_cv;
+static int g_job_full, g_room_quit;     /* under g_room_mu */
+static bpr_world *g_world;              /* the room's thread's from here on */
+static bpr_room g_room_eased = { 0, 1, 0 };
+static int g_room_set, g_room_wseen;    /* wseen: the generation the world belongs to */
 
 static float room_upm(void) {
     const Uint32 b = SDL_GetAtomicU32(&g_room_upm);
@@ -307,10 +327,8 @@ void bpr_backend_room(float units_per_metre) {
 static int room_sync(void) {
     const int gen = SDL_GetAtomicInt(&g_room_gen);
     if (gen != g_room_seen) {
-        g_nac = g_naw = g_room_ntgt = g_room_ovf = g_room_set = 0;
-        g_room_eased = (bpr_room){ 0, 1, 0 };
-        bpr_world_clear(g_world);
-        g_room_seen = gen;
+        g_nac = g_naw = g_room_ntgt = g_room_ovf = 0;
+        g_room_seen = gen;              /* the room's thread starts afresh at it too */
     }
     return gen;
 }
@@ -349,15 +367,26 @@ static void room_keep(int prim, const psp_vertex *v, int count, const psp_draw_s
     if (bpr_room_at_eye(st->xf->view, st->xf->world, 1.0f / upm)) return;   /* a sky round the camera */
     if (prim != PSP_PRIM_TRIANGLES && prim != PSP_PRIM_TRIANGLE_STRIP && prim != PSP_PRIM_TRIANGLE_FAN) return;
     if (g_room_tick % ROOM_EVERY) return;  /* not a frame the room is estimated from */
+    const uint64_t t0 = SDL_GetTicksNS();
     if (!g_acv) {
+        if (g_room_mu) {                /* g_job's buffers are set here: none being worked on */
+            SDL_LockMutex(g_room_mu);
+            while (g_job_full) SDL_WaitCondition(g_room_cv, g_room_mu);
+            SDL_UnlockMutex(g_room_mu);
+        }
         g_acv = malloc(sizeof *g_acv * 3 * ROOM_TRIS);
         g_actgt = malloc(sizeof *g_actgt * ROOM_TRIS);
         g_acw = malloc(sizeof *g_acw * 9 * ROOM_TRIS);
         g_acl = malloc(sizeof *g_acl * 9 * ROOM_TRIS);
         g_awtgt = malloc(sizeof *g_awtgt * ROOM_TRIS);
-        if (!g_acv || !g_actgt || !g_acw || !g_acl || !g_awtgt) {
+        g_job.acv = malloc(sizeof *g_job.acv * 3 * ROOM_TRIS);     /* the set the room's thread works on */
+        g_job.acw = malloc(sizeof *g_job.acw * 9 * ROOM_TRIS);
+        g_job.acl = malloc(sizeof *g_job.acl * 9 * ROOM_TRIS);
+        if (!g_acv || !g_actgt || !g_acw || !g_acl || !g_awtgt || !g_job.acv || !g_job.acw || !g_job.acl) {
             free(g_acv), free(g_actgt), free(g_acw), free(g_acl), free(g_awtgt);
+            free(g_job.acv), free(g_job.acw), free(g_job.acl);
             g_acv = NULL, g_actgt = NULL, g_acw = NULL, g_acl = NULL, g_awtgt = NULL;
+            g_job.acv = NULL, g_job.acw = NULL, g_job.acl = NULL;
             return;
         }
     }
@@ -417,6 +446,89 @@ static void room_keep(int prim, const psp_vertex *v, int count, const psp_draw_s
         memcpy(g_room_proj[slot], st->xf->proj, sizeof g_room_proj[slot]);
         g_room_has_xf[slot] = 1;
     }
+    g_room_ns += SDL_GetTicksNS() - t0;
+}
+
+/* On the room's thread (or the drawing path, without it): the world kept across frames, and rays
+ * from the camera in every direction through it, or the view alone until enough is kept (or out of
+ * memory); eased into the room the reverb uses. */
+static void room_work(const room_job *j) {
+    const uint64_t t0 = SDL_GetTicksNS();
+    if (j->gen != g_room_wseen) {       /* turned off since: start afresh */
+        bpr_world_clear(g_world);
+        g_room_eased = (bpr_room){ 0, 1, 0 };
+        g_room_set = 0;
+        g_room_wseen = j->gen;
+    }
+    bpr_room e = { 0, 1, 0 };
+    if (!g_world) g_world = bpr_world_new(WORLD_TRIS);
+    int ok = 0, cut = 0;
+    if (g_world && j->xf) {
+        cut = bpr_world_update(g_world, j->acw, j->acl, j->nw, j->view, j->proj, j->up, j->s);
+        ok = bpr_world_room(g_world, &e);
+    }
+    if (!ok) e = bpr_room_estimate(j->acv, j->n, 480, 272, j->xf ? j->upv : NULL);
+    static int log = -1;                /* BPR_ROOM_LOG=1: how it was measured, about once a second */
+    static unsigned logged;
+    if (log < 0) log = SDL_getenv("BPR_ROOM_LOG") != NULL;
+    if (log && (cut || logged++ % 16 == 0))
+        SDL_Log("bpr room: %s, %d triangles drawn, %d kept%s: %.1f m, %.0f%% open, decay %.2f s (%.2f ms on the drawing path, %.2f %s)",
+                ok ? "rays" : "view", j->nw, bpr_world_count(g_world), cut ? " (a new place)" : "", e.size, e.open * 100, e.decay,
+                j->ms, (double)(SDL_GetTicksNS() - t0) / 1e6, g_room_th ? "on the room's thread" : "more on it");
+    const float k = g_room_set ? 0.45f : 1.0f;     /* about 0.15 a frame */
+    g_room_eased.size += (e.size - g_room_eased.size) * k;
+    g_room_eased.open += (e.open - g_room_eased.open) * k;
+    g_room_eased.decay += (e.decay - g_room_eased.decay) * k;
+    g_room_set = 1;
+    SDL_LockSpinlock(&g_room_lock);
+    if (SDL_GetAtomicInt(&g_room_gen) == j->gen && room_upm() > 0) g_room = g_room_eased;  /* not turned off meanwhile */
+    SDL_UnlockSpinlock(&g_room_lock);
+}
+
+static int SDLCALL room_worker(void *unused) {
+    (void)unused;
+    SDL_LockMutex(g_room_mu);
+    for (;;) {
+        while (!g_job_full && !g_room_quit) SDL_WaitCondition(g_room_cv, g_room_mu);
+        if (!g_job_full) break;         /* told to stop, nothing left to do */
+        SDL_UnlockMutex(g_room_mu);
+        room_work(&g_job);
+        SDL_LockMutex(g_room_mu);
+        g_job_full = 0;
+        SDL_BroadcastCondition(g_room_cv);
+    }
+    SDL_UnlockMutex(g_room_mu);
+    return 0;
+}
+
+/* The room's thread, started at the first estimate; 0 if it can't be (room_work then runs on the
+ * drawing path). */
+static int room_thread(void) {
+    static int failed;
+    if (g_room_th || failed) return g_room_th != NULL;
+    g_room_mu = SDL_CreateMutex();
+    g_room_cv = SDL_CreateCondition();
+    if (g_room_mu && g_room_cv) g_room_th = SDL_CreateThread(room_worker, "bpr room", NULL);
+    if (!g_room_th) {
+        SDL_Log("bpr: no thread for the room, estimated on the drawing path: %s", SDL_GetError());
+        SDL_DestroyCondition(g_room_cv), SDL_DestroyMutex(g_room_mu);
+        g_room_cv = NULL, g_room_mu = NULL;
+        failed = 1;
+    }
+    return g_room_th != NULL;
+}
+
+/* At bpr_shutdown: the estimate being made finished, then the thread stopped. */
+static void room_stop(void) {
+    if (!g_room_th) return;
+    SDL_LockMutex(g_room_mu);
+    g_room_quit = 1;
+    SDL_BroadcastCondition(g_room_cv);
+    SDL_UnlockMutex(g_room_mu);
+    SDL_WaitThread(g_room_th, NULL);
+    SDL_DestroyCondition(g_room_cv), SDL_DestroyMutex(g_room_mu);
+    g_room_th = NULL, g_room_cv = NULL, g_room_mu = NULL;
+    g_room_quit = 0;
 }
 
 /* At a present of the picture at addr: the room from the triangles drawn into it, eased into the
@@ -424,7 +536,8 @@ static void room_keep(int prim, const psp_vertex *v, int count, const psp_draw_s
  * the room, and what was kept for the others, as they are. */
 static void room_frame(uint32_t addr) {
     const int gen = room_sync();
-    if (room_upm() <= 0) return;
+    const float upm = room_upm();       /* read once: it may be turned off while this waits below */
+    if (upm <= 0) return;
     const uint32_t shown = vram_addr(addr);
     int drawn = g_room_ovf;             /* the set overflowed: it may have been */
     int xf = -1;
@@ -437,6 +550,7 @@ static void room_frame(uint32_t addr) {
         /* shown again, or a picture copied rather than drawn: nothing new for it. A full buffer
          * nothing shown has used is let go, so the next frames are kept. */
         if (g_nac >= ROOM_TRIS || g_naw >= ROOM_TRIS) g_nac = g_naw = g_room_ntgt = 0;
+        g_room_ns = 0;
         return;
     }
     g_room_ntgt = g_room_ovf = 0;
@@ -444,6 +558,7 @@ static void room_frame(uint32_t addr) {
         g_nac = g_naw = 0;
         return;
     }
+    const uint64_t t0 = SDL_GetTicksNS();
     int n = 0, nw = 0;
     for (int t = 0; t < g_nac; t++)     /* those drawn into another target (a shadow map, say) out */
         if (g_actgt[t] == shown) {
@@ -458,12 +573,7 @@ static void room_frame(uint32_t addr) {
             }
             nw++;
         }
-    /* The world kept across frames, and rays from the camera in every direction through it; the
-     * view alone until enough is kept (or out of memory). */
-    bpr_room e = { 0, 1, 0 };
-    if (!g_world) g_world = bpr_world_new(WORLD_TRIS);
-    int ok = 0, cut = 0;
-    float up[3] = { 0, 1, 0 }, upv[3];  /* world space, and view space */
+    float up[3] = { 0, 1, 0 }, upv[3] = { 0, 1, 0 };   /* world space, and view space */
     if (xf >= 0) {
         const float *u = g_room_upsum[xf], l = sqrtf(u[0] * u[0] + u[1] * u[1] + u[2] * u[2]);
         if (l > 0 && isfinite(l))
@@ -471,26 +581,34 @@ static void room_frame(uint32_t addr) {
         const float *v = g_room_view[xf];
         for (int j = 0; j < 3; j++) upv[j] = v[j] * up[0] + v[3 + j] * up[1] + v[6 + j] * up[2];
     }
-    if (g_world && xf >= 0) {
-        cut = bpr_world_update(g_world, g_acw, g_acl, nw, g_room_view[xf], g_room_proj[xf], up, 1.0f / room_upm());
-        ok = bpr_world_room(g_world, &e);
+    const int th = room_thread();
+    if (th) {                           /* the last estimate done before its buffers are taken */
+        SDL_LockMutex(g_room_mu);
+        while (g_job_full) SDL_WaitCondition(g_room_cv, g_room_mu);
+        SDL_UnlockMutex(g_room_mu);
     }
-    if (!ok) e = bpr_room_estimate(g_acv, n, 480, 272, xf >= 0 ? upv : NULL);
-    static int log = -1;                /* BPR_ROOM_LOG=1: how it was measured, about once a second */
-    static unsigned logged;
-    if (log < 0) log = SDL_getenv("BPR_ROOM_LOG") != NULL;
-    if (log && (cut || logged++ % 16 == 0))
-        SDL_Log("bpr room: %s, %d triangles drawn, %d kept%s: %.1f m, %.0f%% open, decay %.2f s", ok ? "rays" : "view",
-                nw, bpr_world_count(g_world), cut ? " (a new place)" : "", e.size, e.open * 100, e.decay);
+    bpr_acv *const av = g_job.acv;      /* this frame's buffers to the job, the job's to fill next */
+    float *const aw = g_job.acw, *const al = g_job.acl;
+    g_job.acv = g_acv, g_job.acw = g_acw, g_job.acl = g_acl;
+    g_acv = av, g_acw = aw, g_acl = al;
+    g_job.n = n, g_job.nw = nw, g_job.xf = xf >= 0, g_job.gen = gen, g_job.s = 1.0f / upm;
+    if (xf >= 0) {
+        memcpy(g_job.view, g_room_view[xf], sizeof g_job.view);
+        memcpy(g_job.proj, g_room_proj[xf], sizeof g_job.proj);
+    }
+    memcpy(g_job.up, up, sizeof up);
+    memcpy(g_job.upv, upv, sizeof upv);
     g_nac = g_naw = 0;
-    const float k = g_room_set ? 0.45f : 1.0f;     /* about 0.15 a frame */
-    g_room_eased.size += (e.size - g_room_eased.size) * k;
-    g_room_eased.open += (e.open - g_room_eased.open) * k;
-    g_room_eased.decay += (e.decay - g_room_eased.decay) * k;
-    g_room_set = 1;
-    SDL_LockSpinlock(&g_room_lock);
-    if (SDL_GetAtomicInt(&g_room_gen) == gen && room_upm() > 0) g_room = g_room_eased;  /* not turned off meanwhile */
-    SDL_UnlockSpinlock(&g_room_lock);
+    g_job.ms = (double)(g_room_ns + SDL_GetTicksNS() - t0) / 1e6;
+    g_room_ns = 0;
+    if (!th) {
+        room_work(&g_job);
+        return;
+    }
+    SDL_LockMutex(g_room_mu);
+    g_job_full = 1;
+    SDL_BroadcastCondition(g_room_cv);
+    SDL_UnlockMutex(g_room_mu);
 }
 
 void bpr_backend_anisotropy(int samples) { SDL_SetAtomicInt(&g_aniso, samples < 1 ? 1 : samples > 16 ? 16 : samples); }
@@ -3255,6 +3373,7 @@ static void bpr_shutdown(void) {
     SDL_SetAtomicInt(&g_pipe_stop, 1);
     if (g_pipe_th) SDL_WaitThread(g_pipe_th, NULL);     /* after the one it's making */
     g_pipe_th = NULL;
+    room_stop();
     psp_render_software.shutdown();
 }
 
