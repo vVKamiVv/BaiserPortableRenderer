@@ -3,7 +3,7 @@
 BaiserPortableRenderer follows [semantic versioning](https://semver.org/) with `include/bpr/bpr.h`
 and `include/bpr/platform.h` as the contract. Before 1.0, a minor version may also change the API.
 
-## Unreleased
+## 0.1.2 (2026-12-10)
 
 ### Fixed
 - Drawn larger, text, menus and logos no longer show thin lines at their edges, nor blur: a 2D
