@@ -5,6 +5,15 @@ and `include/bpr/platform.h` as the contract. Before 1.0, a minor version may al
 
 ## Unreleased
 
+### Pipeline list (opt-in)
+- `bpr_backend_pipeline_cache(path)`: the pipelines a game makes are listed in a file, and the
+  next start makes them on a thread in the background, so the first use of an effect doesn't
+  wait for its pipeline (up to 0.7 s each on Vulkan with the driver's cache empty). The thread
+  takes the draw lock only to look up and add, and the backend's shutdown stops it. Keys are
+  checked on load (hex digits only, no SDL INVALID enum where the field is used), at most 128
+  are kept, a file over 4 KB or a damaged one starts afresh, and an unwritable one gets nothing added. The report gives the time
+  spent making pipelines while drawing and at start. `bpr_demo --pipes FILE` uses it.
+
 ### Geometry-aware reverb (opt-in)
 - `bpr_backend_room(units_per_metre)`: each frame's opaque 3D triangles, sampled at 16 x 9 points
   through the screen as rays from the camera meet them, give the room's size, openness and decay

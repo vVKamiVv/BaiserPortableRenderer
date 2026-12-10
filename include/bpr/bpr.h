@@ -73,6 +73,16 @@ void bpr_backend_texture_packs(const char *const *dirs, int n);
  * per-game file from its [games] section. */
 void bpr_backend_game(const char *disc_id);
 
+/* Before init: a file to keep the game's list of pipelines in (one per draw
+ * state the GPU needs: blending, depth, write mask), NULL for none. Each one
+ * made while the game draws goes on the list; at the next init a thread makes
+ * the listed ones in the background, so the first draw that needs one doesn't
+ * wait for it to be compiled (up to most of a second each on Vulkan, after a
+ * driver or renderer update empties the driver's own cache). One file per
+ * game; a damaged one, or one from another version, starts afresh. The
+ * backend's shutdown stops that thread: call it before exiting. */
+void bpr_backend_pipeline_cache(const char *path);
+
 /* Before init: frames in between the game's (on), so a display faster than
  * the game's frame rate gets a new picture every refresh. Each frame the game
  * shows is kept; the window draws it again for each refresh, either with
