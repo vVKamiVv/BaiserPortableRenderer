@@ -346,6 +346,7 @@ static void room_keep(int prim, const psp_vertex *v, int count, const psp_draw_s
         } else g_room_ovf = 1;
     }
     if (!st->xf || st->clear || !st->ztest || !st->zwrite) return;
+    if (bpr_room_at_eye(st->xf->view, st->xf->world, 1.0f / upm)) return;   /* a sky round the camera */
     if (prim != PSP_PRIM_TRIANGLES && prim != PSP_PRIM_TRIANGLE_STRIP && prim != PSP_PRIM_TRIANGLE_FAN) return;
     if (g_room_tick % ROOM_EVERY) return;  /* not a frame the room is estimated from */
     if (!g_acv) {

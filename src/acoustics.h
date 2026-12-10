@@ -24,6 +24,12 @@ typedef struct {
  * unless floor fills all but an eighth of it (looking down: then floor counts as before). */
 bpr_room bpr_room_estimate(const bpr_acv *v, int n, int width, int height, const float up[3]);
 
+/* Whether a model drawn through view (the GE's order, in the game's units; s metres to a unit) and
+ * world sits with its origin at the eye, within a centimetre: a sky that follows the camera, as
+ * games draw theirs (God of War: a dome a few metres round, depth written), not part of a room. A
+ * room kept from it would close every ray. */
+int bpr_room_at_eye(const float view[12], const float world[12], float s);
+
 /* The world as the game has drawn it, kept across frames, and rays cast through it from the
  * camera in every direction: the room heard where the camera is, sky overhead and walls behind it
  * included, which a sample of the view alone can't see. Triangles are in world space, in metres;
