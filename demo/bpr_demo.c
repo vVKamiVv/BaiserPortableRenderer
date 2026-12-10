@@ -409,6 +409,22 @@ static void gpu_paths(float t) {
     bpr_backend.draw(PSP_PRIM_SPRITES, lv, 2, &lx);
 }
 
+/* --paths: an image drawn in strips, as PSP games draw movies: 4 triangle strips side by side,
+ * each 16 pixels wide and a quarter of the texture, 1:1. With MSAA the left strip, moved a
+ * sixteenth (prims.c), covers samples in the right one's first column: they must still be
+ * drawn, or a dark line shows where the strips meet. */
+static void strips(void) {
+    psp_draw_state st = textured(TEX_FLOOR, 64);
+    st.zaddr = 0;
+    st.zbw = 0;
+    for (int i = 0; i < 4; i++) {
+        const float x = 200 + 16.0f * i, u = 16.0f * i;
+        const psp_vertex q[4] = { sv(x, 20, 0, u, 0, 0xFFFFFFFF), sv(x + 16, 20, 0, u + 16, 0, 0xFFFFFFFF),
+                                  sv(x, 84, 0, u, 64, 0xFFFFFFFF), sv(x + 16, 84, 0, u + 16, 64, 0xFFFFFFFF) };
+        bpr_backend.draw(PSP_PRIM_TRIANGLE_STRIP, q, 4, &st);
+    }
+}
+
 static void draw_frame(int f, int frames) {
     const float t = (float)f / (float)frames;  /* 0..1 over the loop */
     g_hall = g_audio && f >= frames / 2;
@@ -591,7 +607,10 @@ static void draw_frame(int f, int frames) {
         const psp_vertex sp[2] = { sv(sx - rad, sy - rad, c.z, 0, 0, col), sv(sx + rad, sy + rad, c.z, 32, 32, col) };
         bpr_backend.draw(PSP_PRIM_SPRITES, sp, 2, &pt);
     }
-    if (g_paths) gpu_paths(t);
+    if (g_paths) {
+        gpu_paths(t);
+        strips();
+    }
     bpr_backend.finish();
     bpr_backend.present(FB, 512, 3);
 }
