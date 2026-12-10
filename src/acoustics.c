@@ -13,16 +13,32 @@
 
 static const bpr_room NONE = { 0, 1, 0 };
 
-bpr_room bpr_room_estimate(const bpr_acv *v, int n, int width, int height) {
+/* Whether the triangle, seen from the camera at the origin, faces up: its normal turned toward
+ * the camera within about 45 degrees of up. */
+static int faces_up(const bpr_acv *a, const bpr_acv *b, const bpr_acv *c, const float up[3]) {
+    if (!up) return 0;
+    const float e[3] = { b->p[0] - a->p[0], b->p[1] - a->p[1], b->p[2] - a->p[2] };
+    const float f[3] = { c->p[0] - a->p[0], c->p[1] - a->p[1], c->p[2] - a->p[2] };
+    float nv[3] = { e[1] * f[2] - e[2] * f[1], e[2] * f[0] - e[0] * f[2], e[0] * f[1] - e[1] * f[0] };
+    if (nv[0] * a->p[0] + nv[1] * a->p[1] + nv[2] * a->p[2] > 0)
+        for (int k = 0; k < 3; k++) nv[k] = -nv[k];         /* toward the camera */
+    const float d = nv[0] * up[0] + nv[1] * up[1] + nv[2] * up[2];
+    const float nn = nv[0] * nv[0] + nv[1] * nv[1] + nv[2] * nv[2], uu = up[0] * up[0] + up[1] * up[1] + up[2] * up[2];
+    return d > 0 && d * d > 0.5f * nn * uu;                  /* cos > 0.707; NaN: not floor */
+}
+
+bpr_room bpr_room_estimate(const bpr_acv *v, int n, int width, int height, const float up[3]) {
     if (width <= 0 || height <= 0) return NONE;
     float best[GX * GY];
-    for (int i = 0; i < GX * GY; i++) best[i] = FAR;
+    unsigned char floor_at[GX * GY];
+    for (int i = 0; i < GX * GY; i++) best[i] = FAR, floor_at[i] = 0;
     const float cw = (float)width / GX, ch = (float)height / GY;
     long tests = 0;
     for (int t = 0; t < n && tests < BUDGET; t++) {
         const bpr_acv *a = &v[3 * t], *b = a + 1, *c = a + 2;
         const float area = (b->sx - a->sx) * (c->sy - a->sy) - (c->sx - a->sx) * (b->sy - a->sy);
         if (!isfinite(area) || area == 0) continue;
+        int is_floor = -1;                                  /* worked out once it covers a point */
         const float x0 = fminf(a->sx, fminf(b->sx, c->sx)), x1 = fmaxf(a->sx, fmaxf(b->sx, c->sx));
         const float y0 = fminf(a->sy, fminf(b->sy, c->sy)), y1 = fmaxf(a->sy, fmaxf(b->sy, c->sy));
         /* off screen, or NaN: no sample point in it (and the casts below stay in range) */
@@ -48,16 +64,26 @@ bpr_room bpr_room_estimate(const bpr_acv *v, int n, int width, int height) {
                     d += q * q;
                 }
                 d = sqrtf(d) / ws;
-                if (d < best[j * GX + i]) best[j * GX + i] = d;
+                if (d < best[j * GX + i]) {
+                    if (is_floor < 0) is_floor = faces_up(a, b, c, up);
+                    best[j * GX + i] = d;
+                    floor_at[j * GX + i] = (unsigned char)is_floor;
+                }
             }
     }
-    int hits = 0;
+    int floors = 0;
+    for (int i = 0; i < GX * GY; i++) floors += best[i] < FAR && floor_at[i];
+    const int skip = GX * GY - floors >= GX * GY / 8;      /* enough of the view isn't floor */
+    int hits = 0, points = 0;
     float sum = 0;
-    for (int i = 0; i < GX * GY; i++)
+    for (int i = 0; i < GX * GY; i++) {
+        if (skip && best[i] < FAR && floor_at[i]) continue;
+        points++;
         if (best[i] < FAR) { hits++; sum += best[i]; }
+    }
     if (!hits) return NONE;
     bpr_room r;
-    r.open = 1.0f - (float)hits / (GX * GY);
+    r.open = 1.0f - (float)hits / (float)points;
     r.size = sum / (float)hits;
     /* Eyring: RT60 = 0.161 V / (-S ln(1 - a)), with the mean free path 4V / S taken as the mean
      * distance, and what is open as a surface that absorbs all. */

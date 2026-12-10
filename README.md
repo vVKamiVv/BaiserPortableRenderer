@@ -389,9 +389,12 @@ when the camera hook moved it) half a frame later.
 triangles: transformed, depth tested and written, not culled, drawn into the picture then
 shown. At each present after new draws it samples them at 16 x 9 points through the screen, as
 rays from the camera would meet them (each point's nearest triangle, its distance interpolated
-as the GPU interpolates, perspective correct). The mean distance gives the room's size; the
-points that meet nothing within 100 m how open it is; the two give a decay time (Eyring's
-formula, one absorption for every surface). The estimate eases over a few frames.
+as the GPU interpolates, perspective correct). A point whose triangle faces up (the world's +y,
+from the game's view matrix) is floor, which encloses nothing: the room is the rest of the view,
+so open ground under the sky is open and a street between walls part open, unless floor fills all
+but an eighth of the view (a camera looking down), when it counts. The mean distance gives the
+room's size; the points that meet nothing within 100 m how open it is; the two give a decay time
+(Eyring's formula, one absorption for every surface). The estimate eases over a few frames.
 
 `bpr_reverb(send, mix, frames, rate)` runs the sound a host sends to it (on the PSP, the voices
 a game gives a reverb send) through a reverb in the manner of Freeverb, set by that room, and adds
@@ -406,8 +409,9 @@ With psprecomp, `psp_sas_set_effect(bpr_reverb)` feeds it the reverb sends a gam
 voices, and the game's effect volume and on/off switches still apply to what comes back. Tried in
 a local Monster Hunter Freedom Unite build (100 of its units to the metre): in the player's house
 it gives a room of about 6 to 7.6 m, closed, a decay of 0.85 to 1.06 s, and a reverb about 10 dB
-under the game's dry SAS mix; other places in the game were not tried. It is not yet shipped in a
-game.
+under the game's dry SAS mix. In Pokke village, before floor was left out, it read 9 to 16 m and
+only 3 to 22% open, nearly as closed as the house: the ground had counted as a wall. It is not yet
+shipped in a game.
 
 ## Roadmap
 
@@ -470,8 +474,8 @@ absolute-difference blend and an XOR logic op (which read their target), and a r
 buffer after the frame (copied back). The report at the end counts each. `--audio WAV` turns on
 the geometry-aware reverb: for the second half of the loop a hall closes round the scene, a ping
 every half second goes through the reverb, the sound is saved as 44.1 kHz stereo WAV, and the
-room and the reverb's tail in each half are printed (in the open about 18 m, a third open, a
-1 s decay; in the hall about 22 m, closed, 3 s, its tail 7 to 9 times louder).
+room and the reverb's tail in each half are printed (in the open about 11 m, two thirds open, a
+0.3 s decay; in the hall about 28 m, closed, 3.9 s, its tail some 200 times louder).
 `--pipes FILE` keeps the pipeline list there (a second run makes them at start).
 `tools/demo_pack.py` makes the texture pack shown above from the demo's own textures at 8 times
 their size (its header gives the steps).

@@ -120,14 +120,15 @@ uint32_t *bpr_backend_screenshot(int *w, int *h);
  * it off and makes the room open again), the backend keeps each frame's opaque 3D triangles
  * (transformed, depth tested and written, not culled, drawn into the picture then presented)
  * and, at each present that follows new draws, samples them at 16 x 9 points through the screen
- * as rays from the camera meet them. What it finds sets a reverb for the sound a host sends to
+ * as rays from the camera meet them; floor (what faces the world's +y) encloses nothing unless it
+ * fills nearly the whole view. What it finds sets a reverb for the sound a host sends to
  * it (a game's reverb sends). Only what the camera sees is sampled, and a triangle with a corner
  * behind the eye is left out, not clipped. Before or after init, from any thread. */
 void bpr_backend_room(float units_per_metre);
 
 typedef struct {
-    float size;     /* the mean distance to what the rays met, in metres */
-    float open;     /* the share of rays that met nothing within 100 m, 0 to 1 */
+    float size;     /* the mean distance to what the rays met, floor aside, in metres */
+    float open;     /* the share of rays, floor aside, that met nothing within 100 m, 0 to 1 */
     float decay;    /* the reverb's decay to -60 dB, in seconds (0: none) */
 } bpr_room;
 

@@ -222,7 +222,10 @@ seconds), from any thread.
 
 What it can't know: only what the camera sees is sampled, so a room behind the camera counts
 only once it comes into view; triangles with a corner behind the eye are left out, not clipped,
-so a big floor quad running under the camera can leave a gap; every surface absorbs the same.
+so a big wall or ceiling quad reaching behind the camera can leave a gap; every surface absorbs
+the same. Floor is told by facing the world's +y, taken from the view matrix: a game whose world
+is up along another axis gets walls facing +y left out as floor (reading a little more open)
+and its real floor counted as before.
 
 ## Testing a new game
 

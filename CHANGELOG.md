@@ -23,7 +23,9 @@ and `include/bpr/platform.h` as the contract. Before 1.0, a minor version may al
 ### Geometry-aware reverb (opt-in)
 - `bpr_backend_room(units_per_metre)`: each frame's opaque 3D triangles, sampled at 16 x 9 points
   through the screen as rays from the camera meet them, give the room's size, openness and decay
-  (`bpr_backend_room_now`).
+  (`bpr_backend_room_now`). Floor (a surface facing the world's +y) encloses nothing, so open
+  ground reads as open: in Monster Hunter Freedom Unite's village the floor had made it read as
+  nearly closed (3 to 22% open), close to a house.
 - `bpr_reverb(send, mix, frames, rate)`: the sound a host sends to it through a Freeverb-style
   reverb set by that room, added into its mix. `test_acoustics` checks the estimate and the
   reverb without a GPU.

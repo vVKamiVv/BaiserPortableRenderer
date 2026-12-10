@@ -262,6 +262,8 @@ static bpr_acv *g_acv;                  /* the frame's triangles, 3 vertices eac
 static uint32_t *g_actgt;               /* the target each was drawn into */
 static int g_nac;                       /* triangles kept */
 static uint32_t g_room_tgt[16];         /* the targets drawn into since the last present */
+static float g_room_up[16][3];          /* each one's world +y in view space, from its last draw that kept triangles */
+static int g_room_has_up[16];
 static int g_room_ntgt, g_room_ovf;     /* ovf: more targets than the set holds */
 static SDL_SpinLock g_room_lock;
 static bpr_room g_room = { 0, 1, 0 }, g_room_eased = { 0, 1, 0 };
@@ -320,11 +322,15 @@ static void room_keep(int prim, const psp_vertex *v, int count, const psp_draw_s
     const float upm = room_upm();
     if (upm <= 0) return;
     const uint32_t tgt = vram_addr(target);
-    int seen = 0;
-    for (int i = 0; i < g_room_ntgt; i++) seen |= g_room_tgt[i] == tgt;
-    if (!seen) {
-        if (g_room_ntgt < 16) g_room_tgt[g_room_ntgt++] = tgt;
-        else g_room_ovf = 1;
+    int slot = -1;
+    for (int i = 0; i < g_room_ntgt && slot < 0; i++)
+        if (g_room_tgt[i] == tgt) slot = i;
+    if (slot < 0) {
+        if (g_room_ntgt < 16) {
+            slot = g_room_ntgt++;
+            g_room_tgt[slot] = tgt;
+            g_room_has_up[slot] = 0;
+        } else g_room_ovf = 1;
     }
     if (!st->xf || st->clear || !st->ztest || !st->zwrite) return;
     if (prim != PSP_PRIM_TRIANGLES && prim != PSP_PRIM_TRIANGLE_STRIP && prim != PSP_PRIM_TRIANGLE_FAN) return;
@@ -337,6 +343,7 @@ static void room_keep(int prim, const psp_vertex *v, int count, const psp_draw_s
     float m[12];
     bpr_mat_mul(st->xf->view, st->xf->world, m);
     const float s = 1.0f / upm;
+    const int kept0 = g_nac;
     const int n = prim == PSP_PRIM_TRIANGLES ? count / 3 : count - 2;
     for (int t = 0; t < n && g_nac < ROOM_TRIS; t++) {
         const int k[3] = { prim == PSP_PRIM_TRIANGLES ? 3 * t : prim == PSP_PRIM_TRIANGLE_FAN ? 0 : t,
@@ -360,6 +367,13 @@ static void room_keep(int prim, const psp_vertex *v, int count, const psp_draw_s
         }
         g_actgt[g_nac++] = tgt;
     }
+    /* The world's up, taken as +y (as the PSP's games build their worlds): where the view matrix
+     * turns it, for this target, from a draw that kept triangles. The estimate treats surfaces
+     * facing it as floor. */
+    if (slot >= 0 && g_nac > kept0) {
+        for (int e = 0; e < 3; e++) g_room_up[slot][e] = st->xf->view[3 + e];
+        g_room_has_up[slot] = 1;
+    }
 }
 
 /* At a present of the picture at addr: the room from the triangles drawn into it, eased into the
@@ -370,7 +384,16 @@ static void room_frame(uint32_t addr) {
     if (room_upm() <= 0) return;
     const uint32_t shown = vram_addr(addr);
     int drawn = g_room_ovf;             /* the set overflowed: it may have been */
-    for (int i = 0; i < g_room_ntgt; i++) drawn |= g_room_tgt[i] == shown;
+    float up[3];
+    int has_up = 0;
+    for (int i = 0; i < g_room_ntgt; i++)
+        if (g_room_tgt[i] == shown) {
+            drawn = 1;
+            if (g_room_has_up[i]) {
+                for (int e = 0; e < 3; e++) up[e] = g_room_up[i][e];
+                has_up = 1;
+            }
+        }
     if (!drawn) {
         /* shown again, or a picture copied rather than drawn: nothing new for it. A full buffer
          * nothing shown has used is let go, so the next frames are kept. */
@@ -384,7 +407,7 @@ static void room_frame(uint32_t addr) {
             if (n != t) memmove(&g_acv[3 * n], &g_acv[3 * t], sizeof *g_acv * 3);
             n++;
         }
-    const bpr_room e = bpr_room_estimate(g_acv, n, 480, 272);
+    const bpr_room e = bpr_room_estimate(g_acv, n, 480, 272, has_up ? up : NULL);
     g_nac = 0;
     const float k = g_room_set ? 0.15f : 1.0f;
     g_room_eased.size += (e.size - g_room_eased.size) * k;
