@@ -64,8 +64,11 @@ int bpr_world_update(bpr_world *w, const float *tri, const float *local, int n, 
 
 /* The room at the camera of the last update: 128 rays in every direction, through the kept
  * triangles out to 100 m. A ray that meets a surface facing up (within 45 degrees) has met the
- * floor, which encloses nothing, and is left out; of the rest, one that meets nothing is open, and
- * the others' mean distance is the size. Returns 0, leaving *r, while fewer than 32 triangles are
+ * floor, which encloses nothing, and is left out. Of the rest, one that meets nothing is open where
+ * the game showed that way (in view at an update since a new place); one never in view counts by
+ * how much of the sky is open overhead (rays within 45 degrees of up meeting a surface that faces
+ * down are a roof): under one it more likely meets a wall the game hasn't drawn. The others' mean
+ * distance is the size. Returns 0, leaving *r, while fewer than 32 triangles are
  * kept or the camera is unknown. */
 int bpr_world_room(bpr_world *w, bpr_room *r);
 

@@ -71,19 +71,28 @@ void bpr_backend_anisotropy(int samples);
  * BPR_SOFTWARE). */
 void bpr_backend_widescreen(float max_aspect);
 
+/* Where widescreen puts 2D (a HUD), from any thread at any time:
+ * BPR_HUD_MIDDLE, the default, keeps it at the PSP's aspect in the middle;
+ * BPR_HUD_EDGES keeps each draw wholly in the left or right 40% of the screen
+ * at that edge of the wider screen, and the rest in the middle. For a game
+ * whose HUD hugs the screen's edges; a line of text drawn a letter at a time
+ * across that 40% mark would come apart. Before init, the BPR_WIDE_HUD
+ * environment variable (middle or edges) sets it. */
+enum { BPR_HUD_MIDDLE = 0, BPR_HUD_EDGES = 1 };
+void bpr_backend_widescreen_hud(int mode);
+
 /* Texture upscaling without a pack, from any thread at any time: the game's
  * textures, every mip level, drawn `factor` times larger each way (2 to 4; 0
  * or 1 off, the default), through an edge-directed filter in the manner of
- * xBR as each is decoded: diagonal edges smoothed, gradients, straight edges
- * and text kept as they were. It runs on the game's thread, within about 3 ms
- * of a frame, except that one larger texture a frame may take up to about
- * 100 ms: a texture that doesn't fit is drawn at the game's size first and
- * filtered once it has held still for 30 frames (while new small textures
- * keep filling a frame's share, it waits), as is one rewritten within 60
- * frames of its last decode. Left unfiltered: a pack's images (which win),
- * videos, pictures the GPU drew, one past 16 MiB upscaled, and every texture
- * once the decoded textures hold 1 GiB. The filter makes in-between colours,
- * so a colour test keyed on an exact colour can leave a fringe, and a tight
+ * xBR: diagonal edges smoothed, gradients, straight edges and text kept as
+ * they were. Worker threads filter them (a quarter of the cores, 1 to 4), so
+ * the game's thread never waits: a texture is drawn at the game's size until
+ * its turn comes, a frame or a few later, and one rewritten within 60 frames
+ * of its last decode once it has held still for 30. Left at the game's size:
+ * a pack's images (which win), videos, pictures the GPU drew and textures
+ * over a buffer it draws into, textures drawn with a colour test (whose
+ * exact colours the filter's in-between ones would miss), one past 16 MiB
+ * upscaled, and every texture once the decoded textures hold 1 GiB. A tight
  * atlas can take a little of the next tile at its edges. A change decodes
  * every texture again. Before init, 0 leaves the BPR_UPSCALE environment
  * variable to set it. Off while the software draws (BPR_CHECK, BPR_SOFTWARE). */

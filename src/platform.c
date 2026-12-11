@@ -25,8 +25,8 @@ enum {
 #define STICK_DEAD   7849
 #define TRIGGER_DOWN (30 * 32767 / 255)
 
-void bpr_fit(int cw, int ch, int *x, int *y, int *w, int *h) {
-    const double a = bpr_backend_aspect();      /* W / H, or wider (widescreen) */
+/* bpr_fit for a picture of aspect a (W / H, or wider: widescreen). */
+static void fit_in(int cw, int ch, double a, int *x, int *y, int *w, int *h) {
     int fw = cw, fh = (int)((long long)cw * H / W);
     if (a > (double)W / H + 0.001) fh = (int)(cw / a + 0.5);
     if (fh > ch) { fh = ch; fw = a > (double)W / H + 0.001 ? (int)(ch * a + 0.5) : (int)((long long)ch * W / H); }
@@ -35,6 +35,8 @@ void bpr_fit(int cw, int ch, int *x, int *y, int *w, int *h) {
     *w = fw;
     *h = fh;
 }
+
+void bpr_fit(int cw, int ch, int *x, int *y, int *w, int *h) { fit_in(cw, ch, bpr_backend_aspect(), x, y, w, h); }
 
 void bpr_stick(int x, int y, uint8_t *ax, uint8_t *ay) {
     *ax = *ay = 128;
@@ -149,10 +151,35 @@ static void blit(SDL_GPUCommandBuffer *cmd, SDL_GPUTexture *src, int sw, int sh,
     SDL_BlitGPUTexture(cmd, &b);
 }
 
-/* Black, then the PSP picture scaled into the swapchain with its aspect.
- * SHARP is "sharp bilinear": a nearest-neighbour copy at the largest whole
- * multiple that fits, then a linear scale for the rest, so pixels stay square
- * and only their edges blend. */
+/* The picture src (480 x 272 times scale) into (x, y, w, h) of dst: through the post passes when
+ * any is on, else a plain scale. SHARP is "sharp bilinear": a nearest-neighbour copy at the
+ * largest whole multiple that fits (into *big, made or grown here), then a linear scale for the
+ * rest, so pixels stay square and only their edges blend. The window and a screenshot both draw
+ * through it, so they match. */
+static void draw_picture(SDL_GPUCommandBuffer *cmd, SDL_GPUDevice *dev, SDL_GPUTexture *src, int scale,
+                         SDL_GPUTexture *dst, SDL_GPUTextureFormat fmt, int x, int y, int w, int h, int filter,
+                         SDL_GPUTexture **big, int *big_w) {
+    const int pw = W * scale, ph = H * scale, k = h / ph;     /* the picture: scale x the PSP's */
+    bpr_post po;
+    if (post_now(&po, filter) && bpr_post_draw(cmd, dev, src, pw, ph, dst, fmt, x, y, w, h, &po) == 0) return;
+    if (filter == SHARP && k > 1 && *big_w != pw * k) {
+        if (*big) SDL_ReleaseGPUTexture(dev, *big);
+        const SDL_GPUTextureCreateInfo ti = {
+            .type = SDL_GPU_TEXTURETYPE_2D, .format = SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM,
+            .usage = SDL_GPU_TEXTUREUSAGE_SAMPLER | SDL_GPU_TEXTUREUSAGE_COLOR_TARGET,
+            .width = (Uint32)(pw * k), .height = (Uint32)(ph * k), .layer_count_or_depth = 1, .num_levels = 1 };
+        *big = SDL_CreateGPUTexture(dev, &ti);
+        *big_w = *big ? pw * k : 0;
+    }
+    if (filter == SHARP && k > 1 && *big) {
+        blit(cmd, src, pw, ph, *big, 0, 0, pw * k, ph * k, SDL_GPU_FILTER_NEAREST);
+        blit(cmd, *big, pw * k, ph * k, dst, x, y, w, h, SDL_GPU_FILTER_LINEAR);
+    } else {
+        blit(cmd, src, pw, ph, dst, x, y, w, h, filter == NEAREST ? SDL_GPU_FILTER_NEAREST : SDL_GPU_FILTER_LINEAR);
+    }
+}
+
+/* Black, then the PSP picture scaled into the swapchain with its aspect. */
 static void present(int filter) {
     static uint32_t px[W * H];
     SDL_GPUCommandBuffer *cmd = SDL_AcquireGPUCommandBuffer(g_dev);
@@ -167,7 +194,8 @@ static void present(int filter) {
      * frames in between, the newest one drawn again for now), else guest
      * VRAM uploaded. */
     int scale = 1;
-    SDL_GPUTexture *src = bpr_backend_frame(&scale);
+    float aspect = (float)W / H;
+    SDL_GPUTexture *src = bpr_backend_frame(&scale, &aspect);
     const int have = src || psp_display_read(px) == 0;
     if (!src && have) {
         src = g_tex;
@@ -188,31 +216,9 @@ static void present(int filter) {
     bpr_backend_window_aspect((float)sw_w / (float)sw_h);
     if (have) {
         int x, y, w, h;
-        bpr_fit((int)sw_w, (int)sw_h, &x, &y, &w, &h);
-        const int pw = W * scale, ph = H * scale, k = h / ph;     /* the picture: scale x the PSP's */
-        bpr_post po;
-        if (post_now(&po, filter) &&
-            bpr_post_draw(cmd, g_dev, src, pw, ph, sw, SDL_GetGPUSwapchainTextureFormat(g_dev, g_win), x, y, w, h, &po) == 0) {
-            SDL_SubmitGPUCommandBuffer(cmd);
-            return;
-        }
-        if (filter == SHARP && k > 1) {
-            if (g_big_w != pw * k) {
-                if (g_big) SDL_ReleaseGPUTexture(g_dev, g_big);
-                const SDL_GPUTextureCreateInfo ti = {
-                    .type = SDL_GPU_TEXTURETYPE_2D, .format = SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM,
-                    .usage = SDL_GPU_TEXTUREUSAGE_SAMPLER | SDL_GPU_TEXTUREUSAGE_COLOR_TARGET,
-                    .width = (Uint32)(pw * k), .height = (Uint32)(ph * k), .layer_count_or_depth = 1, .num_levels = 1 };
-                g_big = SDL_CreateGPUTexture(g_dev, &ti);
-                g_big_w = g_big ? pw * k : 0;
-            }
-        }
-        if (filter == SHARP && k > 1 && g_big) {
-            blit(cmd, src, pw, ph, g_big, 0, 0, pw * k, ph * k, SDL_GPU_FILTER_NEAREST);
-            blit(cmd, g_big, pw * k, ph * k, sw, x, y, w, h, SDL_GPU_FILTER_LINEAR);
-        } else {
-            blit(cmd, src, pw, ph, sw, x, y, w, h, filter == NEAREST ? SDL_GPU_FILTER_NEAREST : SDL_GPU_FILTER_LINEAR);
-        }
+        fit_in((int)sw_w, (int)sw_h, src == g_tex ? (double)W / H : aspect, &x, &y, &w, &h);
+        draw_picture(cmd, g_dev, src, src == g_tex ? 1 : scale, sw, SDL_GetGPUSwapchainTextureFormat(g_dev, g_win),
+                     x, y, w, h, filter, &g_big, &g_big_w);
     }
     SDL_SubmitGPUCommandBuffer(cmd);
 }
@@ -257,6 +263,9 @@ int bpr_window_open(const char *title, int scale) {
         g_tb = SDL_CreateGPUTransferBuffer(g_dev, &bi);
     }
     post_env();
+    int ww = 0, wh = 0;     /* widescreen's first frames draw at the window's aspect, not the widest */
+    if (g_win && SDL_GetWindowSizeInPixels(g_win, &ww, &wh) && ww > 0 && wh > 0)
+        bpr_backend_window_aspect((float)ww / (float)wh);
     if (g_tex && g_tb) {
         /* BPR_FULLSCREEN=1: start in borderless fullscreen (exclusive with 2), as F11 (Alt+Enter) would. */
         const char *fs = SDL_getenv("BPR_FULLSCREEN");
@@ -338,7 +347,8 @@ void bpr_window_run(int (*quit)(void)) {
                     SDL_SetAtomicInt(&g_filter, filter);
                     redraw = 1;
                 } else if (e.key.key == SDLK_F3) {      /* the look: none, CRT, LCD */
-                    SDL_SetAtomicInt(&g_look, (SDL_GetAtomicInt(&g_look) + 1) % 3);
+                    int l = SDL_GetAtomicInt(&g_look);  /* a host's bpr_window_post meanwhile is kept, then stepped */
+                    while (!SDL_CompareAndSwapAtomicInt(&g_look, l, (l + 1) % 3)) l = SDL_GetAtomicInt(&g_look);
                     redraw = 1;
                 }
                 break;
@@ -376,7 +386,8 @@ uint32_t *bpr_window_screenshot(int w, int h) {
     post_env();
     SDL_GPUDevice *dev = bpr_backend_device();
     int scale = 1;
-    SDL_GPUTexture *src = dev && w > 0 && h > 0 && w <= 16384 && h <= 16384 ? bpr_backend_picture(&scale) : NULL;
+    float aspect = (float)W / H;
+    SDL_GPUTexture *src = dev && w > 0 && h > 0 && w <= 16384 && h <= 16384 ? bpr_backend_picture(&scale, &aspect) : NULL;
     if (!src) return NULL;
     const SDL_GPUTextureCreateInfo ti = {
         .type = SDL_GPU_TEXTURETYPE_2D, .format = SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM,
@@ -387,16 +398,15 @@ uint32_t *bpr_window_screenshot(int w, int h) {
     SDL_GPUTransferBuffer *tb = dst ? SDL_CreateGPUTransferBuffer(dev, &bi) : NULL;
     SDL_GPUCommandBuffer *cmd = tb ? SDL_AcquireGPUCommandBuffer(dev) : NULL;
     uint32_t *px = NULL;
+    SDL_GPUTexture *big = NULL;         /* its own: the window's thread may be drawing with g_big */
+    int big_w = 0;
     if (cmd) {
         const SDL_GPUColorTargetInfo clear = { .texture = dst, .load_op = SDL_GPU_LOADOP_CLEAR,
                                                .store_op = SDL_GPU_STOREOP_STORE, .clear_color = { 0, 0, 0, 1 } };
         SDL_EndGPURenderPass(SDL_BeginGPURenderPass(cmd, &clear, 1, NULL));
         int x, y, fw, fh;
-        bpr_fit(w, h, &x, &y, &fw, &fh);
-        bpr_post po;
-        post_now(&po, SDL_GetAtomicInt(&g_filter));
-        if (bpr_post_draw(cmd, dev, src, W * scale, H * scale, dst, ti.format, x, y, fw, fh, &po) != 0)
-            blit(cmd, src, W * scale, H * scale, dst, x, y, fw, fh, SDL_GPU_FILTER_LINEAR);
+        fit_in(w, h, aspect, &x, &y, &fw, &fh);
+        draw_picture(cmd, dev, src, scale, dst, ti.format, x, y, fw, fh, SDL_GetAtomicInt(&g_filter), &big, &big_w);
         SDL_GPUCopyPass *copy = SDL_BeginGPUCopyPass(cmd);
         const SDL_GPUTextureRegion from = { .texture = dst, .w = (Uint32)w, .h = (Uint32)h, .d = 1 };
         const SDL_GPUTextureTransferInfo to = { .transfer_buffer = tb, .pixels_per_row = (Uint32)w, .rows_per_layer = (Uint32)h };
@@ -412,6 +422,7 @@ uint32_t *bpr_window_screenshot(int w, int h) {
             if (m) SDL_UnmapGPUTransferBuffer(dev, tb);
         }
     }
+    if (big) SDL_ReleaseGPUTexture(dev, big);
     if (tb) SDL_ReleaseGPUTransferBuffer(dev, tb);
     if (dst) SDL_ReleaseGPUTexture(dev, dst);
     return px;

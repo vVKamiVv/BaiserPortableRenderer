@@ -113,10 +113,15 @@ float3 sharpen(float2 p, float amount) {
 }
 
 float4 ps_post(VSO i) : SV_Target {
-    const float2 k = P.zw / float2(480, 272);               // output pixels per PSP pixel
+    // The looks' cells: PSP lines down, and as many across as square cells fit (480, or more when
+    // widescreen stretched the picture wider).
+    const float k = P.w / 272;                              // output pixels per PSP line
+    const float2 n = float2(round(P.z / k), 272);          // 480 exactly at the PSP's aspect (the width is rounded)
     float2 p = sample_pos(i.uv);
-    if (Q.y == 1) p.y = (floor(i.uv.y * 272) + 0.5) * P.y / 272;   // CRT: each PSP line's middle
-    if (Q.y == 2) p = (floor(i.uv * float2(480, 272)) + 0.5) * P.xy / float2(480, 272);   // LCD: each PSP pixel
+    if (P.y < 1.5 * 272) {      // the PSP's size: each line's or pixel's own colour (a larger picture keeps its detail)
+        if (Q.y == 1) p.y = (floor(i.uv.y * 272) + 0.5) * P.y / 272;
+        if (Q.y == 2) p = (floor(i.uv * n) + 0.5) * P.xy / n;
+    }
     float3 c = Q.x > 0 ? sharpen(p, Q.x) : at(p);
     if (Q.y == 1) {
         // Scanlines: each line a beam across its row, wider when brighter; an aperture grille
@@ -126,17 +131,17 @@ float4 ps_post(VSO i) : SV_Target {
         const float beam = exp(-d * d / (2 * w * w)) * 1.3;
         float3 mask = 0.85;
         mask[(uint)i.pos.x % 3] = 1.15;
-        const float f = saturate((k.y - 2) / 2);
+        const float f = saturate((k - 2) / 2);
         c = saturate(lerp(c, c * beam * mask, f));
     } else if (Q.y == 2) {
         // A grid: a darker line between PSP pixels, about an output pixel wide, and each pixel's
         // thirds leaning red, green and blue. Fades in from 2 output pixels a pixel (none) to 4.
-        const float2 g = frac(i.uv * float2(480, 272));
+        const float2 g = frac(i.uv * n);
         const float2 edge = min(g, 1 - g) * k;              // output pixels to the pixel's edge
         const float seam = min(smoothstep(0.0, 1.0, edge.x), smoothstep(0.0, 1.0, edge.y));
         float3 tint = 0.92;
         tint[min((uint)(g.x * 3), 2u)] = 1.08;
-        const float f = saturate((min(k.x, k.y) - 2) / 2);
+        const float f = saturate((k - 2) / 2);
         c = saturate(lerp(c, c * lerp(0.7, 1.0, seam) * tint, f));
     }
     return float4(c, 1);

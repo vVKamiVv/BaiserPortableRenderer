@@ -51,20 +51,23 @@ static void face(const float o[3], const float u[3], const float e[3]) {
         }
 }
 
-static float tail(float decay, float open) {
+/* The reverb's energy from t0 to t1 seconds after a click, for a room of the given size. */
+static float energy(float size, float decay, float open, float t0, float t1) {
     bpr_reverb_state *s = calloc(1, sizeof *s);
     const int rate = 44100, n = rate * 2;
     int16_t *send = calloc((size_t)n * 2, sizeof *send), *mix = calloc((size_t)n * 2, sizeof *mix);
     send[0] = send[1] = 20000;
-    const bpr_room r = { 10, open, decay };
+    const bpr_room r = { size, open, decay };
     for (int f = 0; f < n; f += 735) bpr_reverb_run(s, r, send + 2 * f, mix + 2 * f, f + 735 <= n ? 735 : n - f, rate);
     double e = 0;
-    for (int f = rate; f < rate * 3 / 2; f++) e += (double)mix[2 * f] * mix[2 * f];   /* 1.0 to 1.5 s */
+    for (int f = (int)(rate * t0); f < (int)(rate * t1); f++) e += (double)mix[2 * f] * mix[2 * f];
     free(s);
     free(send);
     free(mix);
     return (float)e;
 }
+
+static float tail(float decay, float open) { return energy(10, decay, open, 1.0f, 1.5f); }    /* 1.0 to 1.5 s */
 
 /* ---- the world kept across frames (bpr_world) ---- */
 
@@ -146,6 +149,23 @@ static void world_tests(void) {
     wquad(2, 5, -5, 0, 5, 4, 8);
     r = world_room(eye, &ok);
     CHECK(ok && r.open > 0.3f && r.open < 0.9f && r.decay < closed_decay, "roofless: open %.2f decay %.2f", r.open, r.decay);
+
+    /* walls ahead and to the sides only (the camera looks along -z): behind it, never in view,
+     * nothing is drawn. Under a ceiling that reads as a wall not drawn, not as open; without one,
+     * as open sky. */
+    for (int roofed = 0; roofed < 2; roofed++) {
+        g_wn = 0;
+        wquad(1, 0, -5, -5, 5, 5, 8);
+        if (roofed) wquad(1, 4, -5, -5, 5, 5, 8);
+        wquad(0, -5, 0, -5, 4, 5, 8);
+        wquad(0, 5, 0, -5, 4, 5, 8);
+        wquad(2, -5, -5, 0, 5, 4, 8);
+        static float open_roofless;
+        r = world_room(eye, &ok);
+        if (!roofed) open_roofless = r.open;
+        else CHECK(ok && r.open < 0.05f && open_roofless > 0.3f, "back unseen: roofed open %.2f, roofless %.2f", r.open,
+                   open_roofless);
+    }
 
     /* open ground: the floor encloses nothing */
     g_wn = 0;
@@ -491,6 +511,10 @@ int main(void) {
     CHECK(hall > 100 * small && hall > 1e4f, "tail: 3 s %g, 0.5 s %g", hall, small);
     CHECK(none == 0, "open: %g", none);
     CHECK(tail(0, 0) == 0, "no decay: %g", tail(0, 0));
+    {   /* how loud, by the room constant: a small closed room well above a big half-open space */
+        const float house = energy(6.6f, 0.9f, 0, 0, 0.5f), village = energy(35, 1.3f, 0.55f, 0, 0.5f);
+        CHECK(house > 30 * village && village > 0, "level: closed 6.6 m %g, half-open 35 m %g", house, village);
+    }
     {
         bpr_reverb_state *s = calloc(1, sizeof *s);
         int16_t a[4] = { 1000, 1000, 0, 0 }, m[4] = { 0, 0, 0, 0 };

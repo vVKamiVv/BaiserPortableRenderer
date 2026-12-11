@@ -71,6 +71,26 @@ jobs:
           mkdir -p metal/wide
           "$DEMO" metal/wide --frames 3 --wide 2.37 2>&1 | tee metal/wide.log
           test "$(head -c 13 metal/wide/g0002.ppm | tr '\n' ' ')" = "P6 645 272 25"
+          # The squeeze itself: the wide frame's middle 480 columns match the plain frame (3D squeezed
+          # about the middle by the window's aspect), which the plain frame stretched does not.
+          mkdir -p metal/plain
+          "$DEMO" metal/plain --frames 3 > metal/plain.log 2>&1
+          python3 - metal/plain/g0002.ppm metal/wide/g0002.ppm <<'EOF'
+          import sys
+          def ppm(path):
+              d = open(path, 'rb').read().split(b'\n', 3)
+              w, h = map(int, d[1].split())
+              return w, h, d[3]
+          pw, ph, p = ppm(sys.argv[1])
+          ww, wh, q = ppm(sys.argv[2])
+          x0 = (ww - pw) // 2
+          mid = sum(abs(p[(y * pw + x) * 3 + c] - q[(y * ww + x0 + x) * 3 + c])
+                    for y in range(ph) for x in range(pw) for c in range(3)) / (pw * ph * 3)
+          stretch = sum(abs(p[(y * pw + x * pw // ww) * 3 + c] - q[(y * ww + x) * 3 + c])
+                        for y in range(ph) for x in range(ww) for c in range(3)) / (ww * ph * 3)
+          print(f"widescreen: middle differs by {mid:.1f}, a plain stretch by {stretch:.1f}")
+          assert mid < 4 and mid * 3 < stretch
+          EOF
           # The window's passes (FXAA, sharpening, the CRT look) drawn into a 960 x 544 picture:
           # the right size, and lit.
           mkdir -p metal/post

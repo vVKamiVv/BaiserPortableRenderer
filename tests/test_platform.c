@@ -11,8 +11,8 @@ int psp_display_read(uint32_t *out) { (void)out; return -1; }
 uint64_t psp_display_vblanks(void) { return 0; }
 /* The backend's, in the same library. */
 #include "internal.h"
-SDL_GPUTexture *bpr_backend_picture(int *scale) { (void)scale; return NULL; }
-SDL_GPUTexture *bpr_backend_frame(int *scale) { (void)scale; return NULL; }
+SDL_GPUTexture *bpr_backend_picture(int *scale, float *aspect) { (void)scale; (void)aspect; return NULL; }
+SDL_GPUTexture *bpr_backend_frame(int *scale, float *aspect) { (void)scale; (void)aspect; return NULL; }
 int bpr_backend_smoothing(void) { return 0; }
 static float g_aspect = 480.0f / 272.0f;
 float bpr_backend_aspect(void) { return g_aspect; }
