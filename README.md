@@ -45,9 +45,9 @@ difference, times 32, stays black for the whole turn.
 | Higher resolution, MSAA, full colour | Done: up to 8x, 2 to 8 samples, no dithering or 16-bit rounding (`bpr_backend_options`) |
 | Anisotropic filtering | Done: up to 16 samples (`bpr_backend_anisotropy`) |
 | Frames in between | Done, opt-in (`bpr_backend_smooth`): a frame drawn again matches the game's exactly; one moved on by a camera hook differs from the game's next by a mean of 0.1 to 0.8 |
-| Widescreen | Done, opt-in (`bpr_backend_widescreen`, `BPR_WIDE`): 3D squeezed through its transform so more of the scene fits, the window stretching it to its own aspect (21:9, 32:9); 2D kept at the PSP's aspect. Off under `BPR_CHECK` |
+| Widescreen | Done, opt-in (`bpr_backend_widescreen`, `BPR_WIDE`): 3D squeezed through its transform so more of the scene fits, the window stretching it to its own aspect (21:9, 32:9); 2D kept at the PSP's aspect in the middle, or at the screen's edges (`bpr_backend_widescreen_hud`, `BPR_WIDE_HUD`). Off under `BPR_CHECK` |
 | Post-processing | Done, opt-in, in the window only (`bpr_window_post`, `BPR_POST`, F3): FXAA (without MSAA), contrast-adaptive sharpening, a CRT or an LCD look. VRAM and the backend's picture are untouched |
-| Texture upscaling | Done, opt-in (`bpr_backend_upscale`, `BPR_UPSCALE`): the game's textures 2 to 4 times larger without a pack, through an edge-directed filter in the manner of xBR written for this library; a pack's images win. Off under `BPR_CHECK` |
+| Texture upscaling | Done, opt-in (`bpr_backend_upscale`, `BPR_UPSCALE`): the game's textures 2 to 4 times larger without a pack, through an edge-directed filter in the manner of xBR written for this library, on worker threads; a pack's images win. Off under `BPR_CHECK` |
 | Geometry-aware reverb | Complete for now, opt-in (`bpr_backend_room`, `bpr_reverb`): a reverb set by the room the camera sees, fed by psprecomp with the reverb sends a game gives its SAS voices (`psp_sas_set_effect`); tried in local Monster Hunter Freedom Unite and God of War: Chains of Olympus builds, not yet shipped in a game |
 | Texture packs | PPSSPP's format, unchanged: PNG, DDS, KTX2 and ZIM images, hash ranges, mip levels, per-game files |
 | The rest of the GE | Stencil, colour test, logic ops, write masks, mip levels, texture projection and environment mapping drawn on the GPU; the few cases it can't draw go through the software, one primitive at a time |
@@ -323,15 +323,23 @@ PSP's edges comes into the 480 columns, and the window stretches the picture bac
 over it (a HUD) is squeezed about the middle too, so it keeps the PSP's aspect, in the middle; a
 fade or overlay across the whole width is left as it is. A colour clear or an opaque picture over
 the whole screen, or a movie frame the CPU writes, starts the buffer over at the PSP's aspect
-until 3D comes again. `bpr_backend_screenshot` stretches the picture as the window does. It
-is off whenever the software draws (`BPR_CHECK`, `BPR_SOFTWARE`).
+until 3D comes again; a whole-screen opaque copy of a frame shown, or the CPU copying a wide
+picture, keeps that frame's aspect. `bpr_backend_screenshot` stretches the picture as the window
+does. It is off whenever the software draws (`BPR_CHECK`, `BPR_SOFTWARE`).
+
+`bpr_backend_widescreen_hud(BPR_HUD_EDGES)` (from any thread at any time), or
+`BPR_WIDE_HUD=edges`, is for a game whose HUD hugs the screen's edges: a 2D draw wholly in the
+left or right 40% of the screen is pinned to that edge of the wider screen, and the rest stays in
+the middle. It is opt-in (`BPR_HUD_MIDDLE` is the default) because 2D drawn over the 3D (particles
+drawn as sprites) moves with it, and a line of text drawn a letter at a time across the 40% mark
+comes apart.
 
 Tried headless in Monster Hunter Freedom Unite at 2.37 (more of the house on both sides, the
 dialogue box keeps its shape) and in Kingdom Hearts Birth by Sleep in a window at 21:9. The game
 still culls what lies outside its own view, so objects at the sides can be missing or pop in; a
 game that draws its scene off screen and copies it gets none; HUD elements anchored to the PSP's
-edges end up toward the middle (there is no per-game HUD setting). [docs/usage.md](docs/usage.md#widescreen)
-lists the rest.
+edges end up toward the middle unless the host picks `BPR_HUD_EDGES`.
+[docs/usage.md](docs/usage.md#widescreen) lists the rest.
 
 ### Texture packs
 
@@ -374,14 +382,18 @@ as sharp as the game drew them. Where alpha varies, transparent texels add no co
 one alpha throughout keeps its RGB as it is. A change of factor decodes every texture again. It is
 off whenever the software draws (`BPR_CHECK`, `BPR_SOFTWARE`).
 
-Textures are filtered on the game's thread as they are decoded, within about 3 ms a frame. One
-that doesn't fit, or one rewritten within 60 frames of its last decode, is drawn at the game's size
-and filtered once it has held still for 30 frames (that frame, one larger texture can take tens of
-ms). A texture pack's images (a pack wins), videos, textures built on the GPU from pictures it drew,
-a texture past 16 MiB upscaled and any texture that would take the texture cache past 1 GiB stay at
-the game's size.
-Kingdom Hearts Birth by Sleep at 3x ran at the same frame rate as without (4,240 against 4,225 game
-frames in 110 s). [docs/usage.md](docs/usage.md#texture-upscaling) lists the limits.
+Worker threads filter the textures as they are decoded (a quarter of the cores, 1 to 4), so the
+game's thread never waits for the filter: a texture is drawn at the game's size until its job
+comes back, and the result goes in at the next present (or 100 ms after the last present, for a
+host that presents rarely). One rewritten within 60 frames of its last decode is drawn at the
+game's size and filtered once it has held still for 30 frames. At most 256 textures (256 MiB of
+texels) wait for a worker; past that, a texture waits at the game's size. A texture pack's images
+(a pack wins), videos, textures built on the GPU from pictures it drew or over a buffer it draws
+into, textures drawn with a colour test (whose exact colours the filter's in-between ones would
+miss), a texture past 16 MiB upscaled and any texture that would take the texture cache past 1 GiB
+stay at the game's size. If no worker thread can be made, upscaling stays off (logged).
+Kingdom Hearts Birth by Sleep at 3x with 3x upscaling and widescreen ran 4,206 game frames in 110 s
+against 4,251 without either. [docs/usage.md](docs/usage.md#texture-upscaling) lists the limits.
 
 ### Videos
 
@@ -428,14 +440,16 @@ adds the window's last passes over the picture (`shaders/post.hlsl`, `src/post.c
 - FXAA, at the picture's own size before it is scaled, only while the backend draws without MSAA.
 - Contrast-adaptive sharpening, 0 (off) to 1 (strongest), as the picture is scaled.
 - A look (`BPR_LOOK_CRT`: scanlines for each PSP line and an aperture grille; `BPR_LOOK_LCD`: a
-  pixel grid with each pixel's thirds tinted red, green and blue), which F3 cycles. A look takes
-  one colour per PSP line (CRT) or PSP pixel (LCD), so with a scale above 1 it gives up that
-  detail, and it fades in from 2 window pixels per PSP pixel (none) to 4 (full).
+  pixel grid with each pixel's thirds tinted red, green and blue), which F3 cycles. At the PSP's
+  size a look takes one colour per PSP line (CRT) or PSP pixel (LCD); a picture drawn at a higher
+  scale keeps its detail under it. The LCD's cells stay square under widescreen. A look fades in
+  from 2 window pixels per PSP pixel (none) to 4 (full).
 
 All are off by default, and with all of them off the window draws exactly as before. They draw
 only what the window shows: VRAM, the backend's picture and `bpr_backend_screenshot` stay as
 drawn. `bpr_window_screenshot(w, h)` gives the picture as a w x h window would show it (bars,
-filter and passes), close to the window's but not byte for byte. If the passes can't be made,
+filter and passes), drawn through the window's own path: it follows the window's filter (sharp
+bilinear by default) and shows the game's frame, not the frames in between. If the passes can't be made,
 the window draws the plain scale for the rest of the run. There is no SMAA.
 [docs/usage.md](docs/usage.md#post-processing) has the details.
 
@@ -487,13 +501,18 @@ world space, and keeps them across frames: a triangle drawn again is kept once, 
 be in view but isn't drawn is let go (it moved or was taken away), one drawn once and not again
 (a character, an effect) is let go, and one out of view stays, so the walls behind the camera
 and the ceiling above it are still there. 128 rays from the camera in every direction go through
-them (a grid, up to 100 m): a ray that meets nothing counts as open, a ray that meets floor (a
-surface facing up within 45 degrees) is left out, as floor encloses nothing, and the rest give the
-room's size by their mean distance. A model drawn with its origin at the eye (within a centimetre)
+them (a grid, up to 100 m): a ray that meets floor (a surface facing up within 45 degrees) is
+left out, as floor encloses nothing, and the rays that meet something give the room's size by
+their mean distance. A ray that meets nothing counts as open where the game has shown that way;
+one never in view counts by how much sky is open overhead (the rays within 45 degrees of up that
+meet a surface facing down are a roof), so under a roof it counts as a wall the game hasn't drawn
+(behind the camera) rather than as open. A model drawn with its origin at the eye (within a centimetre)
 is a sky that follows the camera, not a room, and is left out (`bpr_room_at_eye`): God of War:
 Chains of Olympus draws a dome a few metres round the camera with depth written, which would close
 every ray. Openness and size give a decay time (Eyring's formula, one
-absorption for every surface), and the estimate eases over a few frames.
+absorption for every surface), and the estimate eases over a few frames. The reverb's level
+follows the room constant (Sabine's reverberant field): a small closed room is loud, a big hall
+quieter, open ground nearly dry.
 
 Up is where each draw's world matrix takes its model's +y (as the PSP's games build their
 models), weighted by triangles. A game that puts the camera in the world matrix (its view
@@ -522,11 +541,10 @@ shows it: a ping every half second in the open, then in a hall that closes round
 With psprecomp, `psp_sas_set_effect(bpr_reverb)` feeds it the reverb sends a game gives its SAS
 voices, and the game's effect volume and on/off switches still apply to what comes back. Tried in
 a local Monster Hunter Freedom Unite build (100 of its units to the metre): in the player's house
-it reads about 6.6 m and 16% open with a decay of 0.58 s; in Pokke village 20 to 40 m and about
-half open (the sky, and the gaps between buildings), with a quieter tail (the reverb's level
-falls with openness: under a third of the house's). With the camera fixed, the game never draws what
-is behind it, so from some places in the house the walls there are never known and it reads 20
-to 50% open.
+it reads about 6.6 m and 12% open (16% while the walls behind the fixed camera, never drawn, still
+counted as open); in Pokke village 20 to 40 m and about half open (the sky, and the gaps between
+buildings), with the reverb about 20 dB under the house's (10 dB before its level followed the
+room constant), figures from a recorded play.
 
 Tried also in a local God of War: Chains of Olympus build, whose runtime is its own (not
 psprecomp): it links `src/acoustics.c` alone and hands it its opaque 3D draws and SAS mix. At about
@@ -538,8 +556,8 @@ sound effects (not the music) through it instead.
 The feature is complete for now, opt-in and not yet shipped in a game. What it leaves open:
 
 - The room the reverb hears is one estimate (four shown frames) behind the picture.
-- Only what a game draws is known: a fixed camera that never shows the walls behind it reads more
-  open there than the room is.
+- Only what a game draws is known: directions a fixed camera never shows count by the roof
+  overhead, so walls behind it under open sky (a walled yard) read as open.
 - A host gives the game's units in a metre (measured, not read from the game), and decides what
   goes through the reverb when a game has no reverb sends of its own.
 - Heard in recorded runs, not yet played with in a window.
@@ -557,9 +575,9 @@ The feature is complete for now, opt-in and not yet shipped in a game. What it l
 | 7. Geometry-aware reverb: rays from the camera against each frame's geometry give the room's size, openness and decay, for a reverb on the sound a game sends to it; opt-in, a module beside the renderer. Positional sound needs a game's own hooks and is not part of it | Complete for now, opt-in (`bpr_backend_room`, `bpr_reverb`, with psprecomp's `psp_sas_set_effect`); tried in local Monster Hunter Freedom Unite and God of War: Chains of Olympus builds, not yet shipped in a game (see [its limits](#geometry-aware-reverb)) |
 | 8. The reverb's room estimate on a worker thread, off the drawing thread | Done: in Monster Hunter Freedom Unite's house, 0.23 to 0.28 ms on the drawing path per estimate, from 5.7 to 5.9 ms |
 | 9. The last GE cases drawn through the software, one primitive at a time, drawn on the GPU | Done: projected vertices with q at or below 0 and primitives past a target's stride are drawn on the GPU; left to the software are mip levels past 1024 texels and, past the stride, primitives as wide as it, behind the eye or with depth of another stride, which none of the game runs logged reaches |
-| 10. Widescreen, opt-in: a wider projection and viewport for 3D, with 2D kept at the PSP's aspect; the HUD needs a per-game setting | Done, opt-in (`bpr_backend_widescreen`, `BPR_WIDE`): 3D squeezed through its transform into a buffer the game shows, the window stretching it to its aspect; 2D kept at the PSP's aspect in the middle. Tried in Monster Hunter Freedom Unite at 2.37 and Kingdom Hearts Birth by Sleep at 21:9. The per-game HUD setting is not done (see [its limits](#widescreen)) |
+| 10. Widescreen, opt-in: a wider projection and viewport for 3D, with 2D kept at the PSP's aspect; the HUD needs a per-game setting | Done, opt-in (`bpr_backend_widescreen`, `BPR_WIDE`): 3D squeezed through its transform into a buffer the game shows, the window stretching it to its aspect; 2D kept at the PSP's aspect in the middle, or pinned to the screen's edges with `bpr_backend_widescreen_hud(BPR_HUD_EDGES)` (`BPR_WIDE_HUD=edges`), which a host sets per game. Tried in Monster Hunter Freedom Unite at 2.37 and Kingdom Hearts Birth by Sleep at 21:9 (see [its limits](#widescreen)) |
 | 11. Post-processing, opt-in: sharpening, FXAA or SMAA where MSAA is off, CRT and LCD filters | Done, opt-in, in the window only (`bpr_window_post`, `BPR_POST`, F3): FXAA while MSAA is off, contrast-adaptive sharpening, a CRT and an LCD look; VRAM and the backend's picture untouched. SMAA is not done (see [its limits](#post-processing)) |
-| 12. Upscaled textures without a pack: an xBRZ-style filter applied as textures are loaded | Done, opt-in (`bpr_backend_upscale`, `BPR_UPSCALE`): 2 to 4 times, every mip level, through an edge-directed filter in the manner of xBR written for this library (xBRZ's code is GPL and was not used), on the game's thread within about 3 ms a frame. Kingdom Hearts Birth by Sleep at 3x ran at the same frame rate as without (see [its limits](#texture-upscaling)) |
+| 12. Upscaled textures without a pack: an xBRZ-style filter applied as textures are loaded | Done, opt-in (`bpr_backend_upscale`, `BPR_UPSCALE`): 2 to 4 times, every mip level, through an edge-directed filter in the manner of xBR written for this library (xBRZ's code is GPL and was not used), on worker threads, so the game's thread never waits. Kingdom Hearts Birth by Sleep at 3x ran at the same frame rate as without (see [its limits](#texture-upscaling)) |
 | 13. VRAM's swizzled depth view (0x04200000 and 0x04600000), once a game is found that reads it | Planned |
 | 14. Android and iOS, through SDL3's GPU layer (Vulkan and Metal) | Planned |
 
@@ -631,7 +649,7 @@ their size (its header gives the steps).
 | `backend` (`test_backend`) | Primitives to triangles and lines, and which 2D draws map one texel to one pixel (no GPU) |
 | `texpack` (`test_texpack`) | Texture-pack hashes, keys, `textures.ini` and `textures.zip` lookups, levels, `[games]`, several packs at once, DDS and ZIM images |
 | `frames` (`test_frames`) | Matrix blending, drawing a primitive again through other matrices, pairing primitives across frames |
-| `acoustics` (`test_acoustics`) | The geometry-aware reverb: the rays through a closed room, one without a roof, open ground (also seen by a camera pitched down 50 degrees), a street and far walls; the kept triangles (drawn again, in and out of view, drawn once, NaN, a new place, past the cap), a camera the game puts in the world matrix that moves and turns, and 60,000 triangles' cost; the view's estimate: distances against a plane's exact ones, a closed box, open ground, both windings, off-screen, overflowing, NaN and degenerate triangles, the worst case's cost; the reverb's tail, nothing with no decay or all open, bad rates and room values |
+| `acoustics` (`test_acoustics`) | The geometry-aware reverb: the rays through a closed room, one without a roof, open ground (also seen by a camera pitched down 50 degrees), a street and far walls, a roofed room whose back the camera never sees (and the same without the roof); the kept triangles (drawn again, in and out of view, drawn once, NaN, a new place, past the cap), a camera the game puts in the world matrix that moves and turns, and 60,000 triangles' cost; the view's estimate: distances against a plane's exact ones, a closed box, open ground, both windings, off-screen, overflowing, NaN and degenerate triangles, the worst case's cost; the reverb's tail, its level (a small closed room far louder than a big half-open space), nothing with no decay or all open, bad rates and room values |
 | `upscale` (`test_upscale`) | The upscaling filter: flat textures unchanged at every factor, a straight edge left sharp, a diagonal staircase smoothed, no colour from transparent texels, a gentle ramp smooth and rising, an alpha-0 texture's RGB kept, an odd factor on an odd, non-square size, bad sizes refused |
 | `platform` (`test_platform`) | With SDL3: letterbox maths (a 21:9 picture too) and stick mapping (it opens no window) |
 
@@ -654,7 +672,8 @@ to the software, runs that read their target, textures and depth taken from the 
 copied back each frame); the first also fails on a picture or depth copied back unlike the
 software's. A third run, `--audio` for 120 frames, fails unless the hall has a reverb tail more
 than three times the open field's and the WAV was written. A `--wide 2.37` run fails unless its
-frames are saved at 645 x 272. A `--post fxaa,sharpen,crt --shot 960x544` run fails unless its
+frames are saved at 645 x 272 and the middle 480 columns of its third frame match a plain run's,
+which the plain frame stretched does not. A `--post fxaa,sharpen,crt --shot 960x544` run fails unless its
 `wNNNN.ppm` is 960 x 544 and lit. The Metal device there is a virtual
 one (Apple's paravirtual GPU); no physical Mac has been tested. On Linux, SDL3 needs the X11,
 Wayland and audio dev packages listed there.

@@ -127,6 +127,7 @@ struct bpr_world {
     float eye[3];
     int has_eye;
     float dir[RAYS][3];
+    uint32_t seen[RAYS];        /* the update each ray's direction was last in view, 0 never (since a new place) */
     /* the ray grid, made again each time from what lies within FAR of the eye */
     int *cand, ncand, *start, *items, citems, *big, nbig;
     uint32_t *stamp, *age;
@@ -334,6 +335,7 @@ static void forget(bpr_world *w) {
     memcpy(w->rot, I, sizeof I);
     memset(w->move, 0, sizeof w->move);
     w->up[0] = 0, w->up[1] = 1, w->up[2] = 0;
+    memset(w->seen, 0, sizeof w->seen);
 }
 
 void bpr_world_clear(bpr_world *w) {
@@ -532,6 +534,10 @@ int bpr_world_update(bpr_world *w, const float *tri, const float *local, int n, 
     if (has_eye) {
         apply(w->rot, w->move, eye, w->eye);
         w->has_eye = 1;
+        for (int i = 0; i < RAYS; i++) {    /* the directions the game showed: nothing drawn there is open */
+            const float p[3] = { w->eye[0] + w->dir[i][0] * 10, w->eye[1] + w->dir[i][1] * 10, w->eye[2] + w->dir[i][2] * 10 };
+            if (in_view(w, view, proj, s, p)) w->seen[i] = f;
+        }
     }
     for (int i = 0; i < n; i++)
         for (int v = 0; v < 3; v++) apply(w->rot, w->move, &tri[9 * i + 3 * v], &w->wt[9 * i + 3 * v]);
@@ -770,20 +776,33 @@ int bpr_world_room(bpr_world *w, bpr_room *r) {
     float lo[3], cs[3];
     int dim[3];
     if (!grid(w, lo, cs, dim)) return 0;
-    int counted = 0, hits = 0;
-    float sum = 0;
+    int met[RAYS], top = 0, roofed = 0;
+    float at[RAYS];
+    const float down[3] = { -w->up[0], -w->up[1], -w->up[2] };
     for (int i = 0; i < RAYS; i++) {
-        float t;
-        const int ti = cast(w, w->dir[i], lo, cs, dim, &t);
+        met[i] = cast(w, w->dir[i], lo, cs, dim, &at[i]);
+        if (w->dir[i][0] * w->up[0] + w->dir[i][1] * w->up[1] + w->dir[i][2] * w->up[2] > 0.7071f) {
+            top++;                              /* within 45 degrees of up, meeting a ceiling (not a wall) */
+            roofed += met[i] >= 0 && floor_met(w->t[met[i]].p, w->dir[i], down);
+        }
+    }
+    /* A ray that meets nothing is open where the game showed that way, or under the sky; under a
+     * roof, one never in view more likely meets a wall the game hasn't drawn (behind the camera),
+     * so it counts by how much of the sky overhead is open. */
+    const float roof = top ? (float)roofed / (float)top : 0;
+    float counted = 0, sum = 0;
+    int hits = 0;
+    for (int i = 0; i < RAYS; i++) {
+        const int ti = met[i];
         if (ti >= 0 && floor_met(w->t[ti].p, w->dir[i], w->up)) continue;     /* floor: encloses nothing */
-        counted++;
-        if (ti >= 0) hits++, sum += t;
+        if (ti >= 0) counted += 1, hits++, sum += at[i];
+        else counted += w->seen[i] ? 1.0f : 1.0f - roof;
     }
     if (!hits) {
         *r = NONE;
         return 1;
     }
-    r->open = 1.0f - (float)hits / (float)counted;
+    r->open = 1.0f - (float)hits / counted;
     r->size = sum / (float)hits;
     const float a = (1 - r->open) * ABSORB + r->open;
     r->decay = a < 1 ? fminf(0.04f * r->size / -logf(1 - a), 8) : 0;
@@ -822,8 +841,13 @@ void bpr_reverb_run(bpr_reverb_state *s, bpr_room r, const int16_t *send, int16_
         }
         for (int i = 0; i < 4; i++) al[ch][i] = delay(ALLP[i] + ch * SPREAD, k, 640);
     }
-    /* no decay: nothing comes back; open ground: little */
-    const float wet = decay > 0 ? (1 - open) * (1 - open) : 0;
+    /* How loud the reverb is against the direct sound: by the room constant R = S a / (1 - a), S the
+     * surface round the listener at the room's size, a its absorption with what is open taking all
+     * (Sabine's reverberant field, 4 / R). A small closed room is loud (a closed 6.6 m room about
+     * 0.75), a hall less, open ground next to nothing; no decay: nothing comes back. */
+    const float size = isfinite(r.size) && r.size > 0 ? r.size : 0, ab = (1 - open) * ABSORB + open;
+    const float rc = 4 * 3.14159265f * size * size * ab / fmaxf(1 - ab, 1e-6f);
+    const float wet = decay > 0 && ab < 1 ? fminf(1, 10 / sqrtf(fmaxf(rc, 1e-6f))) : 0;
     const float damp = 0.2f;
     for (int f = 0; f < frames; f++) {
         const float in = 0.015f * ((float)send[2 * f] + (float)send[2 * f + 1]);

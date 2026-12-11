@@ -160,6 +160,7 @@ software rasterizer's VRAM is then compared with the GPU's.
 | `bpr_backend_options(scale, msaa, full_colour)` | `scale` 1 to 8 times the PSP's 480 x 272, or 0 for enough to cover the display's height; `msaa` 1, 2, 4 or 8 samples (fewer if the GPU can't); `full_colour` nonzero leaves out dithering and 16-bit rounding. 1, 1, 0 draws what the PSP draws. If a game's worth of targets doesn't fit in GPU memory, `init` lowers MSAA, then the scale, and says so |
 | `bpr_backend_anisotropy(samples)` | Anisotropic filtering, from any thread at any time, not only before init (from the next draw on): up to `samples` (1 to 16) along a slanted pixel's run of texels, the mip level from its short side (never coarser than the game's own choice). Linear filtering only; 1, the default, draws what the PSP draws |
 | `bpr_backend_widescreen(max_aspect)` | Widescreen (below), from any thread at any time (from the next frame on): up to `max_aspect` (width / height, as `21 / 9.0f`; at most 8). 0, the default, draws what the PSP draws |
+| `bpr_backend_widescreen_hud(mode)` | Where widescreen puts 2D (below), from any thread at any time: `BPR_HUD_MIDDLE`, the default, or `BPR_HUD_EDGES` |
 | `bpr_backend_upscale(factor)` | Texture upscaling without a pack (below), from any thread at any time: the game's textures `factor` (2 to 4; more is taken as 4) times larger each way. 0 or 1, the default, leaves them at the game's size |
 | `bpr_backend_textures(pack, dump)` | `pack`: a folder with `textures.ini` or hash-named images alone (or `textures.zip`, which needs `textures.ini`) in PPSSPP's format, or NULL; `dump`: a folder to save each decoded texture into under the name a pack would give it, or NULL. The README lists what a pack may hold |
 | `bpr_backend_texture_packs(dirs, n)` | Several packs at once in place of `bpr_backend_textures`' one, `dirs[0]` looked in first: the first pack with a replacement for a texture wins, each keying it with its own `textures.ini`. A missing folder is skipped. It keeps the dump folder; `bpr_backend_textures` replaces these packs, so call that first |
@@ -183,8 +184,10 @@ bpr_backend_widescreen(21 / 9.0f);           /* up to 21:9; 0 turns it off */
 ```
 
 It draws at the window's aspect when that is at least 3% wider than the PSP's, up to
-`max_aspect`; without a window (headless), at `max_aspect`. The window's own present
-(`bpr_window_*`) reports its aspect and fits the picture at the picture's aspect (`bpr_fit`).
+`max_aspect`; without a window (headless), at `max_aspect`. The window reports its aspect as it
+opens, so the first frames are drawn at it, not at `max_aspect`. The window's own present
+(`bpr_window_*`) fits the picture at the aspect it was drawn at, read together with the picture,
+so a frame is never shown at another frame's aspect.
 
 VRAM, targets, copy-backs and textures stay as they are. Into a full-width buffer the game showed
 in the last eight presents, with the whole width's scissor, 3D in perspective is squeezed toward
@@ -196,19 +199,43 @@ are: clears, anything across the whole width (a fade, an overlay), 2D textured f
 GPU drew (a copy of the frame), and anything before the buffer is wide. A colour clear or an
 opaque 2D picture over the whole screen, or the CPU writing all of it (a movie), starts the buffer
 over at the PSP's aspect, and a frame is shown at that aspect until 3D in perspective comes.
+These keep an aspect instead:
+- an opaque copy over the whole screen of a frame shown in the last eight presents takes that
+  frame's aspect;
+- a whole buffer the CPU writes after reading about as much of a picture drawn wide that frame (a
+  CPU copy of the frame) keeps its aspect;
+- a buffer made taller (its textures grown) keeps its own picture's aspect.
+
+A texture read from bytes the CPU has rewritten since the GPU drew there is not taken for a copy
+of a frame.
+
+`bpr_backend_widescreen_hud(mode)` sets where 2D goes; a host with no setting of its own gets it
+from `BPR_WIDE_HUD=edges` (read at init, while the mode is still the default):
+
+```c
+bpr_backend_widescreen_hud(BPR_HUD_EDGES);   /* HUD pieces at the sides stay at the sides */
+```
+
+- `BPR_HUD_MIDDLE`, the default: all 2D is squeezed about the screen's middle, as above.
+- `BPR_HUD_EDGES`: a 2D draw wholly in the left 40% of the screen (x up to 192) is squeezed about
+  the left edge, one wholly in the right 40% (x from 288) about the right edge, and the rest about
+  the middle, so a HUD anchored to the PSP's edges stays at the wider screen's edges. It is
+  opt-in because 2D drawn over the 3D (particles drawn as sprites) moves with it, away from the
+  3D under it, and a line of text drawn a letter at a time across the 40% mark comes apart.
 
 It is off whenever the software draws (`BPR_CHECK`, `BPR_SOFTWARE`), since VRAM is then the
 software's; off, the output is unchanged. Its limits:
 - A game culls what lies outside its own view, so objects at the sides can be missing or pop in.
 - A game that draws its scene off screen and copies it to the shown buffer gets none.
-- HUD elements anchored to the PSP's edges end up toward the middle. There is no per-game HUD
-  setting.
+- HUD elements anchored to the PSP's edges end up toward the middle unless the host picks
+  `BPR_HUD_EDGES` for that game, which has limits of its own (above).
 - A buffer the game has not shown yet (the first frames, a new buffer) is drawn at the PSP's
   aspect for its first frame.
-- A clear followed by a copy of a squeezed frame, or a whole-buffer CPU copy, is shown at the
-  PSP's aspect.
-- At a scale above 1, squeezed 2D loses the one-texel-to-one-pixel rule, so sprite edges can
-  blend.
+- A copy of a squeezed frame that is blended or covers less than the whole screen, after a
+  clear, is shown at the PSP's aspect.
+- Squeezed 2D that maps one texel to one PSP pixel takes the nearest texel at a scale above 1,
+  as it does unsqueezed, so where the squeeze times the scale is under 1 (at 2x, aspects past
+  about 3.5, such as 32:9) it drops texel columns.
 
 ## Post-processing
 
@@ -228,10 +255,13 @@ bpr_window_post(0, 0.0f, BPR_LOOK_NONE);     /* all off, the default */
 | `sharpen` | Contrast-adaptive sharpening as the picture is scaled, 0 (off) to 1 (strongest); values outside are clamped |
 | `look` | `BPR_LOOK_NONE`, `BPR_LOOK_CRT` (scanlines for each PSP line, wider where brighter, and an aperture grille of red, green and blue columns) or `BPR_LOOK_LCD` (a darker grid between PSP pixels and each pixel's thirds tinted red, green and blue). Any other value is none |
 
-A look takes one colour per PSP line (CRT) or per PSP pixel (LCD), so with a scale above 1 it
-gives up the detail the scale adds. It fades in with the window's size: none at 2 window pixels
-per PSP pixel or fewer, full at 4 or more. F3 in the window cycles the look (none, CRT, LCD) and
-leaves FXAA and sharpening as they are; the next `bpr_window_post` call replaces it.
+At the PSP's size a look takes one colour per PSP line (CRT) or per PSP pixel (LCD); a picture
+drawn at a higher scale keeps the detail the scale adds, under the lines or the grid. The LCD's
+cells stay square under widescreen: 272 rows, and as many columns as square cells fit (480 at the
+PSP's aspect, more when the picture is stretched wider). A look fades in with the window's size:
+none at 2 window pixels per PSP line or fewer, full at 4 or more. F3 in the window cycles the look
+(none, CRT, LCD) from the one in effect, a host's `bpr_window_post` made at the same moment
+included, and leaves FXAA and sharpening as they are; the next `bpr_window_post` call replaces it.
 
 A host with no setting of its own gets them from `BPR_POST`: comma-separated `fxaa`, `sharpen`
 (0.5) or `sharpen=0..1`, `crt`, `lcd`, as `BPR_POST=fxaa,sharpen=0.3,lcd`. Words are matched
@@ -243,13 +273,14 @@ All are off by default; with all of them off, the window draws exactly as before
 what the window shows: VRAM, the backend's picture and `bpr_backend_screenshot` stay as drawn.
 
 `bpr_window_screenshot(w, h)` gives the picture as a w x h window would show it: the bars, the
-scaling filter (F2's) and the passes, as w x h RGBA8 pixels with alpha opaque, which the caller
-frees. Call it on the game's thread after a present; it waits for the GPU. It works without a
-window too, and returns NULL when the GPU did not draw the buffer shown. Its limits:
-- It is close to the window's picture, not byte for byte: sharp bilinear is drawn in one pass
-  there, and frames in between (`bpr_backend_smoothing`) are not shown.
-- If the passes can't be made (their shaders or pipelines fail), the window falls back to the
-  plain scale for the rest of the run (logged once), and the screenshot to a linear scale.
+scaling filter (F2's; sharp bilinear by default) and the passes, as w x h RGBA8 pixels with alpha
+opaque, which the caller frees. It draws through the same path as the window, at the aspect the
+picture was drawn at. Call it on the game's thread after a present; it waits for the GPU. It works
+without a window too, and returns NULL when the GPU did not draw the buffer shown. Its limits:
+- It shows the frame the game presented, not the frames in between (`bpr_backend_smoothing`)
+  the window may be showing.
+- If the passes can't be made (their shaders or pipelines fail), the window and the screenshot
+  fall back to the plain scale for the rest of the run (logged once).
 - There is no SMAA; FXAA is the only anti-aliasing pass, and it is off under MSAA.
 
 `bpr_demo --post LIST` (the same words as `BPR_POST`) turns the passes on and saves each frame
@@ -284,24 +315,29 @@ xBRZ's own code is GPL and is not used. Each texel becomes `factor` x `factor` p
   the RGB alone) has its RGB filtered as it is, so transparent texels keep their colour.
 - Past a texture's edges the filter wraps round or takes the edge texel, as the texture is drawn.
 
-Textures are filtered on the game's thread as they are decoded, within about 3 ms a frame (by the
-measured cost per texel). A texture that doesn't fit is drawn at the game's size and filtered once
-it has held still for 30 frames, as the first one filtered that frame, so that frame one larger
-texture can take tens of ms. A texture rewritten within 60 frames of its last decode (an animated
-one) is drawn at the game's size until it holds still, since filtering it every frame would cost
-too much. Kingdom Hearts Birth by Sleep with `BPR_UPSCALE=3` ran at the same frame rate as without
-(4,240 against 4,225 game frames in 110 s).
+Worker threads run the filter, a quarter of the cores (1 to 4), made at the first texture to
+filter; the game's thread never waits for them. A decoded texture is drawn at the game's size, its
+texels are copied to a worker, and the filtered levels go in at the next present (or at a texture
+lookup 100 ms after the last present, for a host that draws several frames a present), as long as
+the texture still holds the texels they were filtered from. So a new texture is drawn at the
+game's size for a frame or a few. At most 256 textures, holding at most 256 MiB of texels, wait
+for a worker; past that, a texture is drawn at the game's size and sent once it has held still
+for 30 frames. A texture rewritten within 60 frames of its last decode (an animated one) is drawn
+at the game's size until it holds still for 30 frames, since filtering it every frame would cost
+too much. If no worker thread can be made, upscaling stays off for the rest of the run (logged).
+Kingdom Hearts Birth by Sleep at 3x with `BPR_UPSCALE=3` and widescreen ran 4,206 game frames in
+110 s against 4,251 without either.
 
 Left at the game's size:
 - a texture pack's images (a pack wins);
 - videos (`psp_render_video`);
-- textures built on the GPU from pictures it drew;
+- textures built on the GPU from pictures it drew, and textures over a buffer it draws into;
+- textures drawn with a colour test, whose exact colours the filter's in-between ones would miss
+  (once drawn with one, a texture goes back to the game's texels from its next draw);
 - a texture whose levels, upscaled, would pass 16 MiB;
 - any texture that would take the texture cache's buffers past 1 GiB.
 
 Its limits:
-- The filter makes colours in between the game's, so a colour test keyed on one exact colour can
-  leave a fringe of them round what it cuts out.
 - In a tightly packed atlas, a tile's edges can take a little of the next tile.
 - While upscaling, the wrap or clamp mode is part of a texture's cache key, so a texture drawn both
   ways is decoded and filtered twice.
@@ -361,10 +397,17 @@ psp_sas_set_effect(bpr_reverb);               /* psprecomp's SAS reverb sends, i
 ```
 
 `bpr_backend_room_now()` gives the estimate (`size` in metres, `open` 0 to 1, `decay` in
-seconds), from any thread.
+seconds), from any thread. The reverb's level against the direct sound follows the room constant
+(Sabine's reverberant field, from the surface round the listener at the room's size and its
+absorption, with what is open taking all): a small closed room loud, a big hall quieter, open
+ground nearly dry. In a recorded Monster Hunter
+Freedom Unite play the village's reverb sits about 20 dB under the house's (10 dB before).
 
-What it can't know: what the game never draws. A room counts once its walls have been drawn
-(walls behind a camera that never turns stay unknown, and rays there read as open); every surface
+What it can't know: what the game never draws. A room counts once its walls have been drawn.
+A ray that meets nothing counts as open where the game has shown that direction since the last
+new place; one never in view counts by how much sky is open overhead (the rays within 45 degrees
+of up that meet a surface facing down are a roof), so under a roof the walls behind a camera that
+never turns count as walls not drawn, while under open sky they read as open. Every surface
 absorbs the same. Up is where the world matrix takes a model's +y: a game whose models are up
 along another axis gets walls facing +y left out as floor (reading a little more open) and its
 real floor counted as walls. `BPR_ROOM_LOG=1` logs, about once a second and at each new place,
@@ -443,6 +486,7 @@ part, how many redraws started from the picture before, and the GPU buffers rene
 | `BPR_LOW_POWER=1` | Takes the low-power GPU where there are two, to test on another vendor's |
 | `BPR_GPU_DEBUG=1` | Turns on SDL's GPU validation (on macOS, Apple's Metal validation layer); off by default |
 | `BPR_WIDE=<aspect>` | Widescreen up to that aspect (`2.37` for 21:9), for a host with no setting of its own; read at init, and only when the host set none |
+| `BPR_WIDE_HUD=edges` | With widescreen, 2D wholly in the left or right 40% of the screen kept at that edge (`BPR_HUD_EDGES`), for a host with no setting of its own; read at init, while the mode is still the default (`middle`) |
 | `BPR_UPSCALE=<factor>` | Texture upscaling at that factor (2 to 4), for a host with no setting of its own; read at init, and only when the host has not turned it on |
 | `BPR_POST=<list>` | The window's post-processing (comma-separated `fxaa`, `sharpen` or `sharpen=0..1`, `crt`, `lcd`), for a host with no setting of its own; read when the window opens, and only when the host set none |
 | `BPR_PACK_MB` | The GPU memory budget for texture-pack images (default 512, 0 for no limit) |

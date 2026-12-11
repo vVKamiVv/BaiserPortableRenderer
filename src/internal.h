@@ -15,12 +15,13 @@ int bpr_platform_display_height(void);
 
 /* The backend's picture of the framebuffer the game shows, an R8G8B8A8
  * texture of 512 x 272 times *scale (set only with a picture), or NULL when the
- * GPU did not draw it (the window then shows guest VRAM). Any thread may ask. */
-SDL_GPUTexture *bpr_backend_picture(int *scale);
+ * GPU did not draw it (the window then shows guest VRAM). *aspect (either may
+ * be NULL): the aspect that picture is shown at, read with it. Any thread may ask. */
+SDL_GPUTexture *bpr_backend_picture(int *scale, float *aspect);
 
 /* With bpr_backend_smooth, the picture for now: the newest frame drawn again
  * for the time since the game showed it. Otherwise bpr_backend_picture. */
-SDL_GPUTexture *bpr_backend_frame(int *scale);
+SDL_GPUTexture *bpr_backend_frame(int *scale, float *aspect);
 
 /* Whether bpr_backend_smooth is on: the window then presents every refresh. */
 int bpr_backend_smoothing(void);

@@ -19,8 +19,21 @@ and `include/bpr/platform.h` as the contract. Before 1.0, a minor version may al
   draws across the whole width, 2D textured from a buffer the GPU drew and anything before the
   buffer is wide are left as they are. A colour clear or an opaque 2D picture over the whole
   screen, or the CPU writing all of it (a movie), starts the buffer over at the PSP's aspect.
-- The window's present reports its aspect and fits the picture at the picture's aspect
-  (`bpr_fit`); `bpr_backend_screenshot` stretches the picture to that aspect.
+  An opaque copy over the whole screen of a frame shown takes that frame's aspect, a CPU copy of
+  a picture drawn wide keeps it, and a buffer made taller keeps its own. A texture over bytes the
+  CPU rewrote is not taken for a copy of a frame.
+- `bpr_backend_widescreen_hud(mode)` (from any thread at any time), or `BPR_WIDE_HUD=edges` for a
+  host with no setting of its own (read at init): `BPR_HUD_MIDDLE`, the default, or
+  `BPR_HUD_EDGES`, which pins a 2D draw wholly in the left or right 40% of the screen to that edge
+  of the wider screen. Opt-in, as 2D drawn over the 3D (particles drawn as sprites) moves with it
+  and text drawn a letter at a time across the 40% mark comes apart.
+- The window reports its aspect as it opens, so the first frames are drawn at it rather than at
+  the maximum, and fits the picture at the aspect it was drawn at, read together with the picture
+  (a refresh never pairs one frame's aspect with another's picture); `bpr_backend_screenshot`
+  stretches the picture to that aspect.
+- Squeezed 2D that maps one texel to one PSP pixel keeps taking the nearest texel at a scale
+  above 1. Where the squeeze times the scale is under 1 (at 2x, aspects past about 3.5), that
+  drops texel columns.
 - Off whenever the software draws (`BPR_CHECK`, `BPR_SOFTWARE`); off, output is unchanged. Tried
   headless in Monster Hunter Freedom Unite at 2.37 (more of the house on both sides, the dialogue
   box keeps its shape) and in Kingdom Hearts Birth by Sleep in a window at 21:9. Limits are in
@@ -34,16 +47,19 @@ and `include/bpr/platform.h` as the contract. Before 1.0, a minor version may al
 - The window's last passes over the picture (`shaders/post.hlsl`, `src/post.c`): FXAA at the
   picture's own size, only while the backend draws without MSAA; contrast-adaptive sharpening, 0
   to 1, as it is scaled; a CRT look (scanlines for each PSP line and an aperture grille) or an
-  LCD look (a pixel grid and a red, green and blue tint across each pixel). A look takes one
-  colour per PSP line or pixel, so it gives up a higher scale's detail, and it fades in from 2
-  window pixels per PSP pixel (none) to 4 (full).
+  LCD look (a pixel grid and a red, green and blue tint across each pixel). At the PSP's size a
+  look takes one colour per PSP line or pixel; a picture drawn at a higher scale keeps its
+  detail. The LCD's cells stay square under widescreen. A look fades in from 2 window pixels per
+  PSP line (none) to 4 (full). F3 steps from the look in effect, so a host's `bpr_window_post`
+  made at the same moment is not lost.
 - All off by default; off, the window draws exactly as before. VRAM, the backend's picture and
   `bpr_backend_screenshot` are untouched. If the passes can't be made, the window draws the plain
   scale for the rest of the run. There is no SMAA: of the roadmap's "FXAA or SMAA", FXAA was
   built.
 - `bpr_window_screenshot(w, h)` gives the picture as a w x h window would show it (bars, scaling
-  filter, passes), on the game's thread after a present, with or without a window: close to the
-  window's picture, not byte for byte.
+  filter, passes), on the game's thread after a present, with or without a window. It draws
+  through the window's own path, so it follows the window's filter (sharp bilinear by default)
+  and the picture's aspect, and shows the game's frame, not the frames in between.
 
 ### Texture upscaling (opt-in)
 - `bpr_backend_upscale(factor)` (from any thread at any time; 2 to 4, more taken as 4, 0 or 1 off,
@@ -55,16 +71,19 @@ and `include/bpr/platform.h` as the contract. Before 1.0, a minor version may al
   xBRZ's own code is GPL and was not used): diagonal edges smoothed, gradients blended smoothly,
   straight edges and text kept sharp. Where alpha varies, transparent texels add no colour; a
   texture of one alpha throughout keeps its RGB as it is.
-- Filtered on the game's thread as textures are decoded, within about 3 ms a frame. A texture that
-  doesn't fit is drawn at the game's size and filtered once it has held still for 30 frames (that
-  frame, one larger texture may take tens of ms), as is one rewritten within 60 frames of its last
-  decode. Left at the game's size: a pack's images (a pack wins), videos, textures built on the GPU
-  from pictures it drew, a texture past 16 MiB upscaled, and any texture that would take the
-  texture cache's buffers past 1 GiB. While upscaling, the wrap or clamp mode is part of a
-  texture's cache key.
-- Kingdom Hearts Birth by Sleep with `BPR_UPSCALE=3` ran at the same frame rate as without (4,240
-  against 4,225 game frames in 110 s). Limits (a fringe under a colour test keyed on an exact
-  colour, a tight atlas's next tile at a tile's edges) are in docs/usage.md.
+- Filtered on worker threads (a quarter of the cores, 1 to 4), so the game's thread never waits:
+  a texture is drawn at the game's size until its job comes back, and the result goes in at the
+  next present (or 100 ms after the last present, for a host that presents rarely). One
+  rewritten within 60 frames of its last decode is filtered once it has held still for 30 frames.
+  At most 256 textures (256 MiB of texels) wait for a worker. If no worker thread can be made,
+  upscaling stays off (logged). Left at the game's size: a pack's images (a pack wins), videos,
+  textures built on the GPU from pictures it drew or over a buffer it draws into, textures drawn
+  with a colour test (exact colours), a texture past 16 MiB upscaled, and any texture that would
+  take the texture cache's buffers past 1 GiB. While upscaling, the wrap or clamp mode is part of
+  a texture's cache key.
+- Kingdom Hearts Birth by Sleep at 3x with `BPR_UPSCALE=3` and widescreen ran 4,206 game frames in
+  110 s against 4,251 without either. Limits
+  (a tight atlas's next tile at a tile's edges) are in docs/usage.md.
 
 ### Changed
 - Projected textures with a vertex q at or below 0 are drawn on the GPU: such a primitive keeps
@@ -90,14 +109,19 @@ and `include/bpr/platform.h` as the contract. Before 1.0, a minor version may al
   reverb one estimate (four shown frames) later. Without the thread, the estimate runs on the drawing path as before
   (logged once). `BPR_ROOM_LOG` lines end with the time on the drawing path and on the room's
   thread.
+- Geometry-aware reverb: the reverb's level follows the room constant (Sabine's reverberant
+  field) instead of openness alone: a small closed room about as loud as before, a big hall
+  quieter, open spaces nearly dry. In a recorded Monster Hunter Freedom Unite play the village's
+  reverb drops by about 12 dB, to about 20 dB under the house's (was 10 dB under).
 
 ### Tools
 - `bpr_demo --paths` also draws a dithered strip past a 64-wide target's stride and a projected
   triangle with one vertex's q below 0; both match the software exactly under `BPR_CHECK` on
   Direct3D 12 and Vulkan. `test_backend` checks how a projected triangle's q is passed.
 - `bpr_demo --wide A` draws with widescreen at aspect A and saves frames stretched to it (645 x
-  272 at 2.37); the macOS CI job checks that size. `--paths` under `BPR_CHECK` is unchanged on
-  Direct3D 12 and Vulkan. `test_platform` checks `bpr_fit` with a 21:9 picture.
+  272 at 2.37); the macOS CI job checks that size, and that the middle 480 columns of a wide frame
+  match a plain run's frame, which the plain frame stretched does not. `--paths` under
+  `BPR_CHECK` is unchanged on Direct3D 12 and Vulkan. `test_platform` checks `bpr_fit` with a 21:9 picture.
 - `bpr_demo --post LIST` (as `BPR_POST`) turns on the window's passes and `--shot WxH` (1920 x
   1080 by default with `--post`) saves each frame as `wNNNN.ppm` through `bpr_window_screenshot`;
   the macOS CI job runs `--post fxaa,sharpen,crt --shot 960x544` and checks the picture's size and
@@ -108,6 +132,9 @@ and `include/bpr/platform.h` as the contract. Before 1.0, a minor version may al
   straight edge left sharp, a diagonal staircase smoothed, no colour from transparent texels, a
   gentle ramp smooth and rising, an alpha-0 texture's RGB kept, an odd factor on an odd, non-square
   size, and bad sizes refused.
+- `test_acoustics` checks a roofed room whose back the camera never sees (closed, where the same
+  room without a roof reads open) and the reverb's level (a small closed room far louder than a
+  big half-open space).
 - `tools/shaders.py` also compiles `shaders/post.hlsl` into `src/shaders/post_dxil.h`,
   `post_spirv.h` and `post_msl.h`.
 
@@ -121,6 +148,11 @@ and `include/bpr/platform.h` as the contract. Before 1.0, a minor version may al
   out of the room, as it would close every ray. Found in a local God of War: Chains of Olympus test,
   where the open fields read as a 5 m closed room; with the sky left out they read 26 to 41 m and
   about 60 to 77% open, against 17 m in the throne room and 10 m in a hallway.
+- Geometry-aware reverb: walls behind the camera that the game never draws no longer read as open
+  indoors. A ray that meets nothing counts as open where the game has shown that direction since
+  the last new place; one never in view counts by how much sky is open overhead (rays within 45
+  degrees of up that meet a surface facing down are a roof). In a recorded Monster Hunter Freedom
+  Unite play the house reads 12% open (was 16%); the village keeps its openness.
 
 ## 0.1.2 (2026-12-10)
 

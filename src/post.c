@@ -13,7 +13,8 @@ static void *g_mu;                      /* SDL_GetAtomicPointer: the window's th
 static SDL_GPUDevice *g_dev;
 static SDL_GPUShader *g_vs, *g_fxaa, *g_ps;
 static SDL_GPUSampler *g_smp;
-static struct { SDL_GPUShader *ps; SDL_GPUTextureFormat fmt; SDL_GPUGraphicsPipeline *p; } g_pipes[4];
+#define NPIPES 8                        /* two shaders over the formats a window and a screenshot use */
+static struct { SDL_GPUShader *ps; SDL_GPUTextureFormat fmt; SDL_GPUGraphicsPipeline *p; } g_pipes[NPIPES];
 static SDL_GPUTexture *g_mid;           /* FXAA's output, the largest picture yet (P.xy is the used part) */
 static int g_mid_w, g_mid_h;
 static int g_failed;                    /* making them failed once: not tried again */
@@ -65,9 +66,13 @@ static int init(SDL_GPUDevice *dev) {
 
 static SDL_GPUGraphicsPipeline *pipe_for(SDL_GPUShader *ps, SDL_GPUTextureFormat fmt) {
     int i = 0;
-    for (; i < 4 && g_pipes[i].p; i++)
+    for (; i < NPIPES && g_pipes[i].p; i++)
         if (g_pipes[i].ps == ps && g_pipes[i].fmt == fmt) return g_pipes[i].p;
-    if (i == 4) return NULL;
+    if (i == NPIPES) {
+        static int told;
+        if (!told) { told = 1; SDL_Log("bpr: post-processing: no room for a pipeline for format %d; drawn plain", (int)fmt); }
+        return NULL;
+    }
     const SDL_GPUColorTargetDescription ct = { .format = fmt };
     const SDL_GPUGraphicsPipelineCreateInfo pi = {
         .vertex_shader = g_vs, .fragment_shader = ps, .primitive_type = SDL_GPU_PRIMITIVETYPE_TRIANGLELIST,

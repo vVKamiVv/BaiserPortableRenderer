@@ -70,6 +70,7 @@ typedef struct {
     int fresh;                      /* cleared to black by the next pass (a redrawn frame's) */
     uint32_t shown;                 /* g_frame + 1 when last presented: widescreen draws only into those */
     float wide;                     /* the aspect its picture was drawn at (wide()), 0 the PSP's */
+    int grown;                      /* fit() made its textures taller: the next snapshot is its own picture back */
     /* Without software drawing (g_sw): stale, the GPU drew here since VRAM last had its
      * picture, inside dx0..dy1 (what a copy-back writes); wx0..wy1, what the CPU wrote
      * since the last snapshot, which then copies only that (VRAM elsewhere is stale). */
@@ -112,9 +113,10 @@ typedef struct {
     int w, h, filter, nlev, seen;
     int up;                         /* bpr_backend_upscale's factor its texels are at (0 or 1: none) */
     uint32_t decoded;               /* g_frame when its texels were last decoded */
-    uint32_t later;                 /* drawn unfiltered for want of time (nonzero): filtered later */
+    int later;                      /* to be upscaled once its texels hold still and a worker has room */
+    int pending;                    /* a worker has its texels (up_install) */
+    int ctest;                      /* drawn with a colour test: kept at the game's texels (exact colours) */
     uint32_t changed;               /* g_frame its texels were last new (decoded with a new hash) */
-    uint32_t up_texels;             /* the texels filtering it makes, all levels */
     float sx, sy;
 } texent;
 /* A pack's image, its levels one after another, loaded once, shared by
@@ -216,7 +218,17 @@ static uint64_t g_untextured, g_soft, g_syncs, g_cmiss, g_dreads, g_zsyncs, g_zm
 /* Widescreen (bpr_backend_widescreen): aspects x 1000. The widest asked for, the window's
  * (the platform layer's, each present), the shown picture's (0: the PSP's). */
 #define PSP_ASPECT (480.0f / 272.0f)
-static SDL_AtomicInt g_wide_max, g_wide_win, g_pic_wide;
+static SDL_AtomicInt g_wide_max, g_wide_win, g_msaa_n, g_wide_hud;
+static int g_wide_one;                  /* the primitive wide() squeezed mapped its texture one to one before */
+/* This frame's CPU reads of pictures drawn wide (bytes, and their aspect): a whole buffer the CPU
+ * writes after reading about as much is a copy of the frame, which keeps its aspect (snapshot). */
+static uint64_t g_cpu_wide_bytes;
+static float g_cpu_wide_a;
+/* The shown picture and the aspect it was drawn at, published together (g_picture points at one),
+ * so the window never pairs one frame's aspect with another's picture. shortcut: a reader that
+ * stalls through 8 presents could read a reused slot; a lock if a host ever reads that slowly. */
+static struct shown_pic { SDL_GPUTexture *tex; float aspect; } g_pics[8];
+static unsigned g_npic;
 static float g_wide_k = 1.0f;           /* this frame's: 3D's x squeezed by it about the viewport's middle */
 static float g_wide_a;                  /* the aspect it draws at */
 static void wide_frame(void);
@@ -225,28 +237,50 @@ static void wide_frame(void);
 static SDL_AtomicInt g_up_want;
 static int g_upscale;
 static uint64_t g_own_bytes;            /* the texture cache's own buffers */
-static uint64_t g_up_spent;             /* ns filtering in g_up_frame */
-static uint32_t g_up_frame;
-static double g_up_ns = 60.0;           /* ns per output texel, as measured lately */
-#define UP_BUDGET_NS 3000000u           /* filtering on the game's thread each frame, at most about */
 #define UP_BYTES (1024ull << 20)        /* the cache's buffers, past which textures stay at the game's size */
+#define UP_QUEUE 256                    /* textures waiting for a worker, at most */
+/* The filter runs on worker threads (up_worker): a texture is drawn at the game's size until its
+ * job comes back, and up_install puts the result in at a present. */
+typedef struct upjob {
+    struct upjob *next;
+    uint64_t key, hash;                 /* the texture and texels it was filtered from */
+    uint32_t gen;                       /* g_up_gen then: a factor change drops it */
+    int up, flags, levels, lw[8], lh[8];
+    uint32_t size, need;                /* the game's bytes and the upscaled, all levels */
+    uint32_t *px, *out;                 /* the game's texels, and the filtered ones (NULL: no memory) */
+} upjob;
+static SDL_Mutex *g_up_mu;
+static SDL_Condition *g_up_cv;
+static SDL_Thread *g_up_th[4];
+static int g_up_nth, g_up_quit;
+static upjob *g_up_todo, *g_up_last, *g_up_done;   /* under g_up_mu */
+static SDL_AtomicInt g_up_waiting;      /* jobs not yet put in (queued, filtering or done) */
+static SDL_AtomicInt g_up_ndone;        /* jobs done, waiting for up_install */
+static uint64_t g_up_bytes;             /* texels copied for jobs not yet put in (game thread) */
+static int g_up_failed;                 /* no worker could be made: upscaling stays off */
+static uint64_t g_present_ns;           /* the last present (SDL_GetTicksNS) */
+#define UP_QUEUE_BYTES (256ull << 20)
+static uint32_t g_up_gen;
 void bpr_backend_upscale(int factor) { SDL_SetAtomicInt(&g_up_want, factor >= 2 ? SDL_min(factor, 4) : 0); }
 
 void bpr_backend_widescreen(float max_aspect) {
     SDL_SetAtomicInt(&g_wide_max, max_aspect > PSP_ASPECT ? (int)(SDL_min(max_aspect, 8.0f) * 1000.0f + 0.5f) : 0);
 }
+void bpr_backend_widescreen_hud(int mode) { SDL_SetAtomicInt(&g_wide_hud, mode == BPR_HUD_EDGES ? BPR_HUD_EDGES : BPR_HUD_MIDDLE); }
 void bpr_backend_window_aspect(float aspect) { SDL_SetAtomicInt(&g_wide_win, (int)(aspect * 1000.0f + 0.5f)); }
 float bpr_backend_aspect(void) {
-    const int a = SDL_GetAtomicInt(&g_pic_wide);
-    return a ? (float)a / 1000.0f : PSP_ASPECT;
+    float a;
+    bpr_backend_picture(NULL, &a);
+    return a;
 }
 
 SDL_GPUDevice *bpr_backend_device(void) { return g_dev; }
-int bpr_backend_msaa(void) { return g_samples == SDL_GPU_SAMPLECOUNT_8 ? 8 : g_samples == SDL_GPU_SAMPLECOUNT_4 ? 4
-                                   : g_samples == SDL_GPU_SAMPLECOUNT_2 ? 2 : 1; }
+int bpr_backend_msaa(void) { const int n = SDL_GetAtomicInt(&g_msaa_n); return n ? n : 1; }
 
-SDL_GPUTexture *bpr_backend_picture(int *scale) {
-    SDL_GPUTexture *t = (SDL_GPUTexture *)SDL_GetAtomicPointer(&g_picture);
+SDL_GPUTexture *bpr_backend_picture(int *scale, float *aspect) {
+    const struct shown_pic *p = (const struct shown_pic *)SDL_GetAtomicPointer(&g_picture);
+    SDL_GPUTexture *t = p ? p->tex : NULL;
+    if (aspect) *aspect = p && p->aspect > 0 ? p->aspect : PSP_ASPECT;
     if (t && scale) *scale = g_scale;   /* after the load: init sets g_scale before the first picture */
     return t;
 }
@@ -937,8 +971,11 @@ static void push(batch *b, void (*full)(void), const draw_rec *proto, uint32_t r
 static void zfit(zbuf *zb, const target *t);
 static void snap_draw(target *t, int z, int x0, int y0, int x1, int y1);
 static void snapshot(target *t, int z) {
-    if (t->wx1 <= t->wx0 || (t->wx0 <= 0 && t->wx1 >= 480 && t->wy0 <= 0 && t->wy1 >= SH))
-        t->wide = 0;                    /* VRAM over all of it (a movie frame): the PSP's aspect (wide()) */
+    /* VRAM over all of it: a movie frame, at the PSP's aspect (wide()), unless it is the target's
+     * own picture back (fit) or the CPU copied a picture drawn wide into it this frame. */
+    if (!t->grown && (t->wx1 <= t->wx0 || (t->wx0 <= 0 && t->wx1 >= 480 && t->wy0 <= 0 && t->wy1 >= SH)))
+        t->wide = g_cpu_wide_bytes * 2 >= (uint64_t)t->stride * SH * (t->fmt == 3 ? 4u : 2u) ? g_cpu_wide_a : 0;
+    t->grown = 0;
     vm_flush(t->addr, t->stride * (uint32_t)t->h * (t->fmt == 3 ? 4u : 2u));   /* VRAM as copy-backs left it */
     if (z < 0) return;
     t->gen++;
@@ -1535,14 +1572,133 @@ static SDL_GPUBuffer *own_fit(texent *e, uint32_t size) {
     return e->own = b;
 }
 
-/* Whether filtering `out` texels fits this frame's share of the game thread's time for
- * bpr_backend_upscale (UP_BUDGET_NS, by the measured cost per texel). One too big for any
- * frame's share is filtered once its texels have held still for 30 frames (not a step of a
- * palette fade), as the first filtered that frame. */
-static int up_time(const texent *e, uint64_t out) {
-    if (g_up_frame != g_frame) { g_up_frame = g_frame; g_up_spent = 0; }
-    return (double)g_up_spent + (double)out * g_up_ns <= (double)UP_BUDGET_NS ||
-           (g_frame - e->changed >= 30 && !g_up_spent);
+/* A worker: jobs one after another, every level through bpr_upscale into one buffer. */
+static int SDLCALL up_worker(void *unused) {
+    (void)unused;
+    SDL_LockMutex(g_up_mu);
+    for (;;) {
+        while (!g_up_todo && !g_up_quit) SDL_WaitCondition(g_up_cv, g_up_mu);
+        if (g_up_quit) break;
+        upjob *j = g_up_todo;
+        g_up_todo = j->next;
+        if (!g_up_todo) g_up_last = NULL;
+        SDL_UnlockMutex(g_up_mu);
+        uint32_t *big = malloc(j->need), *d = big;
+        const uint32_t *from = j->px;
+        for (int l = 0; big && l <= j->levels; l++) {
+            uint32_t *u = bpr_upscale(from, j->lw[l], j->lh[l], j->up, j->flags);
+            if (!u) { free(big); big = NULL; break; }
+            const size_t texels = (size_t)j->lw[l] * (size_t)j->lh[l];
+            memcpy(d, u, texels * (size_t)(j->up * j->up) * 4);
+            free(u);
+            from += texels;
+            d += texels * (size_t)(j->up * j->up);
+        }
+        j->out = big;
+        SDL_LockMutex(g_up_mu);
+        j->next = g_up_done;
+        g_up_done = j;
+        SDL_AddAtomicInt(&g_up_ndone, 1);
+    }
+    SDL_UnlockMutex(g_up_mu);
+    return 0;
+}
+
+/* The workers, made at the first job: a quarter of the cores, 1 to 4. */
+static int up_start(void) {
+    if (g_up_nth) return 1;
+    if (g_up_failed) return 0;
+    g_up_quit = 0;
+    if (!g_up_mu) g_up_mu = SDL_CreateMutex();
+    if (!g_up_cv) g_up_cv = SDL_CreateCondition();
+    const int n = g_up_mu && g_up_cv ? SDL_clamp(SDL_GetNumLogicalCPUCores() / 4, 1, 4) : 0;
+    for (int i = 0; i < n; i++)
+        if ((g_up_th[g_up_nth] = SDL_CreateThread(up_worker, "bpr upscale", NULL)) != NULL) g_up_nth++;
+    if (!g_up_nth) { g_up_failed = 1; SDL_Log("bpr: no thread for texture upscaling: %s; off", SDL_GetError()); }
+    return g_up_nth > 0;
+}
+
+/* st's texels px (size bytes, every level), decoded for e, to a worker at factor up. */
+static int up_submit(texent *e, const psp_draw_state *st, int levels, const uint32_t *px, uint32_t size,
+                     uint32_t need, int up) {
+    if (SDL_GetAtomicInt(&g_up_waiting) >= UP_QUEUE || g_up_bytes + size > UP_QUEUE_BYTES || !up_start()) return 0;
+    upjob *j = calloc(1, sizeof *j);
+    uint32_t *copy = j ? malloc(size) : NULL;
+    if (!copy) { free(j); return 0; }
+    memcpy(copy, px, size);
+    j->key = e->key;
+    j->hash = e->hash;
+    j->gen = g_up_gen;
+    j->up = up;
+    j->flags = (st->tex_clamp_u ? BPR_UP_CLAMP_U : 0) | (st->tex_clamp_v ? BPR_UP_CLAMP_V : 0);
+    j->levels = levels;
+    for (int l = 0; l <= levels; l++) { j->lw[l] = level_state(st, l).tex_w; j->lh[l] = level_state(st, l).tex_h; }
+    j->need = need;
+    j->px = copy;
+    j->size = size;
+    g_up_bytes += size;
+    SDL_AddAtomicInt(&g_up_waiting, 1);
+    SDL_LockMutex(g_up_mu);
+    if (g_up_last) g_up_last->next = j; else g_up_todo = j;
+    g_up_last = j;
+    SDL_SignalCondition(g_up_cv);
+    SDL_UnlockMutex(g_up_mu);
+    e->pending = 1;
+    return 1;
+}
+
+/* The workers' finished jobs into their textures, each whose texture still holds the texels it
+ * was filtered from: after a flush, so no draw queued reads them at the old size. At a present
+ * (its flush done already), or at a texture lookup 100 ms after the last present (a host that
+ * draws several frames a present). */
+static void up_install(void) {
+    if (!g_up_mu || !SDL_GetAtomicInt(&g_up_ndone)) return;
+    flush();
+    SDL_LockMutex(g_up_mu);
+    upjob *d = g_up_done;
+    g_up_done = NULL;
+    SDL_SetAtomicInt(&g_up_ndone, 0);
+    SDL_UnlockMutex(g_up_mu);
+    while (d) {
+        upjob *j = d;
+        d = d->next;
+        SDL_AddAtomicInt(&g_up_waiting, -1);
+        g_up_bytes -= j->size;
+        uint32_t i = (uint32_t)j->key & (MAX_TEX - 1);
+        while (g_tex[i].buf && g_tex[i].key != j->key) i = (i + 1) & (MAX_TEX - 1);
+        texent *e = g_tex[i].buf ? &g_tex[i] : NULL;
+        if (e) e->pending = 0;
+        if (e && j->out && j->gen == g_up_gen && e->hash == j->hash && e->buf == e->own && !e->ctest &&
+            e->own_size >= j->need && own_fit(e, j->need)) {    /* made for it at decode: within the budget */
+            e->buf = e->own;
+            queue_upload(j->out, j->need, e->own);
+            j->out = NULL;
+            e->up = j->up;
+            e->w = j->lw[0] * j->up;
+            e->h = j->lh[0] * j->up;
+            e->sx = e->sy = (float)j->up;
+        }
+        free(j->px);
+        free(j->out);
+        free(j);
+    }
+}
+
+/* The workers stopped, and their jobs dropped. */
+static void up_stop(void) {
+    if (!g_up_mu) return;
+    SDL_LockMutex(g_up_mu);
+    g_up_quit = 1;
+    SDL_BroadcastCondition(g_up_cv);
+    SDL_UnlockMutex(g_up_mu);
+    for (int i = 0; i < g_up_nth; i++) SDL_WaitThread(g_up_th[i], NULL);
+    g_up_nth = 0;
+    for (upjob *l = g_up_todo; l;) { upjob *n = l->next; free(l->px); free(l); l = n; }
+    for (upjob *l = g_up_done; l;) { upjob *n = l->next; free(l->px); free(l->out); free(l); l = n; }
+    g_up_todo = g_up_last = g_up_done = NULL;
+    SDL_SetAtomicInt(&g_up_waiting, 0);
+    SDL_SetAtomicInt(&g_up_ndone, 0);
+    g_up_bytes = 0;
 }
 
 /* A texture over pictures the GPU drew, or over g_vm's newer pages, decoded on the GPU from
@@ -1675,8 +1831,10 @@ static int drawn_since(uint32_t lo, uint32_t hi, uint64_t at) {
 
 static const texent *texture(const psp_draw_state *st, int max_v) {
     const int want = g_sw ? 0 : SDL_GetAtomicInt(&g_up_want);  /* the software's VRAM keeps the game's texels */
+    if (SDL_GetTicksNS() - g_present_ns > 100000000u) up_install();    /* no present lately */
     if (want != g_upscale) {            /* every texture decoded again at the new factor */
         g_upscale = want;
+        g_up_gen++;                     /* jobs at the old factor are dropped as they come back */
         evict(1);
     }
     if (st->tex_fmt > PSP_TPSM_DXT5 || st->tex_w <= 0 || st->tex_h <= 0 || st->tex_bw <= 0 ||
@@ -1699,7 +1857,16 @@ static const texent *texture(const psp_draw_state *st, int max_v) {
     /* The palette is part of the key: one texture drawn with two CLUTs in a
      * frame is two decodes. */
     if (indexed && st->clut) key = hash_bytes(key, st->clut, 1024);
-    if (g_upscale > 1) {                /* upscaled, its edges wrap round or not as it is drawn */
+    uint32_t lo, hi;
+    tex_span(st, levels, &lo, &hi);
+    /* Over a buffer the GPU draws into: built on the GPU or read back from its picture, a scaled
+     * picture already, whose alpha is the stencil's; not upscaled. */
+    int picture = 0;
+    for (int k = 0; k < g_nt && !picture; k++) {
+        const uint32_t a = vram_addr(g_t[k].addr), len = g_t[k].stride * (uint32_t)g_t[k].h * (g_t[k].fmt == 3 ? 4u : 2u);
+        picture = lo < a + len && hi > a;
+    }
+    if (g_upscale > 1 && !picture) {    /* upscaled, its edges wrap round or not as it is drawn */
         const uint32_t cl = (uint32_t)(st->tex_clamp_u != 0) | (uint32_t)(st->tex_clamp_v != 0) << 1;
         key = hash_bytes(key, (const uint8_t *)&cl, sizeof cl);
     }
@@ -1719,8 +1886,6 @@ static const texent *texture(const psp_draw_state *st, int max_v) {
         if (seen != e->seen) { e->seen = seen; e->hash = 0; e->checked = g_frame - 1; }    /* this frame too */
     }
     if (gpu_texels(e, st, key)) return e;
-    uint32_t lo, hi;
-    tex_span(st, levels, &lo, &hi);
     vram_read(lo, hi - lo);             /* a texture over a framebuffer the GPU drew: its picture in VRAM first */
     if (e->buf && e->checked == g_frame && !drawn_since(lo, hi, e->at)) return e;
     e->src = 0;
@@ -1735,9 +1900,10 @@ static const texent *texture(const psp_draw_state *st, int max_v) {
         const uint8_t *ls = psp_mem_ptr(lv.tex_addr, ln);
         h = hash_bytes(h, ls ? ls : (const uint8_t *)"", ls ? ln : 0);
     }
-    /* Drawn unfiltered (for want of time, or as it kept changing): filtered once its texels have
-     * held still for 30 frames and there is time. */
-    const int upgrade = e->later && g_upscale > 1 && g_frame - e->changed >= 30 && up_time(e, e->up_texels);
+    /* Drawn unfiltered as it kept changing (or the workers were full): to a worker once its texels
+     * have held still for 30 frames, decoded again for it. */
+    const int upgrade = e->later && g_upscale > 1 && !e->pending && g_frame - e->changed >= 30 &&
+                        SDL_GetAtomicInt(&g_up_waiting) < UP_QUEUE;
     if (e->buf && e->hash == h && !upgrade) { e->checked = g_frame; e->at = g_seq; return e; }
     /* Its texels changed within 60 frames of the last decode: a texture the game keeps rewriting,
      * drawn unfiltered until it holds still (a filter every frame would cost too much). */
@@ -1775,14 +1941,13 @@ static const texent *texture(const psp_draw_state *st, int max_v) {
     uint32_t size = 0;
     for (int l = 0; l <= levels; l++) size += (uint32_t)level_state(st, l).tex_w * (uint32_t)level_state(st, l).tex_h * 4;
     /* bpr_backend_upscale: every level n times larger each way, up to 16 MiB; not a video's frames,
-     * nor past the cache's memory. The buffer is made at that size even while the texels wait
-     * for time to filter them (e->later), so the upgrade fits. */
-    int up = g_upscale > 1 && !video_texture(st->tex_addr) && size <= (16u << 20) / (uint32_t)(g_upscale * g_upscale) ? g_upscale : 1;
+     * a picture, one drawn with a colour test, nor past the cache's memory. Decoded at the game's
+     * size, and a worker filters it (up_install); the buffer is made at the upscaled size now, so
+     * the result fits. */
+    int up = g_upscale > 1 && !g_up_failed && !video_texture(st->tex_addr) && !picture && !e->ctest &&
+             size <= (16u << 20) / (uint32_t)(g_upscale * g_upscale) ? g_upscale : 1;
     uint32_t need = size * (uint32_t)(up * up);
     if (up > 1 && g_own_bytes + (need > e->own_size ? need : 0) > UP_BYTES) { up = 1; need = size; }
-    e->up_texels = need / 4;
-    const int now = up > 1 && !moving && up_time(e, e->up_texels) ? up : 1;
-    e->later = now < up ? (e->later ? e->later : g_frame) : 0;
     const int fresh = !e->own;
     if (!own_fit(e, need)) return NULL;
     if (fresh) {
@@ -1802,34 +1967,8 @@ static const texent *texture(const psp_draw_state *st, int max_v) {
     psp_mem_vram_quiet(-1);
     e->nlev = levels ? levels + 1 : 0;
     if (keyed && g_dump_dir && !(files && !*files[0])) dump(st, hit.cachekey, hit.hash, px, hit.w, hit.h);
-    if (now > 1) {                      /* the game's texels dumped above, the upscaled drawn */
-        const Uint64 t0 = SDL_GetTicksNS();
-        const int flags = (st->tex_clamp_u ? BPR_UP_CLAMP_U : 0) | (st->tex_clamp_v ? BPR_UP_CLAMP_V : 0);
-        uint32_t *big = malloc(need), *d = big;
-        const uint32_t *from = px;
-        for (int l = 0; big && l <= levels; l++) {
-            const psp_draw_state lv = level_state(st, l);
-            uint32_t *u = bpr_upscale(from, lv.tex_w, lv.tex_h, up, flags);
-            if (!u) { free(big); big = NULL; break; }
-            const size_t texels = (size_t)lv.tex_w * (size_t)lv.tex_h;
-            memcpy(d, u, texels * (size_t)(up * up) * 4);
-            free(u);
-            from += texels;
-            d += texels * (size_t)(up * up);
-        }
-        free(px);
-        if (!big) return NULL;          /* no memory: tried again next draw (e->hash not set) */
-        const Uint64 dt = SDL_GetTicksNS() - t0;
-        g_up_spent += dt;
-        g_up_ns = g_up_ns * 0.75 + 0.25 * (double)dt / (double)(need / 4);
-        px = big;
-        size = need;
-        e->up = up;
-        e->w = st->tex_w * up;
-        e->h = st->tex_h * up;
-        e->sx = e->sy = (float)up;
-    }
     e->hash = h;                        /* only now: a failed decode is tried again */
+    e->later = up > 1 && (moving || !up_submit(e, st, levels, px, size, need, up));
     e->checked = g_frame;
     e->at = g_seq;
     e->decoded = g_frame;
@@ -2329,6 +2468,7 @@ static void fit(target *t, int need) {
     t->stale = 0;
     t->dirty = 1;
     t->wx0 = t->wx1 = 0;                /* the next snapshot takes all of VRAM */
+    t->grown = 1;                       /* VRAM holds its own picture: drawn wide, it stays wide */
     g_rec.ok = 0;                       /* a kept frame names the old picture */
 }
 
@@ -2509,7 +2649,8 @@ static void gpu_draw(int prim, const psp_vertex *v, int count, const psp_draw_st
              * the nearest texel: the GE's bilinear filter has nothing to blend there, and between
              * the PSP's pixels it would reach past a sprite's edge into the texels beside it (a
              * font's next glyph, the far side of a tile), a line at every edge. */
-            else if (g_scale > 1 && !st->xf && !te->filter && te->buf == te->own && bpr_one_to_one(prim, v, count))
+            else if (g_scale > 1 && !st->xf && !te->filter && te->buf == te->own &&
+                     (g_wide_one || bpr_one_to_one(prim, v, count)))     /* squeezed by wide(): as it was */
                 fl |= F_NEAREST;
         }
         if (tex && te->buf == te->own && te->nlev) fl |= F_MIPS;   /* the game's levels */
@@ -2517,6 +2658,11 @@ static void gpu_draw(int prim, const psp_vertex *v, int count, const psp_draw_st
         if (st->fog && st->xf) fl |= F_FOG;
         if (st->ctest && st->ctest_func != 1) {
             fl |= F_CTEST;
+            if (tex && te->buf == te->own && !te->ctest) {     /* upscaled texels would miss the exact colours */
+                texent *m = (texent *)te;
+                m->ctest = 1;
+                if (m->up > 1 || m->pending || m->later) m->hash = 0;   /* at the game's texels from the next draw */
+            }
             d.u.u4[0] = (uint32_t)st->ctest_func;
             d.u.u4[1] = st->ctest_ref;
             d.u.u4[2] = st->ctest_mask;
@@ -2974,8 +3120,8 @@ static int redraw(const frame_rec *b, const frame_rec *a, int mode, float t) {
     return 1;
 }
 
-SDL_GPUTexture *bpr_backend_frame(int *scale) {
-    SDL_GPUTexture *shown = bpr_backend_picture(scale);
+SDL_GPUTexture *bpr_backend_frame(int *scale, float *aspect) {
+    SDL_GPUTexture *shown = bpr_backend_picture(scale, aspect);
     if (!g_smooth || !g_mu || !shown) return shown;     /* none: the game shows VRAM the GPU did not draw */
     SDL_LockMutex(g_mu);
     const frame_rec *b = &g_shown[1], *a = &g_shown[0];
@@ -3064,7 +3210,8 @@ static uint32_t *download(SDL_GPUTexture *tex, int rows) { return download_bytes
 
 uint32_t *bpr_backend_screenshot(int *w, int *h) {
     int sc = 1;
-    SDL_GPUTexture *tex = g_dev ? bpr_backend_picture(&sc) : NULL;
+    float a = PSP_ASPECT;
+    SDL_GPUTexture *tex = g_dev ? bpr_backend_picture(&sc, &a) : NULL;
     uint32_t *px = tex ? download(tex, SH) : NULL;     /* TW * sc wide: the visible 480 * sc of each row kept */
     if (!px) return NULL;
     const int pw = TW * sc, oh = SH * sc;
@@ -3073,7 +3220,6 @@ uint32_t *bpr_backend_screenshot(int *w, int *h) {
         SDL_memmove(px + (size_t)y * ow, px + (size_t)y * pw, (size_t)ow * 4);
         for (int x = 0; x < ow; x++) px[(size_t)y * ow + x] |= 0xFF000000u;    /* alpha is the stencil's */
     }
-    const float a = bpr_backend_aspect();
     if (a > PSP_ASPECT + 0.001f) {      /* widescreen: stretched out as the window shows it, linearly */
         const int ww = (int)SDL_lroundf((float)oh * a);
         uint32_t *wp = malloc((size_t)ww * oh * 4);
@@ -3521,6 +3667,7 @@ static int bpr_init(int width, int height) {
                   : g_msaa == 2 ? SDL_GPU_SAMPLECOUNT_2 : SDL_GPU_SAMPLECOUNT_1;
         SDL_Log("bpr: not enough GPU memory for the targets; trying %dx, MSAA %dx", g_scale, g_msaa);
     }
+    SDL_SetAtomicInt(&g_msaa_n, g_msaa);
     /* What F_DREAD draws read: each thread that draws its own (the shader binds one with MSAA too). */
     const SDL_GPUSamplerCreateInfo si = { .min_filter = SDL_GPU_FILTER_NEAREST, .mag_filter = SDL_GPU_FILTER_NEAREST,
                                           .address_mode_u = SDL_GPU_SAMPLERADDRESSMODE_CLAMP_TO_EDGE,
@@ -3560,6 +3707,8 @@ static int bpr_init(int width, int height) {
     g_sw = g_check || (sw && sw[0] == '1');
     const char *wd = SDL_getenv("BPR_WIDE");  /* widescreen for a host with no setting of its own */
     if (wd && !SDL_GetAtomicInt(&g_wide_max)) bpr_backend_widescreen((float)SDL_atof(wd));
+    const char *wh = SDL_getenv("BPR_WIDE_HUD");
+    if (wh && !SDL_GetAtomicInt(&g_wide_hud) && !SDL_strcasecmp(wh, "edges")) bpr_backend_widescreen_hud(BPR_HUD_EDGES);
     const char *upe = SDL_getenv("BPR_UPSCALE");  /* likewise texture upscaling */
     if (upe && !SDL_GetAtomicInt(&g_up_want)) bpr_backend_upscale(SDL_atoi(upe));
     wide_frame();
@@ -3578,6 +3727,7 @@ static void bpr_shutdown(void) {
     SDL_SetAtomicInt(&g_pipe_stop, 1);
     if (g_pipe_th) SDL_WaitThread(g_pipe_th, NULL);     /* after the one it's making */
     g_pipe_th = NULL;
+    up_stop();
     room_stop();
     psp_render_software.shutdown();
 }
@@ -3699,11 +3849,13 @@ static void wide_frame(void) {
  * perspective through its transform (x scale times g_wide_k, the viewport's middle moved
  * likewise, so what lay past the PSP's edges comes in), which marks the buffer wide; 2D, and 3D
  * in an orthographic projection, while the buffer is wide, about x = 240, so a HUD keeps the
- * PSP's aspect. Left as it is: clears, primitives across the whole width (a fade, an overlay),
- * 2D textured from a buffer drawn on the GPU (a copy of the frame) and anything before the
- * buffer is wide, which the stretch widens with the picture. A colour clear or an opaque 2D
- * picture over the whole screen, or the CPU writing it (a movie), starts the buffer over at the
- * PSP's aspect, which it is shown at until 3D in perspective comes. */
+ * PSP's aspect (BPR_HUD_EDGES: one in the left or right 40% about that edge instead, so it stays
+ * at the screen's edge). Left as it is: clears, primitives across the whole width (a fade, an
+ * overlay), 2D textured from a buffer drawn on the GPU (a copy of the frame: a whole-screen one
+ * gives the buffer its source's aspect) and anything before the buffer is wide, which the stretch
+ * widens with the picture. A colour clear or an opaque 2D picture over the whole screen, or the
+ * CPU writing it (a movie; a CPU copy of a wide picture keeps it, snapshot), starts the buffer
+ * over at the PSP's aspect, which it is shown at until 3D in perspective comes. */
 static int wide_across(const psp_vertex *v, int count, int rows) {
     int lo = SDL_MAX_SINT32, hi = SDL_MIN_SINT32, top = SDL_MAX_SINT32, bot = SDL_MIN_SINT32;
     for (int i = 0; i < count; i++) {
@@ -3718,9 +3870,17 @@ static int wide_across(const psp_vertex *v, int count, int rows) {
 
 static psp_vertex *g_widev;
 static int g_cwidev;
-static const psp_vertex *wide(const psp_vertex *v, int count, const psp_draw_state **pst, psp_draw_state *ws,
-                              psp_xform *wx) {
+
+/* Writes every pixel over the whole screen, reading none (not a blended overlay). */
+static int copy_whole(const psp_draw_state *st, const psp_vertex *v, int count) {
+    return !st->blend && !st->atest && !(st->ctest && st->ctest_func != 1) && !st->stest &&
+           !(st->ztest && st->zfunc != 1) && !(st->write_mask & 0xFFFFFFu) && !(st->logic && st->logic_op != 3) &&
+           wide_across(v, count, 1);
+}
+static const psp_vertex *wide(int prim, const psp_vertex *v, int count, const psp_draw_state **pst,
+                              psp_draw_state *ws, psp_xform *wx) {
     const psp_draw_state *st = *pst;
+    g_wide_one = 0;
     if (g_wide_k >= 1.0f || g_cur < 0 || st->sc_x0 > 0 || st->sc_x1 < 479 || g_t[g_cur].stride < 480 ||
         !g_t[g_cur].shown || g_frame + 1 - g_t[g_cur].shown > 8)
         return v;
@@ -3731,17 +3891,28 @@ static const psp_vertex *wide(const psp_vertex *v, int count, const psp_draw_sta
     }
     const float *P = st->xf ? st->xf->proj : NULL;
     const int flat = !P || (P[3] == 0 && P[7] == 0 && P[11] == 0 && P[15] == 1);    /* 2D, or orthographic */
+    float anchor = 240.0f;              /* the x it is squeezed about */
     if (flat) {
         int copy = 0;                   /* textured from a buffer drawn on the GPU */
         for (int i = 0; st->tex_enable && !copy && i < g_nt; i++) {
-            const uint32_t a = vram_addr(st->tex_addr), ta = vram_addr(g_t[i].addr);
-            copy = g_t[i].stride && a >= ta && a < ta + g_t[i].stride * (uint32_t)g_t[i].h * (g_t[i].fmt == 3 ? 4u : 2u);
+            const target *s = &g_t[i];
+            const uint32_t a = vram_addr(st->tex_addr), ta = vram_addr(s->addr), rowb = s->stride * (s->fmt == 3 ? 4u : 2u);
+            if (!s->stride || a < ta || a >= ta + rowb * (uint32_t)s->h) continue;
+            /* Not where the CPU wrote since (a texture over bytes a buffer once used). */
+            const int row = (int)((a - ta) / rowb);
+            if (s->dirty && (s->wx1 <= s->wx0 || (row >= s->wy0 && row < s->wy1))) continue;
+            copy = 1;
+            if (s != t && s->shown && g_frame + 1 - s->shown <= 8 && copy_whole(st, v, count))
+                t->wide = s->wide;      /* a shown frame copied over all of it: its aspect */
         }
-        const int every = !st->blend && !st->atest && !(st->ctest && st->ctest_func != 1) && !st->stest &&
-                          !(st->ztest && st->zfunc != 1) && !(st->write_mask & 0xFFFFFFu) &&
-                          !(st->logic && st->logic_op != 3);    /* writes every pixel, reading none */
-        if (!P && !copy && every && wide_across(v, count, 1)) t->wide = 0;    /* a new picture */
+        if (!P && !copy && copy_whole(st, v, count)) t->wide = 0;    /* a new picture */
         if (!t->wide || copy || wide_across(v, count, 0)) return v;
+        if (SDL_GetAtomicInt(&g_wide_hud) == BPR_HUD_EDGES) {
+            int lo = SDL_MAX_SINT32, hi = SDL_MIN_SINT32;
+            for (int i = 0; i < count; i++) { lo = SDL_min(lo, v[i].x); hi = SDL_max(hi, v[i].x); }
+            anchor = hi <= 192 * 16 ? 0.0f : lo >= 288 * 16 ? 480.0f : 240.0f;
+        }
+        g_wide_one = !st->xf && bpr_one_to_one(prim, v, count);
     }
     psp_vertex *o = grow(g_widev, &g_cwidev, count, sizeof *o);
     if (!o) return v;
@@ -3749,7 +3920,7 @@ static const psp_vertex *wide(const psp_vertex *v, int count, const psp_draw_sta
     if (st->xf) {
         *wx = *st->xf;
         wx->xscale *= g_wide_k;
-        wx->xpos = wx->offx + 240.0f + (wx->xpos - wx->offx - 240.0f) * g_wide_k;
+        wx->xpos = wx->offx + anchor + (wx->xpos - wx->offx - anchor) * g_wide_k;
         *ws = *st;
         ws->xf = wx;
         *pst = ws;
@@ -3757,7 +3928,7 @@ static const psp_vertex *wide(const psp_vertex *v, int count, const psp_draw_sta
     }
     for (int i = 0; i < count; i++) {
         o[i] = v[i];
-        if (!st->xf) o[i].x = 240 * 16 + (int)SDL_lroundf((float)(v[i].x - 240 * 16) * g_wide_k);
+        if (!st->xf) o[i].x = (int)(anchor * 16) + (int)SDL_lroundf((float)(v[i].x - (int)(anchor * 16)) * g_wide_k);
         else if (!o[i].behind) psp_project(wx, o[i].clip, &o[i]);
     }
     return o;
@@ -3767,7 +3938,7 @@ static void bpr_draw(int prim, const psp_vertex *v, int count, const psp_draw_st
     room_keep(prim, v, count, st, g_sw_addr);
     psp_draw_state ws;
     psp_xform wx;
-    v = wide(v, count, &st, &ws, &wx);
+    v = wide(prim, v, count, &st, &ws, &wx);
     gpu_draw(prim, v, count, st);       /* first: it may snapshot VRAM as it was before this primitive */
     if (g_sw || g_cur < 0 || g_one) {   /* < 0: no GPU target, VRAM is shown */
         if (g_cur < 0 || g_one) {
@@ -3808,17 +3979,22 @@ static void bpr_present(uint32_t addr, uint32_t stride, int fmt) {
     if (t && t->dirty) snapshot(t, zbuf_for(0));    /* the CPU wrote it: a movie frame, say */
     if (!t) vm_flush(addr, stride * SH * (fmt == 3 ? 4u : 2u));     /* the window shows VRAM */
     flush();
+    up_install();                       /* textures the workers upscaled, from the next frame */
+    g_present_ns = SDL_GetTicksNS();
     if (t) resolve(t);                  /* the window, check and kept frames read the picture */
     if (t && g_check) check(t);
     if (t) t->shown = g_frame + 1;
     if (t && g_wide_k >= 1.0f) t->wide = 0;     /* drawn without widescreen (turned off, or a 16:9 window) */
-    SDL_SetAtomicInt(&g_pic_wide, t && t->wide > 0 ? (int)(t->wide * 1000.0f + 0.5f) : 0);
-    SDL_SetAtomicPointer(&g_picture, t ? t->tex : NULL);    /* first: until t is kept, the window shows it as is */
+    struct shown_pic *sp = &g_pics[g_npic++ % 8];
+    sp->tex = t ? t->tex : NULL;
+    sp->aspect = t && t->wide > 0 ? t->wide : PSP_ASPECT;
+    SDL_SetAtomicPointer(&g_picture, sp);   /* first: until t is kept, the window shows it as is */
     if (g_smooth) {
         if (t && g_redraw_check && g_shown[1].moving && drawn_into(i)) redraw_check(t, 1);    /* before t is kept */
         if (cut(t ? i : -1) && g_redraw_check) redraw_check(t, 0);
     }
     g_frame++;
+    g_cpu_wide_bytes = 0;
     wide_frame();
     int n = 0;
     for (int k = 0; k < g_ndead; k++)
@@ -4083,7 +4259,19 @@ static void software_one(const psp_vertex *v, int count, const psp_draw_state *s
  * than it first gets the GPU's picture into VRAM, so a snapshot never takes pixels VRAM
  * has stale. A read first gets the GPU's picture into VRAM (vram_read). */
 static void bpr_vram_access(uint32_t addr, uint32_t size, int write) {
-    if (!write) { vram_read(addr, size); return; }
+    if (!write) {
+        const uint32_t a = vram_addr(addr);
+        for (int i = 0; i < g_nt; i++) {
+            const target *t = &g_t[i];
+            if (t->wide > 0 && a >= t->addr && a < t->addr + t->stride * (uint32_t)t->h * (t->fmt == 3 ? 4u : 2u)) {
+                g_cpu_wide_bytes += size;
+                g_cpu_wide_a = t->wide;
+                break;
+            }
+        }
+        vram_read(addr, size);
+        return;
+    }
     vm_flush(addr, size);               /* the write lands over what copy-backs left there */
     tex_written(addr, size);
     addr = vram_addr(addr);             /* the CPU writes VRAM through its uncached mirror too */
@@ -4100,6 +4288,7 @@ static void bpr_vram_access(uint32_t addr, uint32_t size, int write) {
         const int wider = s % bytes || (e + 1) % bytes || (y1 - y0 > 1 && (s % rowb || (e + 1) % rowb));
         if (y1 - y0 > 1) { x0 = 0; x1 = (int)t->stride; }
         if (wider && t->stale && (!g_sw || g_check)) vram_sync(t);
+        t->grown = 0;                   /* the CPU's now, not the target's own picture */
         written(t, x0, x1, y0, y1);
     }
     for (int i = 0; i < g_nz; i++) {
