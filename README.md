@@ -6,8 +6,8 @@ was asked to draw, on Direct3D 12, Vulkan or Metal, at the PSP's resolution or u
 checks itself frame by frame against psprecomp's software rasterizer.
 
 **[Website](https://vvkamivv.github.io/BaiserPortableRenderer/)**: the demos as videos, sliders to
-compare the PSP's resolution with 4x, MSAA, anisotropic filtering and a texture pack, and the
-reverb's recording.
+compare the PSP's resolution with 4x, MSAA, anisotropic filtering, a texture pack, texture
+upscaling, widescreen and the CRT look, and the reverb's recordings.
 
 > **Work in progress.** The GPU backend and the SDL3 window, input and audio are in place and
 > drive [Persona's recomp](https://github.com/vVKamiVv/persona-psp-recomp). Other games' recomps

@@ -3,6 +3,14 @@
 BaiserPortableRenderer follows [semantic versioning](https://semver.org/) with `include/bpr/bpr.h`
 and `include/bpr/platform.h` as the contract. Before 1.0, a minor version may also change the API.
 
+## Unreleased
+
+### Website
+- Sliders for widescreen, the CRT look and texture upscaling; the status and the games as rows
+  with each feature's call; a real `BPR_CHECK` line from the demo; the reverb's rays, from the
+  measured rooms, in place of the webs; blackletter for headings only; headings, a main landmark,
+  keyboard steps on the slider and a share preview.
+
 ## 0.2.0 (2026-12-11)
 
 ### Widescreen (opt-in)
@@ -141,7 +149,8 @@ and `include/bpr/platform.h` as the contract. Before 1.0, a minor version may al
 ### Website
 - A site on GitHub Pages (`site/`, published by `.github/workflows/pages.yml`): the demos as videos,
   sliders to compare the PSP's resolution with 4x, MSAA, anisotropic filtering and a texture pack,
-  and the reverb's recording, all from `bpr_demo`.
+  and the reverb's recording, all from `bpr_demo`, with God of War: Chains of Olympus's own sound,
+  the reverb off and on.
 
 ### Fixed
 - Geometry-aware reverb: a sky drawn round the camera (a model with its origin at the eye) is left
