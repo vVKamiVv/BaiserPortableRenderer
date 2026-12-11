@@ -8,12 +8,15 @@
  * of light under a spinning crystal with a see-through shell, a ring of lit panels turning
  * around it, and glowing particles added on top. The camera circles it once in `frames`.
  *
- *   bpr_demo <out folder> [--frames N] [--scale N] [--msaa N] [--aniso N] [--wide A] [--full] [--paths] [--pack DIR] [--dump DIR] [--audio WAV] [--pipes FILE]
+ *   bpr_demo <out folder> [--frames N] [--scale N] [--msaa N] [--aniso N] [--wide A] [--post LIST] [--shot WxH] [--full] [--paths] [--pack DIR] [--dump DIR] [--audio WAV] [--pipes FILE]
  *   bpr_demo --textures <folder>
  *
  * Each frame is saved as gNNNN.ppm, as the GPU drew it (480 x 272 times the scale; --wide A,
  * widescreen at aspect A such as 2.37, stretched to it: bpr_backend_widescreen). Under
- * BPR_CHECK=1, sNNNN.ppm is the software rasterizer's frame too, read from VRAM. --textures
+ * BPR_CHECK=1, sNNNN.ppm is the software rasterizer's frame too, read from VRAM. --post LIST
+ * (comma-separated fxaa, sharpen[=0..1], crt, lcd) sets bpr_window_post, and wNNNN.ppm is the
+ * picture as the window would show it at --shot's size (1920x1080 by default):
+ * bpr_window_screenshot. --textures
  * writes the scene's textures as PAM files, as the scene uses them (NAME_lo.pam) and eight
  * times larger (NAME_hi.pam), for making a texture pack (tools/demo_pack.py).
  *
@@ -23,6 +26,7 @@
  * printed. */
 
 #include "bpr/bpr.h"
+#include "bpr/platform.h"
 #include "psprecomp/mem.h"
 #include "psprecomp/render.h"
 
@@ -657,11 +661,12 @@ static void draw_frame(int f, int frames) {
 int main(int argc, char **argv) {
     if (argc >= 3 && strcmp(argv[1], "--textures") == 0) return write_textures(argv[2]);
     if (argc < 2 || argv[1][0] == '-') {
-        fprintf(stderr, "bpr_demo <out folder> [--frames N] [--scale N] [--msaa N] [--aniso N] [--wide A] [--full] [--paths] [--pack DIR] [--dump DIR] [--audio WAV] [--pipes FILE]\n"
+        fprintf(stderr, "bpr_demo <out folder> [--frames N] [--scale N] [--msaa N] [--aniso N] [--wide A] [--post LIST] [--shot WxH] [--full] [--paths] [--pack DIR] [--dump DIR] [--audio WAV] [--pipes FILE]\n"
                         "bpr_demo --textures <folder>\n");
         return 2;
     }
-    const char *out = argv[1], *pack = NULL, *dump = NULL, *wav = NULL, *pipes = NULL;
+    const char *out = argv[1], *pack = NULL, *dump = NULL, *wav = NULL, *pipes = NULL, *post = NULL;
+    int shot_w = 0, shot_h = 0;
     int frames = 150, scale = 1, msaa = 1, full = 0, aniso = 1;
     float wide = 0;
     for (int i = 2; i < argc; i++) {
@@ -678,8 +683,16 @@ int main(int argc, char **argv) {
         else if (strcmp(a, "--dump") == 0) dump = v;
         else if (strcmp(a, "--audio") == 0) wav = v;
         else if (strcmp(a, "--pipes") == 0) pipes = v;
+        else if (strcmp(a, "--post") == 0) post = v;
+        else if (strcmp(a, "--shot") == 0) { if (sscanf(v, "%dx%d", &shot_w, &shot_h) != 2) shot_w = shot_h = 0; }
         else { fprintf(stderr, "bpr_demo: unknown %s\n", a); return 2; }
         i++;
+    }
+    if (post) {
+        const char *sh = strstr(post, "sharpen");
+        bpr_window_post(strstr(post, "fxaa") != NULL, sh ? (sh[7] == '=' ? (float)atof(sh + 8) : 0.5f) : 0.0f,
+                        strstr(post, "crt") ? BPR_LOOK_CRT : strstr(post, "lcd") ? BPR_LOOK_LCD : BPR_LOOK_NONE);
+        if (!shot_w) { shot_w = 1920; shot_h = 1080; }
     }
     if (frames < 1 || scale < 1 || msaa < 1 || aniso < 1) { fprintf(stderr, "bpr_demo: --frames, --scale, --msaa and --aniso want 1 or more\n"); return 2; }
     const char *chk = getenv("BPR_CHECK");
@@ -771,6 +784,12 @@ int main(int argc, char **argv) {
             write_ppm(path, shot, w, h, w);
             free(shot);
         } else missing++;
+        uint32_t *win = shot_w > 0 && shot_h > 0 ? bpr_window_screenshot(shot_w, shot_h) : NULL;
+        if (win) {
+            snprintf(path, sizeof path, "%s/w%04d.ppm", out, f);
+            write_ppm(path, win, shot_w, shot_h, shot_w);
+            free(win);
+        }
         if (checked) {                  /* VRAM holds the software rasterizer's frame */
             psp_render_vram_access(FB, 512u * 272u * 4u, 0);
             const uint32_t *vram = psp_mem_ptr(FB, 512u * 272u * 4u);

@@ -32,4 +32,19 @@ void bpr_backend_window_aspect(float aspect);
  * when widescreen drew it squeezed. */
 float bpr_backend_aspect(void);
 
+/* The backend's GPU device (the window's, or its own headless), NULL before init. */
+SDL_GPUDevice *bpr_backend_device(void);
+
+/* The backend's MSAA samples (1: none). */
+int bpr_backend_msaa(void);
+
+/* The window's last passes (src/post.c, bpr_window_post): FXAA (0/1), sharpening 0..1, the look
+ * (BPR_LOOK_*), the scaling filter (0 sharp bilinear, 1 nearest, 2 linear). */
+typedef struct { int fxaa; float sharpen; int look; int filter; } bpr_post;
+
+/* The top-left pw x ph of src through the passes into (x, y, w, h) of dst (format fmt), in
+ * cmd. -1 if the passes could not be made: draw the picture another way. Any thread. */
+int bpr_post_draw(SDL_GPUCommandBuffer *cmd, SDL_GPUDevice *dev, SDL_GPUTexture *src, int pw, int ph,
+                  SDL_GPUTexture *dst, SDL_GPUTextureFormat fmt, int x, int y, int w, int h, const bpr_post *o);
+
 #endif

@@ -26,6 +26,25 @@ and `include/bpr/platform.h` as the contract. Before 1.0, a minor version may al
   box keeps its shape) and in Kingdom Hearts Birth by Sleep in a window at 21:9. Limits are in
   docs/usage.md.
 
+### Post-processing (opt-in)
+- `bpr_window_post(fxaa, sharpen, look)` (from any thread at any time) with `BPR_LOOK_NONE`,
+  `BPR_LOOK_CRT` and `BPR_LOOK_LCD`, or `BPR_POST` for a host with no setting of its own
+  (comma-separated `fxaa`, `sharpen` or `sharpen=0..1`, `crt`, `lcd`; read when the window opens,
+  and only while the host has called none). F3 in the window cycles the look: none, CRT, LCD.
+- The window's last passes over the picture (`shaders/post.hlsl`, `src/post.c`): FXAA at the
+  picture's own size, only while the backend draws without MSAA; contrast-adaptive sharpening, 0
+  to 1, as it is scaled; a CRT look (scanlines for each PSP line and an aperture grille) or an
+  LCD look (a pixel grid and a red, green and blue tint across each pixel). A look takes one
+  colour per PSP line or pixel, so it gives up a higher scale's detail, and it fades in from 2
+  window pixels per PSP pixel (none) to 4 (full).
+- All off by default; off, the window draws exactly as before. VRAM, the backend's picture and
+  `bpr_backend_screenshot` are untouched. If the passes can't be made, the window draws the plain
+  scale for the rest of the run. There is no SMAA: of the roadmap's "FXAA or SMAA", FXAA was
+  built.
+- `bpr_window_screenshot(w, h)` gives the picture as a w x h window would show it (bars, scaling
+  filter, passes), on the game's thread after a present, with or without a window: close to the
+  window's picture, not byte for byte.
+
 ### Changed
 - Projected textures with a vertex q at or below 0 are drawn on the GPU: such a primitive keeps
   w and passes u, v and q per vertex, and the shader divides u and v by q per pixel. 1x stays
@@ -58,6 +77,12 @@ and `include/bpr/platform.h` as the contract. Before 1.0, a minor version may al
 - `bpr_demo --wide A` draws with widescreen at aspect A and saves frames stretched to it (645 x
   272 at 2.37); the macOS CI job checks that size. `--paths` under `BPR_CHECK` is unchanged on
   Direct3D 12 and Vulkan. `test_platform` checks `bpr_fit` with a 21:9 picture.
+- `bpr_demo --post LIST` (as `BPR_POST`) turns on the window's passes and `--shot WxH` (1920 x
+  1080 by default with `--post`) saves each frame as `wNNNN.ppm` through `bpr_window_screenshot`;
+  the macOS CI job runs `--post fxaa,sharpen,crt --shot 960x544` and checks the picture's size and
+  that it is lit.
+- `tools/shaders.py` also compiles `shaders/post.hlsl` into `src/shaders/post_dxil.h`,
+  `post_spirv.h` and `post_msl.h`.
 
 ### Website
 - A site on GitHub Pages (`site/`, published by `.github/workflows/pages.yml`): the demos as videos,

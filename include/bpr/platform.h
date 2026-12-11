@@ -23,8 +23,11 @@
  *   F11                 borderless fullscreen on and off
  *   Alt+Enter           exclusive fullscreen on and off
  *   F2                  scaling: sharp bilinear (the default), nearest, linear
+ *   F3                  the look: none (the default), CRT, LCD (bpr_window_post)
  *
  * BPR_FULLSCREEN=1 opens the window in borderless fullscreen, =2 in exclusive.
+ * BPR_POST sets bpr_window_post for a host that doesn't: comma-separated
+ * fxaa, sharpen (or sharpen=0..1), crt, lcd.
  *
  * The picture is drawn through SDL's GPU API (Direct3D 12, Vulkan or Metal),
  * scaled to the window with the PSP's aspect. It is presented when the game
@@ -60,6 +63,25 @@ int bpr_audio_start(int rate, int block, void (*fill)(int16_t *stereo, int frame
 /* The largest rectangle of the PSP's aspect inside a cw x ch area, centred:
  * where the picture goes, black bars around it. */
 void bpr_fit(int cw, int ch, int *x, int *y, int *w, int *h);
+
+/* The window's last passes over the picture, opt-in, from any thread at any
+ * time: FXAA (nonzero; only while the backend draws without MSAA), sharpening
+ * (0 off .. 1 strongest, contrast-adaptive), and a look: a CRT's scanlines and
+ * aperture grille, or an LCD's pixel grid. A look takes one colour per PSP line
+ * (CRT) or PSP pixel (LCD), so with an upscaled backend it gives up that detail,
+ * and it fades in from 2 window pixels per PSP pixel (none) to 4 (full). They
+ * draw only what the window shows: VRAM, the backend's picture and
+ * bpr_backend_screenshot stay as drawn. All off by default. */
+enum { BPR_LOOK_NONE, BPR_LOOK_CRT, BPR_LOOK_LCD };
+void bpr_window_post(int fxaa, float sharpen, int look);
+
+/* The picture as the window would show it in a w x h window (bars, scaling
+ * filter, bpr_window_post's passes): w x h RGBA8 pixels, alpha opaque; free()
+ * it. NULL when the GPU did not draw the buffer shown. Works without a window
+ * too. On the game's thread, after a present: it waits for the GPU. Close to
+ * the window's, not byte for byte: sharp bilinear is drawn in one pass here,
+ * and frames in between (bpr_backend_smoothing) are not shown. */
+uint32_t *bpr_window_screenshot(int w, int h);
 
 /* A stick at x, y (-32768..32767, y down) to the PSP's 0..255 axes, 128 at
  * rest, with a round dead zone. */

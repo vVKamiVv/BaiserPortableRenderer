@@ -7,6 +7,7 @@
 
 #include <SDL3/SDL.h>
 #include <stdio.h>
+#include <stdlib.h>
 
 #define W 480
 #define H 272
@@ -45,6 +46,43 @@ void bpr_stick(int x, int y, uint8_t *ax, uint8_t *ay) {
 /* ---- the window ---------------------------------------------------------- */
 
 enum { SHARP, NEAREST, LINEAR, FILTERS };   /* F2 cycles through these */
+/* bpr_window_post's, from any thread: FXAA, sharpening x 1000, the look; set once a host chose. */
+static SDL_AtomicInt g_fxaa, g_sharp, g_look, g_post_set, g_filter;
+
+void bpr_window_post(int fxaa, float sharpen, int look) {
+    SDL_SetAtomicInt(&g_fxaa, fxaa != 0);
+    SDL_SetAtomicInt(&g_sharp, (int)(SDL_clamp(sharpen, 0.0f, 1.0f) * 1000.0f + 0.5f));
+    SDL_SetAtomicInt(&g_look, look == BPR_LOOK_CRT || look == BPR_LOOK_LCD ? look : BPR_LOOK_NONE);
+    SDL_SetAtomicInt(&g_post_set, 1);
+}
+
+/* BPR_POST, for a host with no setting of its own: comma-separated fxaa, sharpen[=0..1] (0.5
+ * alone), crt, lcd. */
+static void post_env(void) {
+    const char *e = SDL_getenv("BPR_POST");
+    if (!e || SDL_GetAtomicInt(&g_post_set)) return;
+    int fxaa = 0, look = BPR_LOOK_NONE;
+    float sharpen = 0;
+    char buf[128];
+    SDL_strlcpy(buf, e, sizeof buf);
+    char *save = NULL;
+    for (char *t = SDL_strtok_r(buf, ", ", &save); t; t = SDL_strtok_r(NULL, ", ", &save)) {
+        if (!SDL_strcasecmp(t, "fxaa")) fxaa = 1;
+        else if (!SDL_strcasecmp(t, "crt")) look = BPR_LOOK_CRT;
+        else if (!SDL_strcasecmp(t, "lcd")) look = BPR_LOOK_LCD;
+        else if (!SDL_strncasecmp(t, "sharpen", 7)) sharpen = t[7] == '=' ? (float)SDL_atof(t + 8) : 0.5f;
+    }
+    bpr_window_post(fxaa, sharpen, look);
+}
+
+/* The passes the window draws the picture through now, or 0 for a plain scale. */
+static int post_now(bpr_post *o, int filter) {
+    o->fxaa = SDL_GetAtomicInt(&g_fxaa) && bpr_backend_msaa() == 1;    /* MSAA's edges are smooth already */
+    o->sharpen = (float)SDL_GetAtomicInt(&g_sharp) / 1000.0f;
+    o->look = SDL_GetAtomicInt(&g_look);
+    o->filter = filter;
+    return o->fxaa || o->sharpen > 0 || o->look;
+}
 
 static SDL_AtomicInt g_closed;
 static SDL_Window *g_win;
@@ -152,6 +190,12 @@ static void present(int filter) {
         int x, y, w, h;
         bpr_fit((int)sw_w, (int)sw_h, &x, &y, &w, &h);
         const int pw = W * scale, ph = H * scale, k = h / ph;     /* the picture: scale x the PSP's */
+        bpr_post po;
+        if (post_now(&po, filter) &&
+            bpr_post_draw(cmd, g_dev, src, pw, ph, sw, SDL_GetGPUSwapchainTextureFormat(g_dev, g_win), x, y, w, h, &po) == 0) {
+            SDL_SubmitGPUCommandBuffer(cmd);
+            return;
+        }
         if (filter == SHARP && k > 1) {
             if (g_big_w != pw * k) {
                 if (g_big) SDL_ReleaseGPUTexture(g_dev, g_big);
@@ -212,6 +256,7 @@ int bpr_window_open(const char *title, int scale) {
         g_tex = SDL_CreateGPUTexture(g_dev, &ti);
         g_tb = SDL_CreateGPUTransferBuffer(g_dev, &bi);
     }
+    post_env();
     if (g_tex && g_tb) {
         /* BPR_FULLSCREEN=1: start in borderless fullscreen (exclusive with 2), as F11 (Alt+Enter) would. */
         const char *fs = SDL_getenv("BPR_FULLSCREEN");
@@ -288,7 +333,14 @@ void bpr_window_run(int (*quit)(void)) {
                 if (e.key.repeat) break;
                 if (e.key.key == SDLK_F11) fullscreen(0);
                 else if (e.key.key == SDLK_RETURN && (e.key.mod & SDL_KMOD_ALT)) fullscreen(1);
-                else if (e.key.key == SDLK_F2) { filter = (filter + 1) % FILTERS; redraw = 1; }
+                else if (e.key.key == SDLK_F2) {
+                    filter = (filter + 1) % FILTERS;
+                    SDL_SetAtomicInt(&g_filter, filter);
+                    redraw = 1;
+                } else if (e.key.key == SDLK_F3) {      /* the look: none, CRT, LCD */
+                    SDL_SetAtomicInt(&g_look, (SDL_GetAtomicInt(&g_look) + 1) % 3);
+                    redraw = 1;
+                }
                 break;
             default:
                 if (e.type >= SDL_EVENT_WINDOW_FIRST && e.type <= SDL_EVENT_WINDOW_LAST) redraw = 1;
@@ -319,6 +371,51 @@ void bpr_window_run(int (*quit)(void)) {
 }
 
 SDL_GPUDevice *bpr_platform_device(void) { return g_dev; }
+
+uint32_t *bpr_window_screenshot(int w, int h) {
+    post_env();
+    SDL_GPUDevice *dev = bpr_backend_device();
+    int scale = 1;
+    SDL_GPUTexture *src = dev && w > 0 && h > 0 && w <= 16384 && h <= 16384 ? bpr_backend_picture(&scale) : NULL;
+    if (!src) return NULL;
+    const SDL_GPUTextureCreateInfo ti = {
+        .type = SDL_GPU_TEXTURETYPE_2D, .format = SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM,
+        .usage = SDL_GPU_TEXTUREUSAGE_COLOR_TARGET, .width = (Uint32)w, .height = (Uint32)h,
+        .layer_count_or_depth = 1, .num_levels = 1 };
+    const SDL_GPUTransferBufferCreateInfo bi = { .usage = SDL_GPU_TRANSFERBUFFERUSAGE_DOWNLOAD, .size = (Uint32)w * (Uint32)h * 4 };
+    SDL_GPUTexture *dst = SDL_CreateGPUTexture(dev, &ti);
+    SDL_GPUTransferBuffer *tb = dst ? SDL_CreateGPUTransferBuffer(dev, &bi) : NULL;
+    SDL_GPUCommandBuffer *cmd = tb ? SDL_AcquireGPUCommandBuffer(dev) : NULL;
+    uint32_t *px = NULL;
+    if (cmd) {
+        const SDL_GPUColorTargetInfo clear = { .texture = dst, .load_op = SDL_GPU_LOADOP_CLEAR,
+                                               .store_op = SDL_GPU_STOREOP_STORE, .clear_color = { 0, 0, 0, 1 } };
+        SDL_EndGPURenderPass(SDL_BeginGPURenderPass(cmd, &clear, 1, NULL));
+        int x, y, fw, fh;
+        bpr_fit(w, h, &x, &y, &fw, &fh);
+        bpr_post po;
+        post_now(&po, SDL_GetAtomicInt(&g_filter));
+        if (bpr_post_draw(cmd, dev, src, W * scale, H * scale, dst, ti.format, x, y, fw, fh, &po) != 0)
+            blit(cmd, src, W * scale, H * scale, dst, x, y, fw, fh, SDL_GPU_FILTER_LINEAR);
+        SDL_GPUCopyPass *copy = SDL_BeginGPUCopyPass(cmd);
+        const SDL_GPUTextureRegion from = { .texture = dst, .w = (Uint32)w, .h = (Uint32)h, .d = 1 };
+        const SDL_GPUTextureTransferInfo to = { .transfer_buffer = tb, .pixels_per_row = (Uint32)w, .rows_per_layer = (Uint32)h };
+        SDL_DownloadFromGPUTexture(copy, &from, &to);
+        SDL_EndGPUCopyPass(copy);
+        SDL_GPUFence *fence = SDL_SubmitGPUCommandBufferAndAcquireFence(cmd);
+        if (fence) {
+            SDL_WaitForGPUFences(dev, true, &fence, 1);
+            SDL_ReleaseGPUFence(dev, fence);
+            const uint32_t *m = SDL_MapGPUTransferBuffer(dev, tb, false);
+            px = m ? malloc((size_t)w * h * 4) : NULL;
+            if (px) for (size_t i = 0; i < (size_t)w * h; i++) px[i] = m[i] | 0xFF000000u;
+            if (m) SDL_UnmapGPUTransferBuffer(dev, tb);
+        }
+    }
+    if (tb) SDL_ReleaseGPUTransferBuffer(dev, tb);
+    if (dst) SDL_ReleaseGPUTexture(dev, dst);
+    return px;
+}
 
 /* The primary display's height in pixels, or 272 if unknown. */
 static int display_height(void) {

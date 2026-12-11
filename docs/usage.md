@@ -12,6 +12,7 @@ and testing a new game with it. The API is in `include/bpr/bpr.h` (the GPU backe
 - [VRAM the host reads or writes](#vram-the-host-reads-or-writes)
 - [Options](#options)
 - [Widescreen](#widescreen)
+- [Post-processing](#post-processing)
 - [Frames in between and the camera hook](#frames-in-between-and-the-camera-hook)
 - [Testing a new game](#testing-a-new-game)
 - [Reading the report](#reading-the-report)
@@ -207,6 +208,52 @@ software's; off, the output is unchanged. Its limits:
 - At a scale above 1, squeezed 2D loses the one-texel-to-one-pixel rule, so sprite edges can
   blend.
 
+## Post-processing
+
+`bpr_window_post(fxaa, sharpen, look)` adds the window's last passes over the picture. It can be
+called from any thread at any time, and takes effect at the window's next present:
+
+```c
+#include "bpr/platform.h"
+
+bpr_window_post(1, 0.5f, BPR_LOOK_CRT);      /* FXAA, half sharpening, the CRT look */
+bpr_window_post(0, 0.0f, BPR_LOOK_NONE);     /* all off, the default */
+```
+
+| Argument | Effect |
+|---|---|
+| `fxaa` | Nonzero: FXAA over the picture at its own size (the scale it was drawn at), before it is scaled to the window. Only while the backend draws without MSAA; with MSAA it is skipped |
+| `sharpen` | Contrast-adaptive sharpening as the picture is scaled, 0 (off) to 1 (strongest); values outside are clamped |
+| `look` | `BPR_LOOK_NONE`, `BPR_LOOK_CRT` (scanlines for each PSP line, wider where brighter, and an aperture grille of red, green and blue columns) or `BPR_LOOK_LCD` (a darker grid between PSP pixels and each pixel's thirds tinted red, green and blue). Any other value is none |
+
+A look takes one colour per PSP line (CRT) or per PSP pixel (LCD), so with a scale above 1 it
+gives up the detail the scale adds. It fades in with the window's size: none at 2 window pixels
+per PSP pixel or fewer, full at 4 or more. F3 in the window cycles the look (none, CRT, LCD) and
+leaves FXAA and sharpening as they are; the next `bpr_window_post` call replaces it.
+
+A host with no setting of its own gets them from `BPR_POST`: comma-separated `fxaa`, `sharpen`
+(0.5) or `sharpen=0..1`, `crt`, `lcd`, as `BPR_POST=fxaa,sharpen=0.3,lcd`. Words are matched
+without regard to case, others are ignored, and of `crt` and `lcd` the last wins. It is read
+when the window opens (and by `bpr_window_screenshot`), and only while the host has not called
+`bpr_window_post`.
+
+All are off by default; with all of them off, the window draws exactly as before. They draw only
+what the window shows: VRAM, the backend's picture and `bpr_backend_screenshot` stay as drawn.
+
+`bpr_window_screenshot(w, h)` gives the picture as a w x h window would show it: the bars, the
+scaling filter (F2's) and the passes, as w x h RGBA8 pixels with alpha opaque, which the caller
+frees. Call it on the game's thread after a present; it waits for the GPU. It works without a
+window too, and returns NULL when the GPU did not draw the buffer shown. Its limits:
+- It is close to the window's picture, not byte for byte: sharp bilinear is drawn in one pass
+  there, and frames in between (`bpr_backend_smoothing`) are not shown.
+- If the passes can't be made (their shaders or pipelines fail), the window falls back to the
+  plain scale for the rest of the run (logged once), and the screenshot to a linear scale.
+- There is no SMAA; FXAA is the only anti-aliasing pass, and it is off under MSAA.
+
+`bpr_demo --post LIST` (the same words as `BPR_POST`) turns the passes on and saves each frame
+as `wNNNN.ppm` through `bpr_window_screenshot`, at `--shot WxH` (1920 x 1080 when `--post` is
+given without it).
+
 ## Frames in between and the camera hook
 
 `bpr_backend_smooth(1)` gives a display faster than the game's frame rate a new picture at every
@@ -341,6 +388,7 @@ part, how many redraws started from the picture before, and the GPU buffers rene
 | `BPR_LOW_POWER=1` | Takes the low-power GPU where there are two, to test on another vendor's |
 | `BPR_GPU_DEBUG=1` | Turns on SDL's GPU validation (on macOS, Apple's Metal validation layer); off by default |
 | `BPR_WIDE=<aspect>` | Widescreen up to that aspect (`2.37` for 21:9), for a host with no setting of its own; read at init, and only when the host set none |
+| `BPR_POST=<list>` | The window's post-processing (comma-separated `fxaa`, `sharpen` or `sharpen=0..1`, `crt`, `lcd`), for a host with no setting of its own; read when the window opens, and only when the host set none |
 | `BPR_PACK_MB` | The GPU memory budget for texture-pack images (default 512, 0 for no limit) |
 | `BPR_ROOM_LOG=1` | With the reverb on, logs how the room was measured, about once a second and at each new place |
 | `BPR_PACING=1` | On closing the window, prints the time between presents and the vblanks with no picture |
