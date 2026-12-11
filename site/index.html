@@ -4,15 +4,22 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <meta name="description" content="A GPU renderer for PSP static recompilations on Direct3D 12, Vulkan and Metal, checked frame by frame against the software rasterizer.">
-<title>Baiser renderer</title>
-<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' fill='%23000'/%3E%3Cg fill='none' stroke='%23f4f4f2' stroke-width='1.6'%3E%3Cpath d='M16 3v26M3 16h26M6.8 6.8l18.4 18.4M25.2 6.8L6.8 25.2'/%3E%3Cpath d='M16 9.5q3 2.2 4.6 1.9q.3 1.6 1.9 4.6q-2.2 3-1.9 4.6q-1.6.3-4.6 1.9q-3-2.2-4.6-1.9q-.3-1.6-1.9-4.6q2.2-3 1.9-4.6q1.6-.3 4.6-1.9z'/%3E%3C/g%3E%3C/svg%3E">
+<title>BaiserPortableRenderer: a GPU renderer for PSP recomps</title>
+<meta property="og:type" content="website">
+<meta property="og:title" content="BaiserPortableRenderer">
+<meta property="og:description" content="A GPU renderer for PSP static recompilations on Direct3D 12, Vulkan and Metal, checked frame by frame against the software rasterizer.">
+<meta property="og:image" content="https://vvkamivv.github.io/BaiserPortableRenderer/media/demo.jpg">
+<meta property="og:image:alt" content="The bpr_demo scene at 4x: lit cubes and a crystal over a tiled floor at sunset">
+<meta property="og:url" content="https://vvkamivv.github.io/BaiserPortableRenderer/">
+<meta name="twitter:card" content="summary_large_image">
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' fill='%23000'/%3E%3Cg fill='none' stroke='%23f4f4f2' stroke-width='1.6' stroke-linecap='round'%3E%3Cpath d='M4 28L4 3M4 28L14 4M4 28L22 10M4 28L28 18M4 28L29 28'/%3E%3Cpath d='M11 7l6 3M18 14l4 4'/%3E%3Cpath d='M4 28l3-6l3 3z'/%3E%3C/g%3E%3C/svg%3E">
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
 <link href="https://fonts.googleapis.com/css2?family=Archivo:wght@400;600;800&family=Pirata+One&display=swap" rel="stylesheet">
 <link rel="stylesheet" href="style.css">
 </head>
 <body>
-<a class="skip" href="#demo">Skip to the demos</a>
+<a class="skip" href="#main">Skip to content</a>
 <nav aria-label="Main">
   <div class="wrap">
     <a class="logo" href="#top">BAISER</a>
@@ -30,7 +37,7 @@
 </nav>
 
 <header class="hero band" id="top">
-  <div class="crk" data-c="tr" data-seed="11" aria-hidden="true"></div>
+  <div class="crk" data-c="tr" data-seed="11" data-open="0" aria-hidden="true"></div>
   <div class="wrap">
     <div class="title">
       <h1>BAISER<small>Portable Renderer</small></h1>
@@ -40,10 +47,8 @@
       <div class="panelwrap">
         <div class="pn"><div class="art"><video class="vid" src="media/demo.mp4" poster="media/demo.jpg" muted loop playsinline preload="metadata" aria-label="The bpr_demo scene at 4x with 4x MSAA and 16x anisotropic filtering: a stone floor with fog, lit cubes, a see-through crystal and particles, the camera turning round it"></video></div></div>
       </div>
-      <div class="says">
-        <div class="say"><div><div>A GPU renderer for PSP static recompilations.</div></div></div>
-        <div class="say"><div><div>Direct3D 12, Vulkan or Metal. Up to 8 times the PSP's resolution.</div></div></div>
-        <div class="say dark"><div><div>Checked frame by frame against the software rasterizer.</div></div></div>
+      <div class="intro">
+        <p class="lead">A GPU renderer for PSP static recompilations on Direct3D 12, Vulkan or Metal, checked frame by frame against the software rasterizer.</p>
         <div class="btns">
           <a class="btn" href="https://github.com/vVKamiVv/BaiserPortableRenderer">Get it on GitHub</a>
           <a class="btn ghost" href="#demo">Watch the demo</a>
@@ -54,21 +59,21 @@
       <div><b>8x</b>up to 3840 × 2176</div>
       <div><b>2–8</b>MSAA samples</div>
       <div><b>16x</b>anisotropic filtering</div>
-      <div><b>3 APIs</b>D3D12, Vulkan, Metal</div>
-      <div><b>6 games</b>checked with BPR_CHECK</div>
     </div>
   </div>
 </header>
 
+<main id="main">
 <section class="band paper" id="demo">
   <div class="wrap">
     <div class="head">
       <div>
-        <h2>It sees every pixel</h2>
+        <h2>One scene, side by side</h2>
         <p><code>bpr_demo</code> is an original scene drawn the way a recomp draws: GE primitives, draw states and matrices handed to the backend. Stone floor with mip levels and fog, lit cubes, a see-through crystal and additive particles.</p>
       </div>
       <p class="dcount" id="dcount"></p>
     </div>
+    <noscript><p>The demos need JavaScript. The <a href="https://github.com/vVKamiVv/BaiserPortableRenderer#readme">README</a> shows them as GIFs.</p></noscript>
     <div class="reel">
       <div class="tabs" id="dtabs" role="tablist" aria-label="Demos" aria-orientation="vertical"></div>
       <div id="dpanel" role="tabpanel" tabindex="0"></div>
@@ -76,27 +81,55 @@
   </div>
 </section>
 <section class="band" id="exact">
-  <div class="crk" data-c="bl" data-seed="29" aria-hidden="true"></div>
+  <div class="crk" data-c="bl" data-seed="29" data-open=".97" aria-hidden="true"></div>
   <div class="wrap">
     <div class="exact">
       <div>
-        <p class="big">Pixel for pixel.</p>
+        <h2 class="big">Pixel for pixel.</h2>
         <p>At the PSP's resolution the GPU's frames equal psprecomp's software rasterizer on every pixel. The difference, multiplied by 32, stays black for the whole turn of the camera.</p>
         <p>It follows the software's rules, not the GPU's: the GE's 7/16 sample point, integer edge functions, 1/16 bilinear weights, depth rounded to 16 bits, dither and the colour test.</p>
       </div>
       <div class="panelwrap">
-        <div class="pn"><div class="art"><video class="vid" src="media/exact.mp4" poster="media/exact.jpg" muted loop playsinline preload="none" aria-label="Three strips side by side: the GPU's frame, the software rasterizer's frame, and their difference times 32, which stays black"></video></div></div>
-              </div>
+        <div class="strip">
+          <div class="pn"><div class="art"><video class="vid" src="media/exact.mp4" poster="media/exact.jpg" muted loop playsinline preload="none" aria-label="Three strips side by side: the GPU's frame, the software rasterizer's frame, and their difference times 32, which stays black"></video></div></div>
+        </div>
+      </div>
     </div>
   </div>
 </section>
 
 <section class="band grain" id="status">
-  <div class="crk" data-c="tr" data-seed="47" aria-hidden="true"></div>
+  <div class="crk" data-c="tr" data-seed="47" data-open=".77" aria-hidden="true"></div>
   <div class="wrap">
     <h2>What's already here</h2>
-    <p style="margin-bottom:32px">The GPU backend and the SDL3 window, input and audio are in place and drive Persona's recomp. Until 1.0 a minor version may still change the API.</p>
-    <div class="grid" id="feat"></div>
+    <p class="intro-p">The GPU backend and the SDL3 window, input and audio are in place and drive Persona's recomp. Until 1.0 a minor version may still change the API.</p>
+    <div class="group">
+      <h3>Matches the PSP</h3>
+      <ul class="rows">
+        <li><b>GPU drawing at the PSP's size</b><p>Exact against the software rasterizer on every pixel in the demo and the games' checked scenes.</p><code>bpr_backend.init(480, 272)</code><span class="st done">Done</span></li>
+        <li><b>The rest of the GE</b><p>Stencil, colour test, logic ops, write masks, mip levels, texture projection and environment mapping on the GPU.</p><code></code><span class="st done">Done</span></li>
+        <li><b>Pictures read on the GPU</b><p>Textures over pictures the GPU drew are built on the GPU; copy-backs only when the CPU reads.</p><code></code><span class="st done">Done</span></li>
+      </ul>
+    </div>
+    <div class="group">
+      <h3>Beyond the PSP</h3>
+      <ul class="rows">
+        <li><b>Resolution, MSAA, full colour</b><p>Up to 8x, 2 to 8 samples, no dithering or 16-bit rounding.</p><code>bpr_backend_options(4, 4, 1)</code><span class="st done">Done</span></li>
+        <li><b>Anisotropic filtering</b><p>Up to 16 samples. Floors and walls toward the horizon stay sharp.</p><code>bpr_backend_anisotropy(16)</code><span class="st done">Done</span></li>
+        <li><b>Texture packs</b><p>PPSSPP's format, unchanged: PNG, DDS, KTX2 and ZIM, hash ranges, mip levels, layered packs.</p><code>bpr_backend_textures(dir, NULL)</code><span class="st done">Done</span></li>
+        <li><b>Frames in between</b><p>A display faster than the game gets a new picture every refresh. A redrawn frame matches the game's exactly.</p><code>bpr_backend_smooth(1)</code><span class="st">Opt-in</span></li>
+        <li><b>Widescreen</b><p>More of the scene at 21:9 or 32:9; the HUD kept at the PSP's shape or pinned to the edges. Off under <code>BPR_CHECK</code>.</p><code>bpr_backend_widescreen(2.37f)</code><span class="st">Opt-in</span></li>
+        <li><b>Window passes</b><p>FXAA, sharpening, and a CRT or LCD look, in the window only. F3 cycles the look.</p><code>bpr_window_post(0, 0.5f, BPR_LOOK_CRT)</code><span class="st">Opt-in</span></li>
+        <li><b>Texture upscaling</b><p>The game's textures 2 to 4 times larger without a pack, filtered on worker threads. A pack's images win.</p><code>bpr_backend_upscale(4)</code><span class="st">Opt-in</span></li>
+      </ul>
+    </div>
+    <div class="group">
+      <h3>Around it</h3>
+      <ul class="rows">
+        <li><b>Window, input, audio</b><p>SDL3: borderless and exclusive fullscreen, three filters, gamepads, 16-bit stereo audio.</p><code>bpr/platform.h</code><span class="st done">Done</span></li>
+        <li><b>Geometry-aware reverb</b><p>128 rays from the camera through the room it has seen set the reverb's size and openness. Tried in Monster Hunter Freedom Unite and God of War builds; not yet shipped in a game.</p><code>bpr_backend_room(units_per_metre)</code><span class="st">Opt-in</span></li>
+      </ul>
+    </div>
   </div>
 </section>
 
@@ -108,14 +141,20 @@
         <p>The aim is a renderer any PSP recomp can use, covering the GE rather than one game's needs. Each ran with <code>BPR_CHECK</code>, which compares every GPU frame with the software rasterizer's.</p>
       </div>
     </div>
-    <div class="sum"><b>6 of 6</b><span>runs with <code>BPR_CHECK</code> matched the software rasterizer on every frame checked.</span></div>
-    <ul class="compat" id="gm"></ul>
-    <p class="note">Runs went from 1,320 frames (Phantasy Star Portable 2 Infinity) to between about 5,000 and 22,000 for the others. What they found was fixed in the renderer, for every game. No game data is in the repository: its tests use no game files.</p>
-    <p class="note">The geometry-aware reverb was also tried in God of War: Chains of Olympus, whose recomp draws with a runtime of its own: the fields read as open, the throne room and its halls as mostly closed.</p>
+    <div class="sum"><b>6 of 6</b><span>runs matched the software rasterizer on every frame checked.</span></div>
+    <ul class="rows">
+      <li><b>Shin Megami Tensei: Persona</b><p>The home game: its title, hospital and a dungeon walk match on every pixel.</p><a href="https://github.com/vVKamiVv/persona-psp-recomp">persona-psp-recomp</a><span class="st done">Matched</span></li>
+      <li><b>Kingdom Hearts Birth by Sleep</b><p>3D scenes.</p><a href="https://github.com/dguillot-gh/kh-bbs-recomp">kh-bbs-recomp</a><span class="st done">Matched</span></li>
+      <li><b>Monster Hunter Freedom Unite</b><p>3D scenes.</p><a href="https://github.com/PateeerQ/FreedomUniteRecomp">FreedomUniteRecomp</a><span class="st done">Matched</span></li>
+      <li><b>Valkyria Chronicles II</b><p>Into a battle.</p><a href="https://github.com/amritadyne/gallian-chronicles">gallian-chronicles</a><span class="st done">Matched</span></li>
+      <li><b>Valkyria Chronicles 3</b><p>3D scenes.</p><a href="https://github.com/amritadyne/gallian-chronicles">gallian-chronicles</a><span class="st done">Matched</span></li>
+      <li><b>Phantasy Star Portable 2 Infinity</b><p>The opening screens.</p><a href="https://github.com/zmbkilla/PSP2I_Recomp">PSP2I_Recomp</a><span class="st done">Matched</span></li>
+    </ul>
+    <p class="note">Runs went from 1,320 frames (Phantasy Star Portable 2 Infinity) to between about 5,000 and 22,000 for the other four. What the runs found was fixed for every game: the Vulkan fallback when a Direct3D 12 device can't be made, pictures and depth over the same bytes copied back in draw order, a target's new layout handled on the GPU, and depth under a GPU-packed texture no longer read back. In Valkyria Chronicles II's battles the GPU path waits on no read-backs (the worst frame took 12 ms).</p>
   </div>
 </section>
 <section class="band" id="releases">
-  <div class="crk" data-c="tr" data-seed="137" aria-hidden="true"></div>
+  <div class="crk" data-c="tr" data-seed="137" data-open=".12" aria-hidden="true"></div>
   <div class="wrap">
     <h2>Releases</h2>
     <div class="rel">
@@ -136,33 +175,37 @@
       <pre id="code"><span class="c">/* before the game draws anything */</span>
 <span class="k">#include</span> <span class="q">"bpr/bpr.h"</span>
 
-bpr_backend_options(4, 4, 0);  <span class="c">/* scale, MSAA, full colour */</span>
+bpr_backend_options(4, 4, 0);  <span class="c">/* 4x, 4x MSAA, full colour off */</span>
 bpr_backend_textures(pack_dir, NULL);
 bpr_backend_game(<span class="q">"ULUS10432"</span>);
-bpr_backend_smooth(0);         <span class="c">/* frames in between */</span>
+bpr_backend_smooth(0);         <span class="c">/* frames in between: off */</span>
 <span class="k">if</span> (bpr_backend.init(480, 272) == 0)
     psp_render_use(&amp;bpr_backend);
 <span class="k">else</span>
     fprintf(stderr, <span class="q">"drawing in software\n"</span>);</pre>
-      <button class="btn copy" id="cp" type="button" style="background:var(--paper);color:var(--ink)">Copy</button>
+      <button class="btn copy" id="cp" type="button">Copy</button>
     </div>
     <div>
-      <div class="say r" style="margin-bottom:26px"><div><div>Run with BPR_CHECK=1 and every frame is compared with the software's.</div></div></div>
+      <div class="say r"><div><div>
+        <p>With <code>BPR_CHECK=1</code> the software draws every frame too. The demo's last line after 240 frames:</p>
+        <code class="out">bpr check: frame 239 mad 0.000 (0.00% of pixels off by &gt;8); 240 frames mean 0.000, worst 0.000 at 0</code>
+      </div></div></div>
       <h3>In the window</h3>
       <ul class="keys">
         <li><kbd>F11</kbd><span>Borderless fullscreen on and off</span></li>
         <li><kbd>Alt + Enter</kbd><span>Exclusive fullscreen at the desktop's mode</span></li>
         <li><kbd>F2</kbd><span>Cycles sharp bilinear, nearest and linear</span></li>
+        <li><kbd>F3</kbd><span>Cycles the look: none, CRT, LCD</span></li>
         <li><kbd>BPR_PACK_MB</kbd><span>GPU budget for texture-pack images (512 by default)</span></li>
         <li><kbd>BPR_FULLSCREEN</kbd><span>1 for borderless, 2 for exclusive, from a launcher</span></li>
       </ul>
-      <p style="margin-top:20px"><a href="https://github.com/vVKamiVv/BaiserPortableRenderer/blob/main/docs/usage.md">The usage guide</a> covers linking with CMake, the window and the game's thread, every option, the camera hook and bringing up a new game.</p>
+      <p class="guide"><a href="https://github.com/vVKamiVv/BaiserPortableRenderer/blob/main/docs/usage.md">The usage guide</a> covers linking with CMake, the window and the game's thread, every option, the camera hook and bringing up a new game.</p>
     </div>
   </div>
 </section>
 
 <section class="band" id="faq">
-  <div class="crk" data-c="tl" data-seed="61" aria-hidden="true"></div>
+  <div class="crk" data-c="tl" data-seed="61" data-open=".02" aria-hidden="true"></div>
   <div class="wrap faq">
     <h2>Questions</h2>
     <div class="qs">
@@ -170,7 +213,6 @@ bpr_backend_smooth(0);         <span class="c">/* frames in between */</span>
       <details><summary>What happens on a machine without a supported GPU?</summary><p><code>init</code> fails when no GPU takes DXIL, SPIR-V or MSL, and the host keeps psprecomp's software rasterizer, so the game still runs.</p></details>
       <details><summary>Which platforms does it run on?</summary><p>Direct3D 12 on Windows (Vulkan when a Direct3D 12 device can't be made), Vulkan on Linux and Metal on macOS with Apple Silicon. CI builds all three and runs the unit tests; on macOS it also runs the demo on Metal. No physical Mac has been tested yet.</p></details>
       <details><summary>Will my PPSSPP texture packs work?</summary><p>Yes, unchanged: <code>textures.ini</code> or hash-named images, PNG, DDS, KTX2 and ZIM, hash ranges, mip levels and per-game sections. Several packs can be layered.</p></details>
-      <details><summary>How do I know it draws what the PSP would?</summary><p>Run with <code>BPR_CHECK=1</code>. psprecomp's software rasterizer draws every primitive too and every GPU frame is compared with it. At the PSP's size without MSAA the two match on every pixel.</p></details>
       <details><summary>Is the API stable?</summary><p>Not yet. It follows semantic versioning with <code>bpr.h</code> and <code>platform.h</code> as the contract, and until 1.0 a minor version may still change the API.</p></details>
       <details><summary>What's the license?</summary><p>The Mozilla Public License 2.0.</p></details>
     </div>
@@ -180,16 +222,17 @@ bpr_backend_smooth(0);         <span class="c">/* frames in between */</span>
 <section class="band grain">
   <div class="wrap end">
     <div>
-      <p class="big">It draws it again. Bigger.</p>
-      <p>Baiser is open source under the Mozilla Public License 2.0, built with CMake, C11 and C++17, and tested in CI on Windows, Linux and macOS.</p>
+      <h2 class="big">Same frame. Eight times the resolution.</h2>
+      <p>Built with CMake, C11 and C++17, and tested in CI on Windows, Linux and macOS.</p>
     </div>
-    <div class="say"><div><div>
-      <p style="margin:0 auto 16px">Read the code, file an issue, or bring your own recomp.</p>
-      <a class="btn cta" href="https://github.com/vVKamiVv/BaiserPortableRenderer">Get it on GitHub</a>
-      <p style="margin:14px auto 0;font-size:15px"><a href="https://github.com/vVKamiVv/BaiserPortableRenderer/blob/main/CHANGELOG.md">What changed in v0.2.0</a></p>
-    </div></div></div>
+    <div class="endcta">
+      <p>Read the code, file an issue, or bring your own recomp.</p>
+      <a class="btn" href="https://github.com/vVKamiVv/BaiserPortableRenderer">Get it on GitHub</a>
+      <p class="small"><a href="https://github.com/vVKamiVv/BaiserPortableRenderer/blob/main/CHANGELOG.md">What changed in v0.2.0</a></p>
+    </div>
   </div>
 </section>
+</main>
 
 <footer>
   <div class="wrap foot">
@@ -201,7 +244,7 @@ bpr_backend_smooth(0);         <span class="c">/* frames in between */</span>
       <li><a href="https://github.com/vVKamiVv/BaiserPortableRenderer/issues">Issues</a></li>
       <li><a href="https://github.com/vVKamiVv/psprecomp">psprecomp</a></li>
     </ul>
-    <p class="fine">Demo footage is the repository's own bpr_demo scene. No game data is in the repository.</p>
+    <p class="fine">Videos and the first reverb clip are the repository's own bpr_demo scene. The two God of War clips are the game's own sound with the reverb off and on, the only game material on this site. No game data is in the repository.</p>
   </div>
 </footer>
 
@@ -209,52 +252,32 @@ bpr_backend_smooth(0);         <span class="c">/* frames in between */</span>
 {
   const rnd=s=>()=>((s=s*16807%2147483647)-1)/2147483646;
   document.documentElement.style.setProperty('--spk','polygon(0 6px,6px 0,30% 2px,50% 0,70% 3px,calc(100% - 6px) 0,100% 6px,calc(100% - 2px) 35%,100% 60%,calc(100% - 3px) 85%,100% calc(100% - 6px),calc(100% - 6px) 100%,72% calc(100% - 2px),50% 100%,28% calc(100% - 3px),6px 100%,0 calc(100% - 6px),3px 70%,0 45%,2px 20%)');
-  const crack=el=>{const W=el.clientWidth,H=el.clientHeight;if(!W||!H)return;const r=rnd(+el.dataset.seed||3),c=el.dataset.c||'tl',full=c==='c';
-    const ox=full?W*.5:(c.includes('r')?W:0),oy=full?H*.5:(c.includes('b')?H:0);
-    const a0=full?0:Math.atan2(oy?-1:1,ox?-1:1)-Math.PI/4-.12,span=full?Math.PI*2:Math.PI/2+.24;
-    const R=Math.hypot(W,H)*(full?.5:.95),n=full?14:8+Math.floor(r()*3),sp=[];
-    for(let i=0;i<n;i++){const a=a0+span*(full?i/n:i/(n-1))+(r()-.5)*.12;sp.push({a,L:R*(.75+r()*.35)})}
-    let d='';const P=(i,rad)=>{const q=sp[i%n];const rr=Math.min(rad,q.L);return[ox+Math.cos(q.a)*rr,oy+Math.sin(q.a)*rr]};
-    sp.forEach((q,i)=>{const e=P(i,q.L);d+=`M${ox.toFixed(1)},${oy.toFixed(1)}L${e[0].toFixed(1)},${e[1].toFixed(1)}`});
-    const rings=full?11:9+Math.floor(r()*4);let rad=R*.05;const segs=full?n:n-1;
-    for(let k=0;k<rings;k++){rad*=1.22+r()*.08;const fade=k/rings;
-      for(let i=0;i<segs;i++){if(r()<.07+fade*.12)continue;const j=(i+1)%n;if(rad>sp[i].L||rad>sp[j].L)continue;
-        const ra=rad*(.94+r()*.1),rb=rad*(.94+r()*.1);const A=P(i,ra),B=P(j,rb);const mx=(A[0]+B[0])/2,my=(A[1]+B[1])/2,sag=.86+r()*.06;
-        d+=`M${A[0].toFixed(1)},${A[1].toFixed(1)}Q${(ox+(mx-ox)*sag).toFixed(1)},${(oy+(my-oy)*sag).toFixed(1)} ${B[0].toFixed(1)},${B[1].toFixed(1)}`}}
-    for(let t=0;t<3;t++){const i=Math.floor(r()*n),A=P(i,R*(.3+r()*.5));d+=`M${A[0].toFixed(1)},${A[1].toFixed(1)}q${(r()*20-10).toFixed(1)},${(30+r()*60).toFixed(1)} ${(r()*8-4).toFixed(1)},${(60+r()*90).toFixed(1)}`}
-    el.innerHTML=`<svg viewBox="0 0 ${W} ${H}" aria-hidden="true"><path pathLength="1" d="${d}" fill="none" stroke="${el.dataset.s||'#5e5e5e'}" stroke-width="${el.dataset.w||1}" stroke-linecap="round" opacity="${el.dataset.o||.75}"/></svg>`};
-  const webs=()=>{document.querySelectorAll('.cell').forEach((c,i)=>{if([2,5].includes(i))c.dataset.cob='tr'});
-  document.querySelectorAll('[data-cob]').forEach((el,k)=>{el.insertAdjacentHTML('beforeend',`<div class="crk cob" data-c="${el.dataset.cob}" data-seed="${200+k*17}" data-s="${el.classList.contains('pn')?'#0a0a0a':'#f4f4f2'}" data-w="${el.classList.contains('pn')?1:.7}" data-o=".7" style="${el.dataset.cob.includes('r')?'right':'left'}:0;${el.dataset.cob.includes('b')?'bottom':'top'}:0" aria-hidden="true"></div>`)});
-  const io=new IntersectionObserver(es=>es.forEach(e=>{if(e.isIntersecting){e.target.classList.add('spun');io.unobserve(e.target)}}),{rootMargin:'0px 0px -15% 0px'});
-  const cr=[...document.querySelectorAll('.crk')];cr.forEach(x=>io.observe(x));const cro=new ResizeObserver(es=>es.forEach(e=>crack(e.target)));cr.forEach(x=>cro.observe(x))};
+  /* The reverb's rays: from a camera mark in a corner, each ray ends at a hit (a tick) or runs off as open.
+     data-open is the share of open rays, from a measured room: 0 the demo's hall, .97 its field,
+     .77 God of War's fields, .12 its throne room, .02 its hallway. Arcs between rays are the wavefronts. */
+  const rays=el=>{const W=el.clientWidth,H=el.clientHeight;if(!W||!H)return;const r=rnd(+el.dataset.seed||3),c=el.dataset.c||'tl',open=+(el.dataset.open||0);
+    const m=26,ox=c.includes('r')?W-m:m,oy=c.includes('b')?H-m:m,ac=Math.atan2(c.includes('b')?-1:1,c.includes('r')?-1:1);
+    const span=Math.PI/2+.2,a0=ac-span/2,R=Math.hypot(W,H),n=24,sp=[],f=v=>v.toFixed(1);let d='';
+    for(let i=0;i<n;i++){const a=a0+span*i/(n-1)+(r()-.5)*.03,op=r()<open,L=op?R:R*(.2+r()*.45);sp.push({a,L});
+      const ex=ox+Math.cos(a)*L,ey=oy+Math.sin(a)*L;d+=`M${f(ox)},${f(oy)}L${f(ex)},${f(ey)}`;
+      if(!op){const px=-Math.sin(a)*5,py=Math.cos(a)*5;d+=`M${f(ex-px)},${f(ey-py)}L${f(ex+px)},${f(ey+py)}`}}
+    for(const k of [.08,.14,.21]){const rad=R*k;for(let i=0;i<n-1;i++){if(sp[i].L<rad||sp[i+1].L<rad)continue;
+      const A=[ox+Math.cos(sp[i].a)*rad,oy+Math.sin(sp[i].a)*rad],B=[ox+Math.cos(sp[i+1].a)*rad,oy+Math.sin(sp[i+1].a)*rad];
+      d+=`M${f(A[0])},${f(A[1])}A${f(rad)},${f(rad)} 0 0 1 ${f(B[0])},${f(B[1])}`}}
+    const dx=Math.cos(ac),dy=Math.sin(ac),qx=-dy,qy=dx;
+    d+=`M${f(ox+dx*9)},${f(oy+dy*9)}L${f(ox-dx*4+qx*6)},${f(oy-dy*4+qy*6)}L${f(ox-dx*4-qx*6)},${f(oy-dy*4-qy*6)}Z`;
+    el.innerHTML=`<svg viewBox="0 0 ${W} ${H}" aria-hidden="true"><path pathLength="1" d="${d}" fill="none" stroke="#5e5e5e" stroke-width="1" stroke-linecap="round" opacity=".75"/></svg>`};
+  const webs=()=>{const io=new IntersectionObserver(es=>es.forEach(e=>{if(e.isIntersecting){e.target.classList.add('spun');io.unobserve(e.target)}}),{rootMargin:'0px 0px -15% 0px'});
+    const cr=[...document.querySelectorAll('.crk')];cr.forEach(x=>io.observe(x));const cro=new ResizeObserver(es=>es.forEach(e=>rays(e.target)));cr.forEach(x=>cro.observe(x))};
 
-  const feats=[
-    ["Done","GPU drawing at the PSP's size","Exact against the software rasterizer on every pixel in the demo and the games' checked scenes.","inv"],
-    ["Done","Resolution, MSAA, full colour","Up to 8x, 2 to 8 samples, no dithering or 16-bit rounding.",""],
-    ["Done","Anisotropic filtering","Up to 16 samples. Floors and walls toward the horizon stay sharp.","tn"],
-    ["Opt-in","Frames in between","A display faster than the game gets a new picture every refresh. A redrawn frame matches the game's exactly.",""],
-    ["Done","Texture packs","PPSSPP's format, unchanged: PNG, DDS, KTX2 and ZIM, hash ranges, mip levels, layered packs.","inv"],
-    ["Done","The rest of the GE","Stencil, colour test, logic ops, write masks, mip levels, texture projection and environment mapping on the GPU.","tn"],
-    ["Done","Pictures read on the GPU","Textures over pictures the GPU drew are built on the GPU; copy-backs only when the CPU reads.",""],
-    ["Opt-in","Geometry-aware reverb","Complete for now. 128 rays from the camera through the room it has seen set the reverb's size and openness. Tried in Monster Hunter Freedom Unite and God of War builds; not yet shipped in a game.","wip"],
-    ["Done","Window, input, audio","SDL3: borderless and exclusive fullscreen, three filters, gamepads, 16-bit stereo audio.","inv"]
-  ];
-  document.getElementById('feat').innerHTML=feats.map(([s,h,p,k])=>`<div class="cell"><span class="st ${s==='Done'?'done':''}">${s}</span><h3>${h}</h3><p>${p}</p></div>`).join('');
-  const games=[
-    ["Shin Megami Tensei: Persona","persona-psp-recomp","https://github.com/vVKamiVv/persona-psp-recomp","The home game: its title, hospital and a dungeon walk match on every pixel"],
-    ["Kingdom Hearts Birth by Sleep","kh-bbs-recomp","https://github.com/dguillot-gh/kh-bbs-recomp","3D scenes: every frame matched"],
-    ["Monster Hunter Freedom Unite","FreedomUniteRecomp","https://github.com/PateeerQ/FreedomUniteRecomp","3D scenes: every frame matched"],
-    ["Valkyria Chronicles II","gallian-chronicles","https://github.com/amritadyne/gallian-chronicles","Into a battle: every frame matched"],
-    ["Valkyria Chronicles 3","gallian-chronicles","https://github.com/amritadyne/gallian-chronicles","3D scenes: every frame matched"],
-    ["Phantasy Star Portable 2 Infinity","PSP2I_Recomp","https://github.com/zmbkilla/PSP2I_Recomp","The opening screens: every frame matched"]
-  ];
-  document.getElementById('gm').innerHTML=games.map(([g,r,u,c])=>{const [sc,res]=c.split(': ');const short=res.length<26,lab=short?res.charAt(0).toUpperCase()+res.slice(1):'Every pixel matched',scope=short?sc:sc+': '+res;return `<li><div class="gn"><b>${g}</b><a href="${u}">${r}</a></div><div class="gb"><span class="bar"><i></i></span><span class="gr">${lab}</span></div><p>${scope}</p></li>`}).join('');
   const cp=document.getElementById('cp');
   cp.addEventListener('click',async()=>{try{await navigator.clipboard.writeText(document.getElementById('code').textContent);cp.textContent='Copied'}catch(e){cp.textContent='Select and copy'}setTimeout(()=>cp.textContent='Copy',1800)});
 
   /* Every demo is one entry. kind "compare": src is one video with the left picture on top and the right one
      below, drawn side by side on a canvas with a divider to drag. kind "video": src. kind "audio": sources, a
-     list of {label, src} (several make an A/B switch that keeps the playing position). All from bpr_demo. */
+     list of {label, src} (several make an A/B switch that keeps the playing position), and rooms, the open share
+     of the measured room from each second on, drawn as rays under the waveform. Videos and the first audio are
+     bpr_demo's; the God of War audio is that game's own sound. */
   const DEMOS=[
     {id:'resolution',kind:'compare',title:'PSP vs 4x',src:'media/cmp-resolution.mp4',labels:['480 × 272','4x, 4x MSAA'],
      alt:'The PSP’s 480 by 272 magnified four times beside the same frames at 4x with 4x MSAA, split by a divider',
@@ -272,14 +295,26 @@ bpr_backend_smooth(0);         <span class="c">/* frames in between */</span>
      alt:'The scene’s own textures beside a texture pack in PPSSPP’s format, split by a divider',
      text:'The scene’s own textures against a replacement pack in PPSSPP’s format, at 8 times their width and height. The pack is the demo’s own, made by tools/demo_pack.py.',
      specs:[['Format','PPSSPP’s, unchanged'],['Images','PNG, DDS, KTX2, ZIM'],['Budget','BPR_PACK_MB, 512 by default']]},
+    {id:'upscale',kind:'compare',title:'Texture upscaling',src:'media/cmp-upscale.mp4',labels:['The scene’s textures','Upscaled 4x'],
+     alt:'A cube’s panel at 4x with 4x MSAA, with the scene’s own textures and with them upscaled four times, split by a divider',
+     text:'No pack: the scene’s own textures filtered to 4 times their width and height. Diagonal edges and the glow come out smooth, straight lines stay sharp. The lower middle of the picture, magnified twice.',
+     specs:[['Picture','4x, 4x MSAA'],['Right','Textures 4 times larger each way'],['Option','bpr_backend_upscale(4)']]},
+    {id:'widescreen',kind:'compare',title:'Widescreen',src:'media/cmp-wide.mp4',labels:['The PSP’s shape','21:9'],
+     alt:'The scene at the PSP’s aspect beside the same frames at 21:9, which show more at each side, split by a divider',
+     text:'Both at 4x with 4x MSAA. On the left the PSP’s own field of view; on the right the same frames at 21:9, with more of the scene at each side.',
+     specs:[['Left','The PSP’s aspect, about 16:9'],['Right','2.37:1 (21:9)'],['Option','bpr_backend_widescreen(2.37f)']]},
+    {id:'crt',kind:'compare',title:'CRT look',src:'media/cmp-crt.mp4',labels:['No pass','CRT look'],
+     alt:'The middle of a 1920 by 1080 window showing the PSP’s picture, plain and with the CRT look, split by a divider',
+     text:'The PSP’s 480 × 272 in a 1920 × 1080 window, its middle magnified twice. The CRT look draws a scanline for each PSP line and an aperture grille, in the window only.',
+     specs:[['Window','1920 × 1080'],['Right','CRT look; F3 cycles none, CRT, LCD'],['Option','bpr_window_post(0, 0, BPR_LOOK_CRT)']]},
     {id:'4k',kind:'video',title:'4K',src:'media/4k.mp4',poster:'media/4k.jpg',
      alt:'The demo zoomed from the whole frame down to single pixels at 3840 by 2176',
      text:'The scene drawn at 8 times the PSP’s resolution with 4x MSAA, then zoomed from the whole frame down to its own pixels.',
      specs:[['Picture','3840 × 2176 (8x)'],['MSAA','4 samples'],['Option','bpr_backend_options(8, 4, 0)']]},
-    {id:'reverb',kind:'audio',title:'Room reverb',sources:[{label:'Field, then hall',src:'media/reverb.mp3'}],
+    {id:'reverb',kind:'audio',title:'Room reverb',sources:[{label:'Field, then hall',src:'media/reverb.mp3'}],rooms:[[0,.97],[12,0]],
      text:'A ping every half second, heard through the reverb. For 12 seconds the scene stands in an open field; then a hall 40 m across closes round it, and the 128 rays from the camera find the walls: the tail grows from 0.1 s to 2 s.',
      specs:[['Field','12 m, 97% open, 0.12 s'],['Hall','14 m, closed, 2.0 s'],['Option','bpr_backend_room(units_per_metre)']]},
-    {id:'reverb-gow',kind:'audio',title:'Reverb in God of War',sources:[{label:'Reverb off',src:'media/gow-reverb-off.mp3'},{label:'Reverb on',src:'media/gow-reverb-on.mp3'}],
+    {id:'reverb-gow',kind:'audio',title:'Reverb in God of War',sources:[{label:'Reverb off',src:'media/gow-reverb-off.mp3'},{label:'Reverb on',src:'media/gow-reverb-on.mp3'}],rooms:[[0,.77],[10.25,.12],[20.75,.02]],
      text:'God of War: Chains of Olympus, whose recomp draws with a runtime of its own and takes only the room from this library. Ten seconds each in the fields, the throne room and the foyer hallway, the game’s own sound through the reverb; switch between off and on at any point. The rays find the fields wide and mostly open, the throne room large and mostly closed, the hallway small and closed.',
      specs:[['Fields','41 m, 77% open, 0.95 s'],['Throne room','17 m, 12% open, 1.6 s'],['Foyer hallway','10 m, 2% open, 1.3 s']]}
   ];
@@ -289,18 +324,24 @@ bpr_backend_smooth(0);         <span class="c">/* frames in between */</span>
   tabs.innerHTML=DEMOS.map(d=>`<button class="tab" role="tab" id="tab-${esc(d.id)}" aria-controls="dpanel" aria-selected="false" tabindex="-1" data-id="${esc(d.id)}"><span class="tt">${esc(d.title)}</span><span class="sub">${esc(d.kind==='compare'?d.labels.join(' vs '):d.specs[0][1])}</span>${d.kind==='audio'?'<span class="k">Audio</span>':d.kind==='compare'?'<span class="k">Slider</span>':''}</button>`).join('');
   let cur=-1,stop=null;
   const fmt=t=>isFinite(t)?`${Math.floor(t/60)}:${String(Math.floor(t%60)).padStart(2,'0')}`:'0:00';
+  const hash=(i,k)=>(Math.imul(i*7+k+1,2654435761)>>>0)/4294967296;
   const player=(d,host)=>{
     const has=d.sources&&d.sources.length;
     host.innerHTML=`<div class="aud"><div class="wave" role="slider" aria-label="Position" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0" ${has?'tabindex="0"':'aria-disabled="true"'}><canvas></canvas>${has?'':'<div class="aempty"><b>No recording yet</b><span>Recordings of the reverb in different rooms will play here, with the reverb on and off.</span></div>'}</div>
       <div class="actl"><button class="play" type="button" aria-label="Play" ${has?'':'disabled'}><i></i></button><span class="time">0:00 / 0:00</span>${has&&d.sources.length>1?`<div class="ab" role="group" aria-label="Version">${d.sources.map((x,i)=>`<button type="button" aria-pressed="${i===0}" data-i="${i}">${esc(x.label)}</button>`).join('')}</div>`:''}</div></div>`;
     const wave=host.querySelector('.wave'),cv=host.querySelector('canvas'),pb=host.querySelector('.play'),tm=host.querySelector('.time');
     let peaks=null,au=null,raf=0;
+    const fan=(g,W,H)=>{if(!d.rooms)return;const t=au?au.currentTime:0;let o=d.rooms[0][1];for(const [s,v] of d.rooms)if(t>=s)o=v;
+      const N=33,cx=W/2,cy=H,R=Math.hypot(W/2,H);g.strokeStyle='#2c2c2c';g.lineWidth=1;g.beginPath();
+      for(let i=0;i<N;i++){const a=Math.PI+Math.PI*i/(N-1),op=hash(i,1)<o,L=op?R:H*(.35+.5*hash(i,2)),ex=cx+Math.cos(a)*L,ey=cy+Math.sin(a)*L;
+        g.moveTo(cx,cy);g.lineTo(ex,ey);if(!op){const px=-Math.sin(a)*4,py=Math.cos(a)*4;g.moveTo(ex-px,ey-py);g.lineTo(ex+px,ey+py)}}g.stroke()};
     const draw=()=>{const W=wave.clientWidth,H=wave.clientHeight,r=devicePixelRatio||1;cv.width=W*r;cv.height=H*r;const g=cv.getContext('2d');g.scale(r,r);
       const n=Math.max(40,Math.floor(W/4)),mid=H/2,pos=au&&au.duration?au.currentTime/au.duration:0;
+      fan(g,W,H);
       g.fillStyle='#262626';g.fillRect(0,mid,W,1);
       for(let i=0;i<n;i++){const v=peaks?peaks[Math.floor(i/n*peaks.length)]:(has?.04:0);if(!v)continue;const h=Math.max(1,v*(H*.9));g.fillStyle=i/n<pos?'#f4f4f2':'#5e5e5e';g.fillRect(i*(W/n),mid-h/2,Math.max(1,W/n-1.5),h)}
       if(pos){g.fillStyle='#f4f4f2';g.fillRect(pos*W,0,1,H)}
-      wave.setAttribute('aria-valuenow',Math.round(pos*100));if(au)tm.textContent=`${fmt(au.currentTime)} / ${fmt(au.duration)}`};
+      wave.setAttribute('aria-valuenow',Math.round(pos*100));if(au){tm.textContent=`${fmt(au.currentTime)} / ${fmt(au.duration)}`;wave.setAttribute('aria-valuetext',`${fmt(au.currentTime)} of ${fmt(au.duration)}`)}};
     const ro=new ResizeObserver(draw);ro.observe(wave);
     if(!has)return()=>ro.disconnect();
     au=new Audio();au.preload='metadata';let which=0;
@@ -334,19 +375,20 @@ bpr_backend_smooth(0);         <span class="c">/* frames in between */</span>
     return ctl(st.closest('.pn'),st.querySelector('video'),bar)};
   const compare=(d,st,bar)=>{
     st.innerHTML=`<div class="load" role="status">Loading the video</div><video class="cmpv" src="${esc(d.src)}" muted loop playsinline preload="auto" aria-hidden="true"></video><canvas class="cmpc" role="img" aria-label="${esc(d.alt)}"></canvas>
-      <input class="cr" type="range" min="0" max="1000" value="500" aria-label="Divider: ${esc(d.labels[0])} on the left, ${esc(d.labels[1])} on the right"><span class="cline" aria-hidden="true"></span>
+      <input class="cr" type="range" min="0" max="1000" step="10" value="500" aria-label="Divider: ${esc(d.labels[0])} on the left, ${esc(d.labels[1])} on the right"><span class="cline" aria-hidden="true"></span>
       <span class="cl l" aria-hidden="true">${esc(d.labels[0])}</span><span class="cl r" aria-hidden="true">${esc(d.labels[1])}</span>`;
     const v=st.querySelector('video'),cv=st.querySelector('canvas'),g=cv.getContext('2d'),rg=st.querySelector('.cr');
     let p=.5,dirty=true,raf=0;
+    const say=()=>rg.setAttribute('aria-valuetext',`${Math.round(p*100)}% ${d.labels[0]}, ${100-Math.round(p*100)}% ${d.labels[1]}`);say();
     const draw=()=>{const W=v.videoWidth,H=v.videoHeight/2;if(!W||v.readyState<2)return;
       if(cv.width!==W){cv.width=W;cv.height=H;st.querySelector('.load')?.remove()}
       const x=Math.round(p*W);if(x>0)g.drawImage(v,0,0,x,H,0,0,x,H);if(x<W)g.drawImage(v,x,H,W-x,H,x,0,W-x,H);dirty=false};
     const tick=()=>{if(dirty||!v.paused)draw();raf=requestAnimationFrame(tick)};tick();
     v.addEventListener('loadeddata',()=>{dirty=true});v.addEventListener('seeked',()=>{dirty=true});
-    rg.addEventListener('input',()=>{p=rg.value/1000;st.style.setProperty('--p',p*100+'%');dirty=true});
+    rg.addEventListener('input',()=>{p=rg.value/1000;st.style.setProperty('--p',p*100+'%');say();dirty=true});
     const off=ctl(st.closest('.pn'),v,bar);
     return()=>{cancelAnimationFrame(raf);off();v.pause();v.removeAttribute('src');v.load()}};
-  document.querySelectorAll('.hero .pn, #exact .pn').forEach(pn=>{const bar=document.createElement('div');bar.className='mctl';pn.after(bar);ctl(pn,pn.querySelector('video'),bar)});
+  document.querySelectorAll('.hero .pn, #exact .pn').forEach(pn=>{const bar=document.createElement('div');bar.className='mctl';(pn.closest('.strip')||pn).after(bar);ctl(pn,pn.querySelector('video'),bar)});
   const show=(i,focus,push)=>{if(i===cur)return;cur=(i+DEMOS.length)%DEMOS.length;const d=DEMOS[cur];
     if(stop){stop();stop=null}
     tabs.querySelectorAll('.tab').forEach((t,k)=>{const on=k===cur;t.setAttribute('aria-selected',on);t.tabIndex=on?0:-1;if(on){if(focus)t.focus();t.scrollIntoView({block:'nearest',inline:'nearest'})}});
