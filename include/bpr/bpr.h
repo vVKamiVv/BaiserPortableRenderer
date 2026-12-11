@@ -55,6 +55,22 @@ void bpr_backend_options(int scale, int msaa, int full_colour);
  * they are. */
 void bpr_backend_anisotropy(int samples);
 
+/* Widescreen, opt-in, from any thread at any time (from the next frame on): up
+ * to `max_aspect` (width / height, as 21 / 9.0f or 32 / 9.0f; at most 8) at the
+ * window's aspect when that is at least 3% wider than the PSP's (480 x 272,
+ * about 16:9), or at `max_aspect` without a window. 3D is squeezed toward the
+ * middle through its transform, so more of the scene fits the PSP's 480
+ * columns, and the window stretches the picture back out; 2D drawn after it (a
+ * HUD) keeps the PSP's aspect in the middle, and a frame cleared with no 3D
+ * after is shown at the PSP's aspect. VRAM holds the squeezed picture. Only
+ * into a full-width buffer the game shows, with the whole width's scissor: a
+ * game drawing its scene off screen and copying it gets none. A game culls
+ * what lies outside its own view, so the sides can miss objects. 0, the
+ * default, draws what the PSP draws (before init, 0 leaves the BPR_WIDE
+ * environment variable to set it); off while the software draws (BPR_CHECK,
+ * BPR_SOFTWARE). */
+void bpr_backend_widescreen(float max_aspect);
+
 /* Before init: a texture pack in PPSSPP's format to draw with (a folder
  * with textures.ini, or textures.zip, and PNG, DDS, KTX2 or ZIM images; NULL
  * for none), and a folder to save each new texture into under the name a
@@ -112,7 +128,7 @@ typedef int (*bpr_camera_move)(const void *state, float t, float from[12], float
 void bpr_backend_camera(bpr_camera_capture capture, bpr_camera_move move);
 
 /* The picture the game last presented, as the GPU drew it: *w x *h (480 x 272
- * times the scale) RGBA8 pixels, row by row, alpha opaque; free() it. NULL when
+ * times the scale; with widescreen, stretched to its aspect) RGBA8 pixels, row by row, alpha opaque; free() it. NULL when
  * the GPU did not draw the buffer shown, or with no GPU or a failed read. On
  * the game's thread, after a present: it waits for the GPU. */
 uint32_t *bpr_backend_screenshot(int *w, int *h);

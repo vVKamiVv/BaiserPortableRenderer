@@ -11,6 +11,7 @@ and testing a new game with it. The API is in `include/bpr/bpr.h` (the GPU backe
 - [The window and the game's thread](#the-window-and-the-games-thread)
 - [VRAM the host reads or writes](#vram-the-host-reads-or-writes)
 - [Options](#options)
+- [Widescreen](#widescreen)
 - [Frames in between and the camera hook](#frames-in-between-and-the-camera-hook)
 - [Testing a new game](#testing-a-new-game)
 - [Reading the report](#reading-the-report)
@@ -143,7 +144,8 @@ A screenshot at the scale it was drawn at, rather than VRAM's 480 x 272, comes f
 `bpr_backend_screenshot(&w, &h)`: the picture last presented as the GPU drew it, RGBA8, which
 the caller frees. Call it on the game's thread after a present; it waits for the GPU. It returns
 NULL when the GPU did not draw the buffer shown, with no GPU, or when the read fails; the host can
-then read VRAM instead (after `psp_render_vram_access`).
+then read VRAM instead (after `psp_render_vram_access`). With widescreen it is stretched to the
+picture's aspect, as the window shows it.
 
 A missed report shows as a stale picture: a screenshot of an old frame, a movie frame under the
 game's last picture, a texture with old contents. `BPR_CHECK` (below) finds them, since the
@@ -155,6 +157,7 @@ software rasterizer's VRAM is then compared with the GPU's.
 |---|---|
 | `bpr_backend_options(scale, msaa, full_colour)` | `scale` 1 to 8 times the PSP's 480 x 272, or 0 for enough to cover the display's height; `msaa` 1, 2, 4 or 8 samples (fewer if the GPU can't); `full_colour` nonzero leaves out dithering and 16-bit rounding. 1, 1, 0 draws what the PSP draws. If a game's worth of targets doesn't fit in GPU memory, `init` lowers MSAA, then the scale, and says so |
 | `bpr_backend_anisotropy(samples)` | Anisotropic filtering, from any thread at any time, not only before init (from the next draw on): up to `samples` (1 to 16) along a slanted pixel's run of texels, the mip level from its short side (never coarser than the game's own choice). Linear filtering only; 1, the default, draws what the PSP draws |
+| `bpr_backend_widescreen(max_aspect)` | Widescreen (below), from any thread at any time (from the next frame on): up to `max_aspect` (width / height, as `21 / 9.0f`; at most 8). 0, the default, draws what the PSP draws |
 | `bpr_backend_textures(pack, dump)` | `pack`: a folder with `textures.ini` or hash-named images alone (or `textures.zip`, which needs `textures.ini`) in PPSSPP's format, or NULL; `dump`: a folder to save each decoded texture into under the name a pack would give it, or NULL. The README lists what a pack may hold |
 | `bpr_backend_texture_packs(dirs, n)` | Several packs at once in place of `bpr_backend_textures`' one, `dirs[0]` looked in first: the first pack with a replacement for a texture wins, each keying it with its own `textures.ini`. A missing folder is skipped. It keeps the dump folder; `bpr_backend_textures` replaces these packs, so call that first |
 | `bpr_backend_game(disc_id)` | The disc ID (`"ULUS10432"`), which picks a pack's per-game file |
@@ -165,6 +168,44 @@ software rasterizer's VRAM is then compared with the GPU's.
 
 A pack made for PPSSPP works unchanged, so a host can look for one where PPSSPP keeps them
 (`memstick/PSP/TEXTURES/<disc ID>`) and let the player choose another folder.
+
+## Widescreen
+
+The PSP's 480 x 272 is already about 16:9, so widescreen is for wider displays (21:9, 32:9).
+`bpr_backend_widescreen(max_aspect)` turns it on; a host with no setting of its own gets it from
+`BPR_WIDE=<aspect>` (read at init when the host set none):
+
+```c
+bpr_backend_widescreen(21 / 9.0f);           /* up to 21:9; 0 turns it off */
+```
+
+It draws at the window's aspect when that is at least 3% wider than the PSP's, up to
+`max_aspect`; without a window (headless), at `max_aspect`. The window's own present
+(`bpr_window_*`) reports its aspect and fits the picture at the picture's aspect (`bpr_fit`).
+
+VRAM, targets, copy-backs and textures stay as they are. Into a full-width buffer the game showed
+in the last eight presents, with the whole width's scissor, 3D in perspective is squeezed toward
+the screen's middle through its transform (x scale and the viewport's middle, times the PSP's
+aspect over the drawn one), so what lay past the PSP's edges comes into the 480 columns, and the
+window stretches it back out. That marks the buffer wide. While it is wide, 2D (and orthographic
+3D) is squeezed about the middle too, so a HUD keeps the PSP's aspect, in the middle. Left as they
+are: clears, anything across the whole width (a fade, an overlay), 2D textured from a buffer the
+GPU drew (a copy of the frame), and anything before the buffer is wide. A colour clear or an
+opaque 2D picture over the whole screen, or the CPU writing all of it (a movie), starts the buffer
+over at the PSP's aspect, and a frame is shown at that aspect until 3D in perspective comes.
+
+It is off whenever the software draws (`BPR_CHECK`, `BPR_SOFTWARE`), since VRAM is then the
+software's; off, the output is unchanged. Its limits:
+- A game culls what lies outside its own view, so objects at the sides can be missing or pop in.
+- A game that draws its scene off screen and copies it to the shown buffer gets none.
+- HUD elements anchored to the PSP's edges end up toward the middle. There is no per-game HUD
+  setting.
+- A buffer the game has not shown yet (the first frames, a new buffer) is drawn at the PSP's
+  aspect for its first frame.
+- A clear followed by a copy of a squeezed frame, or a whole-buffer CPU copy, is shown at the
+  PSP's aspect.
+- At a scale above 1, squeezed 2D loses the one-texel-to-one-pixel rule, so sprite edges can
+  blend.
 
 ## Frames in between and the camera hook
 
@@ -299,6 +340,7 @@ part, how many redraws started from the picture before, and the GPU buffers rene
 | `BPR_REDRAW_DIR=<folder>` | With `BPR_REDRAW_CHECK=1`, saves 40 redrawn frames as PPM (from `BPR_CHECK_FROM`, default 0; the folder must exist) |
 | `BPR_LOW_POWER=1` | Takes the low-power GPU where there are two, to test on another vendor's |
 | `BPR_GPU_DEBUG=1` | Turns on SDL's GPU validation (on macOS, Apple's Metal validation layer); off by default |
+| `BPR_WIDE=<aspect>` | Widescreen up to that aspect (`2.37` for 21:9), for a host with no setting of its own; read at init, and only when the host set none |
 | `BPR_PACK_MB` | The GPU memory budget for texture-pack images (default 512, 0 for no limit) |
 | `BPR_ROOM_LOG=1` | With the reverb on, logs how the room was measured, about once a second and at each new place |
 | `BPR_PACING=1` | On closing the window, prints the time between presents and the vblanks with no picture |

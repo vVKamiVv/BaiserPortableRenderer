@@ -25,8 +25,10 @@ enum {
 #define TRIGGER_DOWN (30 * 32767 / 255)
 
 void bpr_fit(int cw, int ch, int *x, int *y, int *w, int *h) {
+    const double a = bpr_backend_aspect();      /* W / H, or wider (widescreen) */
     int fw = cw, fh = (int)((long long)cw * H / W);
-    if (fh > ch) { fh = ch; fw = (int)((long long)ch * W / H); }
+    if (a > (double)W / H + 0.001) fh = (int)(cw / a + 0.5);
+    if (fh > ch) { fh = ch; fw = a > (double)W / H + 0.001 ? (int)(ch * a + 0.5) : (int)((long long)ch * W / H); }
     *x = (cw - fw) / 2;
     *y = (ch - fh) / 2;
     *w = fw;
@@ -145,10 +147,11 @@ static void present(int filter) {
     const SDL_GPUColorTargetInfo clear = { .texture = sw, .load_op = SDL_GPU_LOADOP_CLEAR,
                                            .store_op = SDL_GPU_STOREOP_STORE, .clear_color = { 0, 0, 0, 1 } };
     SDL_EndGPURenderPass(SDL_BeginGPURenderPass(cmd, &clear, 1, NULL));
+    bpr_backend_window_aspect((float)sw_w / (float)sw_h);
     if (have) {
         int x, y, w, h;
         bpr_fit((int)sw_w, (int)sw_h, &x, &y, &w, &h);
-        const int pw = W * scale, ph = H * scale, k = w / pw;     /* the picture: scale x the PSP's */
+        const int pw = W * scale, ph = H * scale, k = h / ph;     /* the picture: scale x the PSP's */
         if (filter == SHARP && k > 1) {
             if (g_big_w != pw * k) {
                 if (g_big) SDL_ReleaseGPUTexture(g_dev, g_big);

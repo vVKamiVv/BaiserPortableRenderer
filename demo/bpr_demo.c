@@ -8,10 +8,11 @@
  * of light under a spinning crystal with a see-through shell, a ring of lit panels turning
  * around it, and glowing particles added on top. The camera circles it once in `frames`.
  *
- *   bpr_demo <out folder> [--frames N] [--scale N] [--msaa N] [--aniso N] [--full] [--paths] [--pack DIR] [--dump DIR] [--audio WAV] [--pipes FILE]
+ *   bpr_demo <out folder> [--frames N] [--scale N] [--msaa N] [--aniso N] [--wide A] [--full] [--paths] [--pack DIR] [--dump DIR] [--audio WAV] [--pipes FILE]
  *   bpr_demo --textures <folder>
  *
- * Each frame is saved as gNNNN.ppm, as the GPU drew it (480 x 272 times the scale). Under
+ * Each frame is saved as gNNNN.ppm, as the GPU drew it (480 x 272 times the scale; --wide A,
+ * widescreen at aspect A such as 2.37, stretched to it: bpr_backend_widescreen). Under
  * BPR_CHECK=1, sNNNN.ppm is the software rasterizer's frame too, read from VRAM. --textures
  * writes the scene's textures as PAM files, as the scene uses them (NAME_lo.pam) and eight
  * times larger (NAME_hi.pam), for making a texture pack (tools/demo_pack.py).
@@ -656,12 +657,13 @@ static void draw_frame(int f, int frames) {
 int main(int argc, char **argv) {
     if (argc >= 3 && strcmp(argv[1], "--textures") == 0) return write_textures(argv[2]);
     if (argc < 2 || argv[1][0] == '-') {
-        fprintf(stderr, "bpr_demo <out folder> [--frames N] [--scale N] [--msaa N] [--aniso N] [--full] [--paths] [--pack DIR] [--dump DIR] [--audio WAV] [--pipes FILE]\n"
+        fprintf(stderr, "bpr_demo <out folder> [--frames N] [--scale N] [--msaa N] [--aniso N] [--wide A] [--full] [--paths] [--pack DIR] [--dump DIR] [--audio WAV] [--pipes FILE]\n"
                         "bpr_demo --textures <folder>\n");
         return 2;
     }
     const char *out = argv[1], *pack = NULL, *dump = NULL, *wav = NULL, *pipes = NULL;
     int frames = 150, scale = 1, msaa = 1, full = 0, aniso = 1;
+    float wide = 0;
     for (int i = 2; i < argc; i++) {
         const char *a = argv[i], *v = i + 1 < argc ? argv[i + 1] : NULL;
         if (strcmp(a, "--full") == 0) { full = 1; continue; }
@@ -671,6 +673,7 @@ int main(int argc, char **argv) {
         else if (strcmp(a, "--scale") == 0) scale = atoi(v);
         else if (strcmp(a, "--msaa") == 0) msaa = atoi(v);
         else if (strcmp(a, "--aniso") == 0) aniso = atoi(v);
+        else if (strcmp(a, "--wide") == 0) wide = (float)atof(v);
         else if (strcmp(a, "--pack") == 0) pack = v;
         else if (strcmp(a, "--dump") == 0) dump = v;
         else if (strcmp(a, "--audio") == 0) wav = v;
@@ -718,6 +721,7 @@ int main(int argc, char **argv) {
 
     bpr_backend_options(scale, msaa, full);
     bpr_backend_anisotropy(aniso);
+    bpr_backend_widescreen(wide);
     if (pack || dump) bpr_backend_textures(pack, dump);
     if (pipes) bpr_backend_pipeline_cache(pipes);
     g_audio = wav != NULL;
