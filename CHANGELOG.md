@@ -10,6 +10,8 @@ and `include/bpr/platform.h` as the contract. Before 1.0, a minor version may al
   with each feature's call; a real `BPR_CHECK` line from the demo; the reverb's rays, from the
   measured rooms, in place of the webs; blackletter for headings only; headings, a main landmark,
   keyboard steps on the slider and a share preview.
+- The page in three parts (see it, trust it, use it) with the releases after the questions; each
+  release links to its page; keys and environment settings listed apart; one stylesheet.
 
 ## 0.2.0 (2026-12-11)
 
