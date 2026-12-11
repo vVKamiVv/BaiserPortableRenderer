@@ -45,6 +45,27 @@ and `include/bpr/platform.h` as the contract. Before 1.0, a minor version may al
   filter, passes), on the game's thread after a present, with or without a window: close to the
   window's picture, not byte for byte.
 
+### Texture upscaling (opt-in)
+- `bpr_backend_upscale(factor)` (from any thread at any time; 2 to 4, more taken as 4, 0 or 1 off,
+  the default), or `BPR_UPSCALE=<factor>` for a host with no setting of its own (read at init, and
+  only when the host has not turned it on). A change decodes every texture again. Off whenever the
+  software draws (`BPR_CHECK`, `BPR_SOFTWARE`).
+- The game's textures, every mip level, drawn `factor` times larger each way without a pack,
+  through an edge-directed filter in the manner of xBR written for this library (`src/upscale.c`;
+  xBRZ's own code is GPL and was not used): diagonal edges smoothed, gradients blended smoothly,
+  straight edges and text kept sharp. Where alpha varies, transparent texels add no colour; a
+  texture of one alpha throughout keeps its RGB as it is.
+- Filtered on the game's thread as textures are decoded, within about 3 ms a frame. A texture that
+  doesn't fit is drawn at the game's size and filtered once it has held still for 30 frames (that
+  frame, one larger texture may take tens of ms), as is one rewritten within 60 frames of its last
+  decode. Left at the game's size: a pack's images (a pack wins), videos, textures built on the GPU
+  from pictures it drew, a texture past 16 MiB upscaled, and any texture that would take the
+  texture cache's buffers past 1 GiB. While upscaling, the wrap or clamp mode is part of a
+  texture's cache key.
+- Kingdom Hearts Birth by Sleep with `BPR_UPSCALE=3` ran at the same frame rate as without (4,240
+  against 4,225 game frames in 110 s). Limits (a fringe under a colour test keyed on an exact
+  colour, a tight atlas's next tile at a tile's edges) are in docs/usage.md.
+
 ### Changed
 - Projected textures with a vertex q at or below 0 are drawn on the GPU: such a primitive keeps
   w and passes u, v and q per vertex, and the shader divides u and v by q per pixel. 1x stays
@@ -81,6 +102,12 @@ and `include/bpr/platform.h` as the contract. Before 1.0, a minor version may al
   1080 by default with `--post`) saves each frame as `wNNNN.ppm` through `bpr_window_screenshot`;
   the macOS CI job runs `--post fxaa,sharpen,crt --shot 960x544` and checks the picture's size and
   that it is lit.
+- `bpr_demo --upscale N` draws the demo's textures N times larger through the upscaling filter
+  (`bpr_backend_upscale`); at 4x the panels come out crisp and the glows smooth.
+- `test_upscale` (ctest `upscale`) checks the filter: flat textures unchanged at every factor, a
+  straight edge left sharp, a diagonal staircase smoothed, no colour from transparent texels, a
+  gentle ramp smooth and rising, an alpha-0 texture's RGB kept, an odd factor on an odd, non-square
+  size, and bad sizes refused.
 - `tools/shaders.py` also compiles `shaders/post.hlsl` into `src/shaders/post_dxil.h`,
   `post_spirv.h` and `post_msl.h`.
 
