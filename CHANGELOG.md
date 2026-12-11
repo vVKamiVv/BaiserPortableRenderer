@@ -3,7 +3,7 @@
 BaiserPortableRenderer follows [semantic versioning](https://semver.org/) with `include/bpr/bpr.h`
 and `include/bpr/platform.h` as the contract. Before 1.0, a minor version may also change the API.
 
-## Unreleased
+## 0.2.0 (2026-12-11)
 
 ### Widescreen (opt-in)
 - `bpr_backend_widescreen(max_aspect)` (from any thread at any time, from the next frame on; at
