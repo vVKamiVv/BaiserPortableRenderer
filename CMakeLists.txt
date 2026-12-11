@@ -40,12 +40,13 @@ endfunction()
 # BC blocks of DDS images, and Basis Universal's transcoder (Apache-2.0) KTX2 images,
 # with the zstd decoder it bundles (BSD) for KTX2 and zstd-compressed ZIM images.
 include(FetchContent)
+# Each pinned to a commit (tags can move); the tag it carries is named beside it.
 FetchContent_Declare(miniz GIT_REPOSITORY https://github.com/richgel999/miniz.git
-                           GIT_TAG 3.1.2 GIT_SHALLOW TRUE SOURCE_SUBDIR no-cmake)
+                           GIT_TAG 77d0dce8627735138c51770d1799a1ef48f2117d SOURCE_SUBDIR no-cmake)   # 3.1.2
 FetchContent_Declare(bcdec GIT_REPOSITORY https://github.com/iOrange/bcdec.git
                            GIT_TAG 80859ed3b7afb1c527a2a99d70c61457bea72d0c SOURCE_SUBDIR no-cmake)
 FetchContent_Declare(basisu GIT_REPOSITORY https://github.com/BinomialLLC/basis_universal.git
-                            GIT_TAG v2_0_3 GIT_SHALLOW TRUE SOURCE_SUBDIR no-cmake)
+                            GIT_TAG 21fb6e242b1e425a7557c5655bb1b475f71933ca SOURCE_SUBDIR no-cmake)   # v2_0_3
 FetchContent_MakeAvailable(miniz bcdec basisu)
 file(WRITE "${CMAKE_CURRENT_BINARY_DIR}/miniz_export/miniz_export.h" "#define MINIZ_EXPORT\n")
 file(WRITE "${CMAKE_CURRENT_BINARY_DIR}/bcdec.c" "#define BCDEC_IMPLEMENTATION\n#include <bcdec.h>\n")
@@ -83,7 +84,7 @@ if(BPR_SDL3)
     set(SDL_STATIC ON CACHE BOOL "" FORCE)
     set(SDL_TEST_LIBRARY OFF CACHE BOOL "" FORCE)
     FetchContent_Declare(SDL3 GIT_REPOSITORY https://github.com/libsdl-org/SDL.git
-                              GIT_TAG release-3.4.22 GIT_SHALLOW TRUE)
+                              GIT_TAG 4efb4a0d95e8187a77f2574d197e6843e483c5bf)   # release-3.4.22
     FetchContent_MakeAvailable(SDL3)
     add_library(baiser STATIC src/platform.c src/backend.c src/post.c)
     target_include_directories(baiser PUBLIC include "${BPR_PSPRECOMP_DIR}/include" PRIVATE src)

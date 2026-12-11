@@ -5,6 +5,10 @@ and `include/bpr/platform.h` as the contract. Before 1.0, a minor version may al
 
 ## Unreleased
 
+### Build
+- SDL3, miniz and Basis Universal are fetched by commit hash, not by tag (tags can be moved):
+  the same commits as `release-3.4.22`, `3.1.2` and `v2_0_3`. bcdec already was.
+
 ### Website
 - Sliders for widescreen, the CRT look and texture upscaling; the status and the games as rows
   with each feature's call; a real `BPR_CHECK` line from the demo; the reverb's rays, from the
