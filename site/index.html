@@ -278,7 +278,10 @@ bpr_backend_smooth(0);         <span class="c">/* frames in between */</span>
      specs:[['Picture','3840 × 2176 (8x)'],['MSAA','4 samples'],['Option','bpr_backend_options(8, 4, 0)']]},
     {id:'reverb',kind:'audio',title:'Room reverb',sources:[{label:'Field, then hall',src:'media/reverb.mp3'}],
      text:'A ping every half second, heard through the reverb. For 12 seconds the scene stands in an open field; then a hall 40 m across closes round it, and the 128 rays from the camera find the walls: the tail grows from 0.1 s to 2 s.',
-     specs:[['Field','12 m, 97% open, 0.12 s'],['Hall','14 m, closed, 2.0 s'],['Option','bpr_backend_room(units_per_metre)']]}
+     specs:[['Field','12 m, 97% open, 0.12 s'],['Hall','14 m, closed, 2.0 s'],['Option','bpr_backend_room(units_per_metre)']]},
+    {id:'reverb-gow',kind:'audio',title:'Reverb in God of War',sources:[{label:'Reverb off',src:'media/gow-reverb-off.mp3'},{label:'Reverb on',src:'media/gow-reverb-on.mp3'}],
+     text:'God of War: Chains of Olympus, whose recomp draws with a runtime of its own and takes only the room from this library. Ten seconds each in the fields, the throne room and the foyer hallway, the game’s own sound through the reverb; switch between off and on at any point. The rays find the fields open and short, the throne room large and mostly closed, the hallway small and closed.',
+     specs:[['Fields','23 m, 64% open, 0.7 s'],['Throne room','17 m, 20% open, 1.35 s'],['Foyer hallway','10 m, 5% open, 1.14 s']]}
   ];
   const esc=t=>String(t).replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
   const tabs=document.getElementById('dtabs'),panel=document.getElementById('dpanel');
