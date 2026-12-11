@@ -31,6 +31,7 @@
 #include "shaders/ge_dxil.h"
 #include "shaders/ge_spirv.h"
 #include "shaders/ge_msl.h"
+#include "upscale.h"
 
 #define TW 512              /* every render target's texture: the widest PSP framebuffer */
 #define TH 512              /* a redrawn frame's pictures (smoothing) */
@@ -107,7 +108,13 @@ typedef struct {
     uint32_t lo, hi;                /* the guest bytes its levels span, for tex_written */
     uint64_t src;                   /* built on the GPU (gpu_texels): what it was built from; 0: decoded */
     SDL_GPUBuffer *own, *buf;
+    uint32_t own_size;              /* own's bytes: an upscaled texture's are more than its texels' */
     int w, h, filter, nlev, seen;
+    int up;                         /* bpr_backend_upscale's factor its texels are at (0 or 1: none) */
+    uint32_t decoded;               /* g_frame when its texels were last decoded */
+    uint32_t later;                 /* drawn unfiltered for want of time (nonzero): filtered later */
+    uint32_t changed;               /* g_frame its texels were last new (decoded with a new hash) */
+    uint32_t up_texels;             /* the texels filtering it makes, all levels */
     float sx, sy;
 } texent;
 /* A pack's image, its levels one after another, loaded once, shared by
@@ -213,6 +220,17 @@ static SDL_AtomicInt g_wide_max, g_wide_win, g_pic_wide;
 static float g_wide_k = 1.0f;           /* this frame's: 3D's x squeezed by it about the viewport's middle */
 static float g_wide_a;                  /* the aspect it draws at */
 static void wide_frame(void);
+
+/* Texture upscaling (bpr_backend_upscale): the factor asked for, and the one the cache holds. */
+static SDL_AtomicInt g_up_want;
+static int g_upscale;
+static uint64_t g_own_bytes;            /* the texture cache's own buffers */
+static uint64_t g_up_spent;             /* ns filtering in g_up_frame */
+static uint32_t g_up_frame;
+static double g_up_ns = 60.0;           /* ns per output texel, as measured lately */
+#define UP_BUDGET_NS 3000000u           /* filtering on the game's thread each frame, at most about */
+#define UP_BYTES (1024ull << 20)        /* the cache's buffers, past which textures stay at the game's size */
+void bpr_backend_upscale(int factor) { SDL_SetAtomicInt(&g_up_want, factor >= 2 ? SDL_min(factor, 4) : 0); }
 
 void bpr_backend_widescreen(float max_aspect) {
     SDL_SetAtomicInt(&g_wide_max, max_aspect > PSP_ASPECT ? (int)(SDL_min(max_aspect, 8.0f) * 1000.0f + 0.5f) : 0);
@@ -1208,11 +1226,11 @@ static void dump(const psp_draw_state *st, uint64_t ck, uint32_t h, const uint32
 /* The texture cache half full (a palette fade adds an entry a frame): the textures
  * not drawn in the last TEX_AGE frames go, every one if that frees too little. */
 #define TEX_AGE 60
-static void evict(void) {
+static void evict(int every) {
     static texent old[MAX_TEX];
     int recent = 0;
     for (int k = 0; k < MAX_TEX; k++) recent += g_tex[k].buf && g_frame - g_tex[k].checked < TEX_AGE;
-    const int all = recent > MAX_TEX / 4;
+    const int all = every || recent > MAX_TEX / 4;
     flush();                            /* queued draws and uploads name these buffers */
     SDL_LockMutex(g_mu);                /* and kept frames: not while one is drawn again */
     memcpy(old, g_tex, sizeof old);
@@ -1227,6 +1245,7 @@ static void evict(void) {
             g_ntex++;
         } else if (e->own) {
             SDL_ReleaseGPUBuffer(g_dev, e->own);    /* pack images stay */
+            g_own_bytes -= e->own_size;
         }
     }
     g_shown[0].ok = g_shown[1].ok = g_rec.ok = 0;   /* they may name a buffer gone */
@@ -1495,6 +1514,37 @@ static int zpackable(const zbuf *z) {
     return 1;
 }
 
+/* e->own able to hold size bytes: renewed at its own size when it can (renew keeps the size),
+ * else made anew and the old one let go once queued draws and kept frames are done with it.
+ * NULL: no memory, e as it was. */
+static SDL_GPUBuffer *own_fit(texent *e, uint32_t size) {
+    if (e->own && e->own_size >= size) return e->own = renew(e->own, e->own_size);
+    const SDL_GPUBufferCreateInfo bi = { .usage = TEXEL_USAGE, .size = size };
+    SDL_GPUBuffer *b = SDL_CreateGPUBuffer(g_dev, &bi);
+    if (!b) return NULL;
+    g_own_bytes += size;
+    if (e->own) {                       /* too small: made for fewer texels than an upscaled texture's */
+        g_own_bytes -= e->own_size;
+        flush();                        /* queued draws and uploads name it */
+        SDL_LockMutex(g_mu);            /* and kept frames */
+        SDL_ReleaseGPUBuffer(g_dev, e->own);
+        g_shown[0].ok = g_shown[1].ok = g_rec.ok = 0;
+        SDL_UnlockMutex(g_mu);
+    }
+    e->own_size = size;
+    return e->own = b;
+}
+
+/* Whether filtering `out` texels fits this frame's share of the game thread's time for
+ * bpr_backend_upscale (UP_BUDGET_NS, by the measured cost per texel). One too big for any
+ * frame's share is filtered once its texels have held still for 30 frames (not a step of a
+ * palette fade), as the first filtered that frame. */
+static int up_time(const texent *e, uint64_t out) {
+    if (g_up_frame != g_frame) { g_up_frame = g_frame; g_up_spent = 0; }
+    return (double)g_up_spent + (double)out * g_up_ns <= (double)UP_BUDGET_NS ||
+           (g_frame - e->changed >= 30 && !g_up_spent);
+}
+
 /* A texture over pictures the GPU drew, or over g_vm's newer pages, decoded on the GPU from
  * g_vm in its own format, which may differ from the pictures' (a game reading a 16-bit
  * picture as 32-bit texels), as the CPU decodes it after copy-backs. 0: not built this way
@@ -1539,11 +1589,8 @@ static int gpu_texels(texent *e, const psp_draw_state *st, uint64_t key) {
     }
     if (!nz && e->buf && e->buf == e->own && e->src == sig) return 1;     /* nothing it is built from has changed */
     const uint32_t size = (uint32_t)st->tex_w * (uint32_t)st->tex_h * 4;
-    SDL_GPUBuffer *own = e->own ? renew(e->own, size) : NULL;   /* the same key: the same size */
-    if (!own) {
-        const SDL_GPUBufferCreateInfo bi = { .usage = TEXEL_USAGE, .size = size };
-        if (!(own = SDL_CreateGPUBuffer(g_dev, &bi))) return 0;
-    }
+    SDL_GPUBuffer *own = own_fit(e, size);
+    if (!own) return 0;
     if (!e->key) g_ntex++;
     e->key = key;
     e->own = e->buf = own;
@@ -1553,6 +1600,8 @@ static int gpu_texels(texent *e, const psp_draw_state *st, uint64_t key) {
     e->w = st->tex_w;
     e->h = st->tex_h;
     e->sx = e->sy = 1.0f;
+    e->up = 1;                          /* a picture the GPU drew: drawn at the scale already */
+    e->later = 0;
     e->lo = a;
     e->hi = a + tex_bytes(st);
     e->src = 0;
@@ -1625,6 +1674,11 @@ static int drawn_since(uint32_t lo, uint32_t hi, uint64_t at) {
 }
 
 static const texent *texture(const psp_draw_state *st, int max_v) {
+    const int want = g_sw ? 0 : SDL_GetAtomicInt(&g_up_want);  /* the software's VRAM keeps the game's texels */
+    if (want != g_upscale) {            /* every texture decoded again at the new factor */
+        g_upscale = want;
+        evict(1);
+    }
     if (st->tex_fmt > PSP_TPSM_DXT5 || st->tex_w <= 0 || st->tex_h <= 0 || st->tex_bw <= 0 ||
         st->tex_w > 1024 || st->tex_h > 1024) return NULL;
     const int indexed = st->tex_fmt >= PSP_TPSM_T4 && st->tex_fmt <= PSP_TPSM_T32;
@@ -1645,10 +1699,14 @@ static const texent *texture(const psp_draw_state *st, int max_v) {
     /* The palette is part of the key: one texture drawn with two CLUTs in a
      * frame is two decodes. */
     if (indexed && st->clut) key = hash_bytes(key, st->clut, 1024);
+    if (g_upscale > 1) {                /* upscaled, its edges wrap round or not as it is drawn */
+        const uint32_t cl = (uint32_t)(st->tex_clamp_u != 0) | (uint32_t)(st->tex_clamp_v != 0) << 1;
+        key = hash_bytes(key, (const uint8_t *)&cl, sizeof cl);
+    }
     uint32_t i = (uint32_t)key & (MAX_TEX - 1);
     while (g_tex[i].buf && g_tex[i].key != key) i = (i + 1) & (MAX_TEX - 1);   /* at most half full: ends */
     if (!g_tex[i].buf && g_ntex == MAX_TEX / 2) {
-        evict();
+        evict(0);
         i = (uint32_t)key & (MAX_TEX - 1);
         while (g_tex[i].buf && g_tex[i].key != key) i = (i + 1) & (MAX_TEX - 1);
     }
@@ -1677,11 +1735,19 @@ static const texent *texture(const psp_draw_state *st, int max_v) {
         const uint8_t *ls = psp_mem_ptr(lv.tex_addr, ln);
         h = hash_bytes(h, ls ? ls : (const uint8_t *)"", ls ? ln : 0);
     }
-    if (e->buf && e->hash == h) { e->checked = g_frame; e->at = g_seq; return e; }
+    /* Drawn unfiltered (for want of time, or as it kept changing): filtered once its texels have
+     * held still for 30 frames and there is time. */
+    const int upgrade = e->later && g_upscale > 1 && g_frame - e->changed >= 30 && up_time(e, e->up_texels);
+    if (e->buf && e->hash == h && !upgrade) { e->checked = g_frame; e->at = g_seq; return e; }
+    /* Its texels changed within 60 frames of the last decode: a texture the game keeps rewriting,
+     * drawn unfiltered until it holds still (a filter every frame would cost too much). */
+    const int moving = e->buf && e->hash && e->hash != h && g_frame - e->decoded < 60;
+    if (e->hash != h) e->changed = g_frame;
     e->filter = e->nlev = 0;
     e->w = st->tex_w;
     e->h = st->tex_h;
     e->sx = e->sy = 1.0f;
+    e->up = 1;
     /* A video's frames are left alone unless a pack says otherwise. */
     bpr_pack_hit hit = { 0 };
     const int keyed = (bpr_pack_active() || g_dump_dir) && bpr_pack_lookup(st, e->seen, video_texture(st->tex_addr), &hit);
@@ -1691,6 +1757,7 @@ static const texent *texture(const psp_draw_state *st, int max_v) {
         const image *im = *files[0] ? pack_image(hit.pack, files, hit.nlev, (float)st->tex_w / (float)hit.w,
                                                  (float)st->tex_h / (float)hit.h) : NULL;
         if (im) {                       /* the image spans the texture, padded past a hash range */
+            e->later = 0;
             if (!e->key) g_ntex++;
             e->key = key;
             e->hash = h;
@@ -1707,14 +1774,20 @@ static const texent *texture(const psp_draw_state *st, int max_v) {
     }
     uint32_t size = 0;
     for (int l = 0; l <= levels; l++) size += (uint32_t)level_state(st, l).tex_w * (uint32_t)level_state(st, l).tex_h * 4;
-    if (!e->own) {
-        const SDL_GPUBufferCreateInfo bi = { .usage = TEXEL_USAGE, .size = size };
-        e->own = SDL_CreateGPUBuffer(g_dev, &bi);
-        if (!e->own) return NULL;
+    /* bpr_backend_upscale: every level n times larger each way, up to 16 MiB; not a video's frames,
+     * nor past the cache's memory. The buffer is made at that size even while the texels wait
+     * for time to filter them (e->later), so the upgrade fits. */
+    int up = g_upscale > 1 && !video_texture(st->tex_addr) && size <= (16u << 20) / (uint32_t)(g_upscale * g_upscale) ? g_upscale : 1;
+    uint32_t need = size * (uint32_t)(up * up);
+    if (up > 1 && g_own_bytes + (need > e->own_size ? need : 0) > UP_BYTES) { up = 1; need = size; }
+    e->up_texels = need / 4;
+    const int now = up > 1 && !moving && up_time(e, e->up_texels) ? up : 1;
+    e->later = now < up ? (e->later ? e->later : g_frame) : 0;
+    const int fresh = !e->own;
+    if (!own_fit(e, need)) return NULL;
+    if (fresh) {
         if (!e->key) g_ntex++;
         e->key = key;
-    } else {
-        e->own = renew(e->own, size);   /* the same key: the same size */
     }
     e->buf = e->own;
     uint32_t *px = malloc(size);
@@ -1729,9 +1802,37 @@ static const texent *texture(const psp_draw_state *st, int max_v) {
     psp_mem_vram_quiet(-1);
     e->nlev = levels ? levels + 1 : 0;
     if (keyed && g_dump_dir && !(files && !*files[0])) dump(st, hit.cachekey, hit.hash, px, hit.w, hit.h);
+    if (now > 1) {                      /* the game's texels dumped above, the upscaled drawn */
+        const Uint64 t0 = SDL_GetTicksNS();
+        const int flags = (st->tex_clamp_u ? BPR_UP_CLAMP_U : 0) | (st->tex_clamp_v ? BPR_UP_CLAMP_V : 0);
+        uint32_t *big = malloc(need), *d = big;
+        const uint32_t *from = px;
+        for (int l = 0; big && l <= levels; l++) {
+            const psp_draw_state lv = level_state(st, l);
+            uint32_t *u = bpr_upscale(from, lv.tex_w, lv.tex_h, up, flags);
+            if (!u) { free(big); big = NULL; break; }
+            const size_t texels = (size_t)lv.tex_w * (size_t)lv.tex_h;
+            memcpy(d, u, texels * (size_t)(up * up) * 4);
+            free(u);
+            from += texels;
+            d += texels * (size_t)(up * up);
+        }
+        free(px);
+        if (!big) return NULL;          /* no memory: tried again next draw (e->hash not set) */
+        const Uint64 dt = SDL_GetTicksNS() - t0;
+        g_up_spent += dt;
+        g_up_ns = g_up_ns * 0.75 + 0.25 * (double)dt / (double)(need / 4);
+        px = big;
+        size = need;
+        e->up = up;
+        e->w = st->tex_w * up;
+        e->h = st->tex_h * up;
+        e->sx = e->sy = (float)up;
+    }
     e->hash = h;                        /* only now: a failed decode is tried again */
     e->checked = g_frame;
     e->at = g_seq;
+    e->decoded = g_frame;
     queue_upload(px, size, e->own);
     return e;
 }
@@ -2508,8 +2609,9 @@ static void gpu_draw(int prim, const psp_vertex *v, int count, const psp_draw_st
     d.u.u3[3] = (float)SDL_GetAtomicInt(&g_aniso);
     for (int l = 1; te && l < te->nlev; l++) {  /* past level 0 (u1's): the game's their own sizes, a pack's halving */
         const int game = te->buf == te->own;
-        d.u.lsz[l - 1] = (uint32_t)(game ? st->tex_mip_w[l] : lsize(te->w, l)) |
-                         (uint32_t)(game ? st->tex_mip_h[l] : lsize(te->h, l)) << 16;
+        const int up = te->up > 1 ? te->up : 1;     /* bpr_backend_upscale's: every level n times larger */
+        d.u.lsz[l - 1] = (uint32_t)(game ? st->tex_mip_w[l] * up : lsize(te->w, l)) |
+                         (uint32_t)(game ? st->tex_mip_h[l] * up : lsize(te->h, l)) << 16;
     }
     if (st->tex_enable) {                   /* slope mode, for the shader's slope_sel */
         memcpy(&d.u.u6[0], &st->tex_lod_slope, 4);
@@ -3458,6 +3560,8 @@ static int bpr_init(int width, int height) {
     g_sw = g_check || (sw && sw[0] == '1');
     const char *wd = SDL_getenv("BPR_WIDE");  /* widescreen for a host with no setting of its own */
     if (wd && !SDL_GetAtomicInt(&g_wide_max)) bpr_backend_widescreen((float)SDL_atof(wd));
+    const char *upe = SDL_getenv("BPR_UPSCALE");  /* likewise texture upscaling */
+    if (upe && !SDL_GetAtomicInt(&g_up_want)) bpr_backend_upscale(SDL_atoi(upe));
     wide_frame();
     SDL_Log("bpr: GPU backend on %s (%s), %dx, MSAA %dx%s%s%s", SDL_GetGPUDeviceDriver(g_dev),
             SDL_GetStringProperty(SDL_GetGPUDeviceProperties(g_dev), SDL_PROP_GPU_DEVICE_NAME_STRING, "?"), g_scale, g_msaa,

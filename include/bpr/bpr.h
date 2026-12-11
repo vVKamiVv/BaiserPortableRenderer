@@ -71,6 +71,24 @@ void bpr_backend_anisotropy(int samples);
  * BPR_SOFTWARE). */
 void bpr_backend_widescreen(float max_aspect);
 
+/* Texture upscaling without a pack, from any thread at any time: the game's
+ * textures, every mip level, drawn `factor` times larger each way (2 to 4; 0
+ * or 1 off, the default), through an edge-directed filter in the manner of
+ * xBR as each is decoded: diagonal edges smoothed, gradients, straight edges
+ * and text kept as they were. It runs on the game's thread, within about 3 ms
+ * of a frame, except that one larger texture a frame may take up to about
+ * 100 ms: a texture that doesn't fit is drawn at the game's size first and
+ * filtered once it has held still for 30 frames (while new small textures
+ * keep filling a frame's share, it waits), as is one rewritten within 60
+ * frames of its last decode. Left unfiltered: a pack's images (which win),
+ * videos, pictures the GPU drew, one past 16 MiB upscaled, and every texture
+ * once the decoded textures hold 1 GiB. The filter makes in-between colours,
+ * so a colour test keyed on an exact colour can leave a fringe, and a tight
+ * atlas can take a little of the next tile at its edges. A change decodes
+ * every texture again. Before init, 0 leaves the BPR_UPSCALE environment
+ * variable to set it. Off while the software draws (BPR_CHECK, BPR_SOFTWARE). */
+void bpr_backend_upscale(int factor);
+
 /* Before init: a texture pack in PPSSPP's format to draw with (a folder
  * with textures.ini, or textures.zip, and PNG, DDS, KTX2 or ZIM images; NULL
  * for none), and a folder to save each new texture into under the name a

@@ -47,6 +47,7 @@ difference, times 32, stays black for the whole turn.
 | Frames in between | Done, opt-in (`bpr_backend_smooth`): a frame drawn again matches the game's exactly; one moved on by a camera hook differs from the game's next by a mean of 0.1 to 0.8 |
 | Widescreen | Done, opt-in (`bpr_backend_widescreen`, `BPR_WIDE`): 3D squeezed through its transform so more of the scene fits, the window stretching it to its own aspect (21:9, 32:9); 2D kept at the PSP's aspect. Off under `BPR_CHECK` |
 | Post-processing | Done, opt-in, in the window only (`bpr_window_post`, `BPR_POST`, F3): FXAA (without MSAA), contrast-adaptive sharpening, a CRT or an LCD look. VRAM and the backend's picture are untouched |
+| Texture upscaling | Done, opt-in (`bpr_backend_upscale`, `BPR_UPSCALE`): the game's textures 2 to 4 times larger without a pack, through an edge-directed filter in the manner of xBR written for this library; a pack's images win. Off under `BPR_CHECK` |
 | Geometry-aware reverb | Complete for now, opt-in (`bpr_backend_room`, `bpr_reverb`): a reverb set by the room the camera sees, fed by psprecomp with the reverb sends a game gives its SAS voices (`psp_sas_set_effect`); tried in local Monster Hunter Freedom Unite and God of War: Chains of Olympus builds, not yet shipped in a game |
 | Texture packs | PPSSPP's format, unchanged: PNG, DDS, KTX2 and ZIM images, hash ranges, mip levels, per-game files |
 | The rest of the GE | Stencil, colour test, logic ops, write masks, mip levels, texture projection and environment mapping drawn on the GPU; the few cases it can't draw go through the software, one primitive at a time |
@@ -98,12 +99,13 @@ A host calls `bpr_backend.init(480, 272)` and, if it succeeds, `psp_render_use(&
 window runs on the main thread (`bpr_window_open`, `bpr_window_run`) with the game on a thread of
 its own, and host code that reads or writes VRAM itself reports it with `psp_render_vram_access`.
 The options (resolution, MSAA, texture packs, frames in between) are set before `init`
-(anisotropic filtering, widescreen, the window's post-processing and the reverb at any time), and
+(anisotropic filtering, widescreen, texture upscaling, the window's post-processing and the reverb
+at any time), and
 `BPR_CHECK=1` compares every frame with the software rasterizer's.
 
 **[docs/usage.md](docs/usage.md)** covers it all in detail: linking with CMake, starting the
 renderer, the window and the game's thread, VRAM the host touches, every option, widescreen and its
-limits, post-processing, the camera hook, the geometry-aware reverb, bringing up a new game with the check, reading `bpr_backend_report`'s line, and the environment
+limits, post-processing, texture upscaling, the camera hook, the geometry-aware reverb, bringing up a new game with the check, reading `bpr_backend_report`'s line, and the environment
 variables.
 
 ## How it works
@@ -361,6 +363,26 @@ The rules were learned from PPSSPP's texture replacer and written fresh (`src/te
 PPSSPP's and xxHash's reference code on test inputs, and with Persona every texture PPSSPP dumped
 gets the same name.
 
+### Texture upscaling
+
+`bpr_backend_upscale(factor)` (from any thread at any time; 2 to 4, 0 or 1 off, the default), or
+`BPR_UPSCALE=<factor>` for a host with no setting of its own, draws the game's textures, every mip
+level, `factor` times larger each way without a texture pack (`src/upscale.c`). The filter is
+edge-directed in the manner of xBR and written for this library (xBRZ's own code is GPL and is not
+used): diagonal edges are smoothed and gradients blend smoothly, while straight edges and text stay
+as sharp as the game drew them. Where alpha varies, transparent texels add no colour; a texture of
+one alpha throughout keeps its RGB as it is. A change of factor decodes every texture again. It is
+off whenever the software draws (`BPR_CHECK`, `BPR_SOFTWARE`).
+
+Textures are filtered on the game's thread as they are decoded, within about 3 ms a frame. One
+that doesn't fit, or one rewritten within 60 frames of its last decode, is drawn at the game's size
+and filtered once it has held still for 30 frames (that frame, one larger texture can take tens of
+ms). A texture pack's images (a pack wins), videos, textures built on the GPU from pictures it drew,
+a texture past 16 MiB upscaled and any texture that would take the texture cache past 1 GiB stay at
+the game's size.
+Kingdom Hearts Birth by Sleep at 3x ran at the same frame rate as without (4,240 against 4,225 game
+frames in 110 s). [docs/usage.md](docs/usage.md#texture-upscaling) lists the limits.
+
 ### Videos
 
 A host that decodes videos itself reports each frame with psprecomp's `psp_render_video(addr,
@@ -537,7 +559,7 @@ The feature is complete for now, opt-in and not yet shipped in a game. What it l
 | 9. The last GE cases drawn through the software, one primitive at a time, drawn on the GPU | Done: projected vertices with q at or below 0 and primitives past a target's stride are drawn on the GPU; left to the software are mip levels past 1024 texels and, past the stride, primitives as wide as it, behind the eye or with depth of another stride, which none of the game runs logged reaches |
 | 10. Widescreen, opt-in: a wider projection and viewport for 3D, with 2D kept at the PSP's aspect; the HUD needs a per-game setting | Done, opt-in (`bpr_backend_widescreen`, `BPR_WIDE`): 3D squeezed through its transform into a buffer the game shows, the window stretching it to its aspect; 2D kept at the PSP's aspect in the middle. Tried in Monster Hunter Freedom Unite at 2.37 and Kingdom Hearts Birth by Sleep at 21:9. The per-game HUD setting is not done (see [its limits](#widescreen)) |
 | 11. Post-processing, opt-in: sharpening, FXAA or SMAA where MSAA is off, CRT and LCD filters | Done, opt-in, in the window only (`bpr_window_post`, `BPR_POST`, F3): FXAA while MSAA is off, contrast-adaptive sharpening, a CRT and an LCD look; VRAM and the backend's picture untouched. SMAA is not done (see [its limits](#post-processing)) |
-| 12. Upscaled textures without a pack: an xBRZ-style filter applied as textures are loaded | Planned |
+| 12. Upscaled textures without a pack: an xBRZ-style filter applied as textures are loaded | Done, opt-in (`bpr_backend_upscale`, `BPR_UPSCALE`): 2 to 4 times, every mip level, through an edge-directed filter in the manner of xBR written for this library (xBRZ's code is GPL and was not used), on the game's thread within about 3 ms a frame. Kingdom Hearts Birth by Sleep at 3x ran at the same frame rate as without (see [its limits](#texture-upscaling)) |
 | 13. VRAM's swizzled depth view (0x04200000 and 0x04600000), once a game is found that reads it | Planned |
 | 14. Android and iOS, through SDL3's GPU layer (Vulkan and Metal) | Planned |
 
@@ -578,12 +600,13 @@ the same flag.
 ```
 cmake -S BaiserPortableRenderer -B build-demo -DBPR_BUILD_DEMO=ON
 cmake --build build-demo --config Release --target bpr_demo
-bpr_demo <folder> [--frames N] [--scale N] [--msaa N] [--aniso N] [--wide A] [--post LIST] [--shot WxH] [--full] [--paths] [--pack DIR] [--dump DIR] [--audio WAV] [--pipes FILE]
+bpr_demo <folder> [--frames N] [--scale N] [--msaa N] [--aniso N] [--wide A] [--upscale N] [--post LIST] [--shot WxH] [--full] [--paths] [--pack DIR] [--dump DIR] [--audio WAV] [--pipes FILE]
 ```
 
 The folder must exist. Each frame is saved as `gNNNN.ppm`; with `BPR_CHECK=1`, the software
 rasterizer's is saved beside it as `sNNNN.ppm`. `--wide A` turns on widescreen at aspect A
-(such as 2.37) and saves each frame stretched to it (645 x 272 at 2.37). `--post LIST`
+(such as 2.37) and saves each frame stretched to it (645 x 272 at 2.37). `--upscale N` draws the
+textures N times larger through the upscaling filter (`bpr_backend_upscale`). `--post LIST`
 (as `BPR_POST`: `fxaa`, `sharpen[=0..1]`, `crt`, `lcd`) turns on the window's passes, and each
 frame is also saved as `wNNNN.ppm`, as a window of `--shot WxH` (1920 x 1080 by default) would
 show it (`bpr_window_screenshot`); `--shot` alone saves it too. `--paths` also draws, each frame, a sprite through a
@@ -609,6 +632,7 @@ their size (its header gives the steps).
 | `texpack` (`test_texpack`) | Texture-pack hashes, keys, `textures.ini` and `textures.zip` lookups, levels, `[games]`, several packs at once, DDS and ZIM images |
 | `frames` (`test_frames`) | Matrix blending, drawing a primitive again through other matrices, pairing primitives across frames |
 | `acoustics` (`test_acoustics`) | The geometry-aware reverb: the rays through a closed room, one without a roof, open ground (also seen by a camera pitched down 50 degrees), a street and far walls; the kept triangles (drawn again, in and out of view, drawn once, NaN, a new place, past the cap), a camera the game puts in the world matrix that moves and turns, and 60,000 triangles' cost; the view's estimate: distances against a plane's exact ones, a closed box, open ground, both windings, off-screen, overflowing, NaN and degenerate triangles, the worst case's cost; the reverb's tail, nothing with no decay or all open, bad rates and room values |
+| `upscale` (`test_upscale`) | The upscaling filter: flat textures unchanged at every factor, a straight edge left sharp, a diagonal staircase smoothed, no colour from transparent texels, a gentle ramp smooth and rising, an alpha-0 texture's RGB kept, an odd factor on an odd, non-square size, bad sizes refused |
 | `platform` (`test_platform`) | With SDL3: letterbox maths (a 21:9 picture too) and stick mapping (it opens no window) |
 
 The generated shaders (`ge_dxil.h`, `ge_spirv.h` and the MSL source `ge_msl.h`, and the window's
