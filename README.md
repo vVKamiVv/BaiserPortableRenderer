@@ -45,6 +45,7 @@ difference, times 32, stays black for the whole turn.
 | Higher resolution, MSAA, full colour | Done: up to 8x, 2 to 8 samples, no dithering or 16-bit rounding (`bpr_backend_options`) |
 | Anisotropic filtering | Done: up to 16 samples (`bpr_backend_anisotropy`) |
 | Frames in between | Done, opt-in (`bpr_backend_smooth`): a frame drawn again matches the game's exactly; one moved on by a camera hook differs from the game's next by a mean of 0.1 to 0.8 |
+| Widescreen | Done, opt-in (`bpr_backend_widescreen`, `BPR_WIDE`): 3D squeezed through its transform so more of the scene fits, the window stretching it to its own aspect (21:9, 32:9); 2D kept at the PSP's aspect. Off under `BPR_CHECK` |
 | Geometry-aware reverb | Complete for now, opt-in (`bpr_backend_room`, `bpr_reverb`): a reverb set by the room the camera sees, fed by psprecomp with the reverb sends a game gives its SAS voices (`psp_sas_set_effect`); tried in local Monster Hunter Freedom Unite and God of War: Chains of Olympus builds, not yet shipped in a game |
 | Texture packs | PPSSPP's format, unchanged: PNG, DDS, KTX2 and ZIM images, hash ranges, mip levels, per-game files |
 | The rest of the GE | Stencil, colour test, logic ops, write masks, mip levels, texture projection and environment mapping drawn on the GPU; the few cases it can't draw go through the software, one primitive at a time |
@@ -96,12 +97,12 @@ A host calls `bpr_backend.init(480, 272)` and, if it succeeds, `psp_render_use(&
 window runs on the main thread (`bpr_window_open`, `bpr_window_run`) with the game on a thread of
 its own, and host code that reads or writes VRAM itself reports it with `psp_render_vram_access`.
 The options (resolution, MSAA, texture packs, frames in between) are set before `init`
-(anisotropic filtering and the reverb at any time), and
+(anisotropic filtering, widescreen and the reverb at any time), and
 `BPR_CHECK=1` compares every frame with the software rasterizer's.
 
 **[docs/usage.md](docs/usage.md)** covers it all in detail: linking with CMake, starting the
-renderer, the window and the game's thread, VRAM the host touches, every option, the camera hook,
-the geometry-aware reverb, bringing up a new game with the check, reading `bpr_backend_report`'s line, and the environment
+renderer, the window and the game's thread, VRAM the host touches, every option, widescreen and its
+limits, the camera hook, the geometry-aware reverb, bringing up a new game with the check, reading `bpr_backend_report`'s line, and the environment
 variables.
 
 ## How it works
@@ -307,6 +308,28 @@ walls toward the horizon stay sharp instead of blurring. Nearest filtering and v
 left as they are. 1, the default, draws what the PSP draws; above 1, `BPR_CHECK` logs the
 difference from the software.
 
+### Widescreen
+
+The PSP's 480 x 272 is already about 16:9, so widescreen is for wider displays.
+`bpr_backend_widescreen(max_aspect)` (from any thread at any time; at most 8, 0 off, the
+default), or `BPR_WIDE=<aspect>` for a host with no setting of its own, draws at the window's
+aspect when that is at least 3% wider than the PSP's, up to the maximum; headless, at the maximum.
+VRAM, targets and textures stay as they are: in a full-width buffer the game shows, 3D in
+perspective is squeezed toward the screen's middle through its transform, so what lay past the
+PSP's edges comes into the 480 columns, and the window stretches the picture back out. 2D drawn
+over it (a HUD) is squeezed about the middle too, so it keeps the PSP's aspect, in the middle; a
+fade or overlay across the whole width is left as it is. A colour clear or an opaque picture over
+the whole screen, or a movie frame the CPU writes, starts the buffer over at the PSP's aspect
+until 3D comes again. `bpr_backend_screenshot` stretches the picture as the window does. It
+is off whenever the software draws (`BPR_CHECK`, `BPR_SOFTWARE`).
+
+Tried headless in Monster Hunter Freedom Unite at 2.37 (more of the house on both sides, the
+dialogue box keeps its shape) and in Kingdom Hearts Birth by Sleep in a window at 21:9. The game
+still culls what lies outside its own view, so objects at the sides can be missing or pop in; a
+game that draws its scene off screen and copies it gets none; HUD elements anchored to the PSP's
+edges end up toward the middle (there is no per-game HUD setting). [docs/usage.md](docs/usage.md#widescreen)
+lists the rest.
+
 ### Texture packs
 
 `bpr_backend_textures(pack, dump)` loads a texture replacement pack in PPSSPP's format: a folder
@@ -353,7 +376,8 @@ starts the game's thread, then `bpr_window_run(quit)` runs the window there unti
 `quit` returns nonzero. `bpr_window_closed` can be asked from any thread.
 
 The window reads the game's front buffer (`psp_display_read`) and presents it through SDL's GPU
-API (Direct3D 12, Vulkan or Metal), scaled with the PSP's aspect. It presents a picture only when
+API (Direct3D 12, Vulkan or Metal), scaled with the picture's aspect (the PSP's, or wider with
+widescreen). It presents a picture only when
 the game shows a new one (`psp_display_vblanks` changed; every refresh with frames in between,
 below), with vsync, so a variable-refresh display follows the game's frame rate; window changes and
 a stalled game still redraw every 100 ms. With `BPR_PACING=1`, closing the window prints the time
@@ -489,7 +513,7 @@ The feature is complete for now, opt-in and not yet shipped in a game. What it l
 | 7. Geometry-aware reverb: rays from the camera against each frame's geometry give the room's size, openness and decay, for a reverb on the sound a game sends to it; opt-in, a module beside the renderer. Positional sound needs a game's own hooks and is not part of it | Complete for now, opt-in (`bpr_backend_room`, `bpr_reverb`, with psprecomp's `psp_sas_set_effect`); tried in local Monster Hunter Freedom Unite and God of War: Chains of Olympus builds, not yet shipped in a game (see [its limits](#geometry-aware-reverb)) |
 | 8. The reverb's room estimate on a worker thread, off the drawing thread | Done: in Monster Hunter Freedom Unite's house, 0.23 to 0.28 ms on the drawing path per estimate, from 5.7 to 5.9 ms |
 | 9. The last GE cases drawn through the software, one primitive at a time, drawn on the GPU | Done: projected vertices with q at or below 0 and primitives past a target's stride are drawn on the GPU; left to the software are mip levels past 1024 texels and, past the stride, primitives as wide as it, behind the eye or with depth of another stride, which none of the game runs logged reaches |
-| 10. Widescreen, opt-in: a wider projection and viewport for 3D, with 2D kept at the PSP's aspect; the HUD needs a per-game setting | Planned |
+| 10. Widescreen, opt-in: a wider projection and viewport for 3D, with 2D kept at the PSP's aspect; the HUD needs a per-game setting | Done, opt-in (`bpr_backend_widescreen`, `BPR_WIDE`): 3D squeezed through its transform into a buffer the game shows, the window stretching it to its aspect; 2D kept at the PSP's aspect in the middle. Tried in Monster Hunter Freedom Unite at 2.37 and Kingdom Hearts Birth by Sleep at 21:9. The per-game HUD setting is not done (see [its limits](#widescreen)) |
 | 11. Post-processing, opt-in: sharpening, FXAA or SMAA where MSAA is off, CRT and LCD filters | Planned |
 | 12. Upscaled textures without a pack: an xBRZ-style filter applied as textures are loaded | Planned |
 | 13. VRAM's swizzled depth view (0x04200000 and 0x04600000), once a game is found that reads it | Planned |
@@ -532,11 +556,12 @@ the same flag.
 ```
 cmake -S BaiserPortableRenderer -B build-demo -DBPR_BUILD_DEMO=ON
 cmake --build build-demo --config Release --target bpr_demo
-bpr_demo <folder> [--frames N] [--scale N] [--msaa N] [--aniso N] [--full] [--paths] [--pack DIR] [--dump DIR] [--audio WAV] [--pipes FILE]
+bpr_demo <folder> [--frames N] [--scale N] [--msaa N] [--aniso N] [--wide A] [--full] [--paths] [--pack DIR] [--dump DIR] [--audio WAV] [--pipes FILE]
 ```
 
 The folder must exist. Each frame is saved as `gNNNN.ppm`; with `BPR_CHECK=1`, the software
-rasterizer's is saved beside it as `sNNNN.ppm`. `--paths` also draws, each frame, a sprite through a
+rasterizer's is saved beside it as `sNNNN.ppm`. `--wide A` turns on widescreen at aspect A
+(such as 2.37) and saves each frame stretched to it (645 x 272 at 2.37). `--paths` also draws, each frame, a sprite through a
 1024-wide view of the picture, which has no GPU target, so the software alone draws it, and the
 paths a GPU picture takes back: a picture drawn off screen used as a texture, one texture over
 the frame's last rows, the depth buffer and that picture (built by the compute shaders), an
@@ -559,7 +584,7 @@ their size (its header gives the steps).
 | `texpack` (`test_texpack`) | Texture-pack hashes, keys, `textures.ini` and `textures.zip` lookups, levels, `[games]`, several packs at once, DDS and ZIM images |
 | `frames` (`test_frames`) | Matrix blending, drawing a primitive again through other matrices, pairing primitives across frames |
 | `acoustics` (`test_acoustics`) | The geometry-aware reverb: the rays through a closed room, one without a roof, open ground (also seen by a camera pitched down 50 degrees), a street and far walls; the kept triangles (drawn again, in and out of view, drawn once, NaN, a new place, past the cap), a camera the game puts in the world matrix that moves and turns, and 60,000 triangles' cost; the view's estimate: distances against a plane's exact ones, a closed box, open ground, both windings, off-screen, overflowing, NaN and degenerate triangles, the worst case's cost; the reverb's tail, nothing with no decay or all open, bad rates and room values |
-| `platform` (`test_platform`) | With SDL3: letterbox maths and stick mapping (it opens no window) |
+| `platform` (`test_platform`) | With SDL3: letterbox maths (a 21:9 picture too) and stick mapping (it opens no window) |
 
 The generated shaders (`ge_dxil.h`, `ge_spirv.h` and the MSL source `ge_msl.h`) are checked in
 under `src/shaders/`. After changing `shaders/ge.hlsl` or `shaders/texels.hlsl`, regenerate them
@@ -578,7 +603,8 @@ runs fail unless the report shows the GPU-side `--paths` draws ran on the GPU (n
 to the software, runs that read their target, textures and depth taken from the GPU, depth
 copied back each frame); the first also fails on a picture or depth copied back unlike the
 software's. A third run, `--audio` for 120 frames, fails unless the hall has a reverb tail more
-than three times the open field's and the WAV was written. The Metal device there is a virtual
+than three times the open field's and the WAV was written. A `--wide 2.37` run fails unless its
+frames are saved at 645 x 272. The Metal device there is a virtual
 one (Apple's paravirtual GPU); no physical Mac has been tested. On Linux, SDL3 needs the X11,
 Wayland and audio dev packages listed there.
 

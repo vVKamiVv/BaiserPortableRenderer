@@ -25,4 +25,11 @@ SDL_GPUTexture *bpr_backend_frame(int *scale);
 /* Whether bpr_backend_smooth is on: the window then presents every refresh. */
 int bpr_backend_smoothing(void);
 
+/* The window's aspect (width / height), each present: widescreen draws at it. */
+void bpr_backend_window_aspect(float aspect);
+
+/* The shown picture's aspect as the window shows it: the PSP's, or wider
+ * when widescreen drew it squeezed. */
+float bpr_backend_aspect(void);
+
 #endif

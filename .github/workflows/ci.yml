@@ -67,6 +67,10 @@ jobs:
           test "$(zback metal/checked.log)" -ge 180
           test "$(zback metal/scaled.log)" -ge 60
           test "$(ls metal/scaled/g*.ppm | wc -l)" -eq 30
+          # Widescreen at 2.37: the 3D squeezed, the screenshot stretched back out to 645 x 272.
+          mkdir -p metal/wide
+          "$DEMO" metal/wide --frames 3 --wide 2.37 2>&1 | tee metal/wide.log
+          test "$(head -c 13 metal/wide/g0002.ppm | tr '\n' ' ')" = "P6 645 272 25"
           # The geometry-aware reverb: the demo's open field, then a hall round it; the hall's
           # reverb tail has to be well above the open field's.
           mkdir -p metal/audio

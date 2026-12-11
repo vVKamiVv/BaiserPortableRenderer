@@ -67,6 +67,8 @@ typedef struct {
     SDL_GPUBuffer *snap;
     int dirty;
     int fresh;                      /* cleared to black by the next pass (a redrawn frame's) */
+    uint32_t shown;                 /* g_frame + 1 when last presented: widescreen draws only into those */
+    float wide;                     /* the aspect its picture was drawn at (wide()), 0 the PSP's */
     /* Without software drawing (g_sw): stale, the GPU drew here since VRAM last had its
      * picture, inside dx0..dy1 (what a copy-back writes); wx0..wy1, what the CPU wrote
      * since the last snapshot, which then copies only that (VRAM elsewhere is stale). */
@@ -203,6 +205,23 @@ static int g_one;                       /* the software draws this primitive (so
 static int g_blend_rounds = 1;          /* the GPU's blend unit rounds a product as mul8 (blend_rounds) */
 static uint64_t g_taken;           /* take_over's syncs: another target drawn over a target's bytes */
 static uint64_t g_untextured, g_soft, g_syncs, g_cmiss, g_dreads, g_zsyncs, g_zmiss, g_from_gpu, g_relaid;
+
+/* Widescreen (bpr_backend_widescreen): aspects x 1000. The widest asked for, the window's
+ * (the platform layer's, each present), the shown picture's (0: the PSP's). */
+#define PSP_ASPECT (480.0f / 272.0f)
+static SDL_AtomicInt g_wide_max, g_wide_win, g_pic_wide;
+static float g_wide_k = 1.0f;           /* this frame's: 3D's x squeezed by it about the viewport's middle */
+static float g_wide_a;                  /* the aspect it draws at */
+static void wide_frame(void);
+
+void bpr_backend_widescreen(float max_aspect) {
+    SDL_SetAtomicInt(&g_wide_max, max_aspect > PSP_ASPECT ? (int)(SDL_min(max_aspect, 8.0f) * 1000.0f + 0.5f) : 0);
+}
+void bpr_backend_window_aspect(float aspect) { SDL_SetAtomicInt(&g_wide_win, (int)(aspect * 1000.0f + 0.5f)); }
+float bpr_backend_aspect(void) {
+    const int a = SDL_GetAtomicInt(&g_pic_wide);
+    return a ? (float)a / 1000.0f : PSP_ASPECT;
+}
 
 SDL_GPUTexture *bpr_backend_picture(int *scale) {
     SDL_GPUTexture *t = (SDL_GPUTexture *)SDL_GetAtomicPointer(&g_picture);
@@ -896,6 +915,8 @@ static void push(batch *b, void (*full)(void), const draw_rec *proto, uint32_t r
 static void zfit(zbuf *zb, const target *t);
 static void snap_draw(target *t, int z, int x0, int y0, int x1, int y1);
 static void snapshot(target *t, int z) {
+    if (t->wx1 <= t->wx0 || (t->wx0 <= 0 && t->wx1 >= 480 && t->wy0 <= 0 && t->wy1 >= SH))
+        t->wide = 0;                    /* VRAM over all of it (a movie frame): the PSP's aspect (wide()) */
     vm_flush(t->addr, t->stride * (uint32_t)t->h * (t->fmt == 3 ? 4u : 2u));   /* VRAM as copy-backs left it */
     if (z < 0) return;
     t->gen++;
@@ -2940,10 +2961,31 @@ uint32_t *bpr_backend_screenshot(int *w, int *h) {
     SDL_GPUTexture *tex = g_dev ? bpr_backend_picture(&sc) : NULL;
     uint32_t *px = tex ? download(tex, SH) : NULL;     /* TW * sc wide: the visible 480 * sc of each row kept */
     if (!px) return NULL;
-    const int pw = TW * sc, ow = 480 * sc, oh = SH * sc;
+    const int pw = TW * sc, oh = SH * sc;
+    int ow = 480 * sc;
     for (int y = 0; y < oh; y++) {
         SDL_memmove(px + (size_t)y * ow, px + (size_t)y * pw, (size_t)ow * 4);
         for (int x = 0; x < ow; x++) px[(size_t)y * ow + x] |= 0xFF000000u;    /* alpha is the stencil's */
+    }
+    const float a = bpr_backend_aspect();
+    if (a > PSP_ASPECT + 0.001f) {      /* widescreen: stretched out as the window shows it, linearly */
+        const int ww = (int)SDL_lroundf((float)oh * a);
+        uint32_t *wp = malloc((size_t)ww * oh * 4);
+        if (!wp) { free(px); return NULL; }
+        for (int y = 0; y < oh; y++)
+            for (int x = 0; x < ww; x++) {
+                const float sx = SDL_max(((float)x + 0.5f) * (float)ow / (float)ww - 0.5f, 0.0f);
+                const int x0 = SDL_min((int)sx, ow - 1), x1 = SDL_min(x0 + 1, ow - 1);
+                const float f = sx - (float)x0;
+                const uint32_t c0 = px[(size_t)y * ow + x0], c1 = px[(size_t)y * ow + x1];
+                uint32_t c = 0xFF000000u;
+                for (int k = 0; k < 24; k += 8)
+                    c |= (uint32_t)SDL_lroundf((float)((c0 >> k) & 0xFF) * (1 - f) + (float)((c1 >> k) & 0xFF) * f) << k;
+                wp[(size_t)y * ww + x] = c;
+            }
+        free(px);
+        px = wp;
+        ow = ww;
     }
     *w = ow;
     *h = oh;
@@ -3410,6 +3452,9 @@ static int bpr_init(int width, int height) {
     g_check = chk && chk[0] && SDL_strcmp(chk, "0") != 0;   /* BPR_CHECK=0 is off */
     const char *sw = SDL_getenv("BPR_SOFTWARE");
     g_sw = g_check || (sw && sw[0] == '1');
+    const char *wd = SDL_getenv("BPR_WIDE");  /* widescreen for a host with no setting of its own */
+    if (wd && !SDL_GetAtomicInt(&g_wide_max)) bpr_backend_widescreen((float)SDL_atof(wd));
+    wide_frame();
     SDL_Log("bpr: GPU backend on %s (%s), %dx, MSAA %dx%s%s%s", SDL_GetGPUDeviceDriver(g_dev),
             SDL_GetStringProperty(SDL_GetGPUDeviceProperties(g_dev), SDL_PROP_GPU_DEVICE_NAME_STRING, "?"), g_scale, g_msaa,
             g_full ? ", full colour" : "", g_smooth ? ", frames in between" : "",
@@ -3531,8 +3576,90 @@ static void sw_writes(uint32_t addr, uint32_t stride, uint32_t b, int y0, int y1
     if (lo < hi) bpr_vram_access(lo, hi - lo, 1);
 }
 
+/* The next frame's squeeze (bpr_backend_widescreen): the window's aspect within the PSP's and
+ * the widest asked for (headless, that widest). Off while the software draws: VRAM is its. */
+static void wide_frame(void) {
+    const int mx = SDL_GetAtomicInt(&g_wide_max), win = SDL_GetAtomicInt(&g_wide_win);
+    const float a = mx && !g_sw ? (float)(win > 0 ? SDL_min(win, mx) : mx) / 1000.0f : 0.0f;
+    g_wide_a = a > PSP_ASPECT * 1.03f ? a : PSP_ASPECT;    /* a 16:9 window gains too little to resample */
+    g_wide_k = PSP_ASPECT / g_wide_a;
+}
+
+/* Widescreen: a primitive drawn into a full-width buffer the game shows (presented in the last
+ * eight presents: not a texture drawn off screen), with the whole width's scissor, is squeezed
+ * toward the screen's middle, so the window's stretch shows more of the scene around it. 3D in
+ * perspective through its transform (x scale times g_wide_k, the viewport's middle moved
+ * likewise, so what lay past the PSP's edges comes in), which marks the buffer wide; 2D, and 3D
+ * in an orthographic projection, while the buffer is wide, about x = 240, so a HUD keeps the
+ * PSP's aspect. Left as it is: clears, primitives across the whole width (a fade, an overlay),
+ * 2D textured from a buffer drawn on the GPU (a copy of the frame) and anything before the
+ * buffer is wide, which the stretch widens with the picture. A colour clear or an opaque 2D
+ * picture over the whole screen, or the CPU writing it (a movie), starts the buffer over at the
+ * PSP's aspect, which it is shown at until 3D in perspective comes. */
+static int wide_across(const psp_vertex *v, int count, int rows) {
+    int lo = SDL_MAX_SINT32, hi = SDL_MIN_SINT32, top = SDL_MAX_SINT32, bot = SDL_MIN_SINT32;
+    for (int i = 0; i < count; i++) {
+        if (v[i].behind) return 0;
+        lo = SDL_min(lo, v[i].x);
+        hi = SDL_max(hi, v[i].x);
+        top = SDL_min(top, v[i].y);
+        bot = SDL_max(bot, v[i].y);
+    }
+    return lo <= 16 && hi >= 479 * 16 && (!rows || (top <= 16 && bot >= 271 * 16));
+}
+
+static psp_vertex *g_widev;
+static int g_cwidev;
+static const psp_vertex *wide(const psp_vertex *v, int count, const psp_draw_state **pst, psp_draw_state *ws,
+                              psp_xform *wx) {
+    const psp_draw_state *st = *pst;
+    if (g_wide_k >= 1.0f || g_cur < 0 || st->sc_x0 > 0 || st->sc_x1 < 479 || g_t[g_cur].stride < 480 ||
+        !g_t[g_cur].shown || g_frame + 1 - g_t[g_cur].shown > 8)
+        return v;
+    target *t = &g_t[g_cur];
+    if (st->clear) {
+        if (st->clear_color && wide_across(v, count, 1)) t->wide = 0;
+        return v;
+    }
+    const float *P = st->xf ? st->xf->proj : NULL;
+    const int flat = !P || (P[3] == 0 && P[7] == 0 && P[11] == 0 && P[15] == 1);    /* 2D, or orthographic */
+    if (flat) {
+        int copy = 0;                   /* textured from a buffer drawn on the GPU */
+        for (int i = 0; st->tex_enable && !copy && i < g_nt; i++) {
+            const uint32_t a = vram_addr(st->tex_addr), ta = vram_addr(g_t[i].addr);
+            copy = g_t[i].stride && a >= ta && a < ta + g_t[i].stride * (uint32_t)g_t[i].h * (g_t[i].fmt == 3 ? 4u : 2u);
+        }
+        const int every = !st->blend && !st->atest && !(st->ctest && st->ctest_func != 1) && !st->stest &&
+                          !(st->ztest && st->zfunc != 1) && !(st->write_mask & 0xFFFFFFu) &&
+                          !(st->logic && st->logic_op != 3);    /* writes every pixel, reading none */
+        if (!P && !copy && every && wide_across(v, count, 1)) t->wide = 0;    /* a new picture */
+        if (!t->wide || copy || wide_across(v, count, 0)) return v;
+    }
+    psp_vertex *o = grow(g_widev, &g_cwidev, count, sizeof *o);
+    if (!o) return v;
+    g_widev = o;
+    if (st->xf) {
+        *wx = *st->xf;
+        wx->xscale *= g_wide_k;
+        wx->xpos = wx->offx + 240.0f + (wx->xpos - wx->offx - 240.0f) * g_wide_k;
+        *ws = *st;
+        ws->xf = wx;
+        *pst = ws;
+        if (!flat) t->wide = g_wide_a;
+    }
+    for (int i = 0; i < count; i++) {
+        o[i] = v[i];
+        if (!st->xf) o[i].x = 240 * 16 + (int)SDL_lroundf((float)(v[i].x - 240 * 16) * g_wide_k);
+        else if (!o[i].behind) psp_project(wx, o[i].clip, &o[i]);
+    }
+    return o;
+}
+
 static void bpr_draw(int prim, const psp_vertex *v, int count, const psp_draw_state *st) {
     room_keep(prim, v, count, st, g_sw_addr);
+    psp_draw_state ws;
+    psp_xform wx;
+    v = wide(v, count, &st, &ws, &wx);
     gpu_draw(prim, v, count, st);       /* first: it may snapshot VRAM as it was before this primitive */
     if (g_sw || g_cur < 0 || g_one) {   /* < 0: no GPU target, VRAM is shown */
         if (g_cur < 0 || g_one) {
@@ -3575,12 +3702,16 @@ static void bpr_present(uint32_t addr, uint32_t stride, int fmt) {
     flush();
     if (t) resolve(t);                  /* the window, check and kept frames read the picture */
     if (t && g_check) check(t);
+    if (t) t->shown = g_frame + 1;
+    if (t && g_wide_k >= 1.0f) t->wide = 0;     /* drawn without widescreen (turned off, or a 16:9 window) */
+    SDL_SetAtomicInt(&g_pic_wide, t && t->wide > 0 ? (int)(t->wide * 1000.0f + 0.5f) : 0);
     SDL_SetAtomicPointer(&g_picture, t ? t->tex : NULL);    /* first: until t is kept, the window shows it as is */
     if (g_smooth) {
         if (t && g_redraw_check && g_shown[1].moving && drawn_into(i)) redraw_check(t, 1);    /* before t is kept */
         if (cut(t ? i : -1) && g_redraw_check) redraw_check(t, 0);
     }
     g_frame++;
+    wide_frame();
     int n = 0;
     for (int k = 0; k < g_ndead; k++)
         if (g_frame - g_dead[k].frame >= 3) SDL_ReleaseGPUTexture(g_dev, g_dead[k].tex);

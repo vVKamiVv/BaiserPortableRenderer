@@ -14,6 +14,9 @@ uint64_t psp_display_vblanks(void) { return 0; }
 SDL_GPUTexture *bpr_backend_picture(int *scale) { (void)scale; return NULL; }
 SDL_GPUTexture *bpr_backend_frame(int *scale) { (void)scale; return NULL; }
 int bpr_backend_smoothing(void) { return 0; }
+static float g_aspect = 480.0f / 272.0f;
+float bpr_backend_aspect(void) { return g_aspect; }
+void bpr_backend_window_aspect(float aspect) { (void)aspect; }
 void psp_ctrl_set(uint32_t buttons, uint8_t ax, uint8_t ay) { (void)buttons; (void)ax; (void)ay; }
 
 static int failures;
@@ -30,6 +33,12 @@ int main(void) {
     CHECK(x == 7 && y == 0 && w == 1905 && h == 1080, "16:9 gets side bars: %d,%d %dx%d", x, y, w, h);
     bpr_fit(1000, 1000, &x, &y, &w, &h);
     CHECK(x == 0 && y == 217 && w == 1000 && h == 566, "square gets top and bottom bars: %d,%d %dx%d", x, y, w, h);
+    g_aspect = 2560.0f / 1080.0f;       /* widescreen drew a 21:9 picture */
+    bpr_fit(2560, 1080, &x, &y, &w, &h);
+    CHECK(x == 0 && y == 0 && w == 2560 && h == 1080, "21:9 fills 21:9: %d,%d %dx%d", x, y, w, h);
+    bpr_fit(1920, 1080, &x, &y, &w, &h);
+    CHECK(x == 0 && y == 135 && w == 1920 && h == 810, "21:9 in 16:9 gets top and bottom bars: %d,%d %dx%d", x, y, w, h);
+    g_aspect = 480.0f / 272.0f;
 
     uint8_t ax, ay;
     bpr_stick(7000, -3000, &ax, &ay);

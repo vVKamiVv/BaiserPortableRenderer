@@ -5,6 +5,27 @@ and `include/bpr/platform.h` as the contract. Before 1.0, a minor version may al
 
 ## Unreleased
 
+### Widescreen (opt-in)
+- `bpr_backend_widescreen(max_aspect)` (from any thread at any time, from the next frame on; at
+  most 8, 0 off, the default), or `BPR_WIDE=<aspect>` for a host with no setting of its own (read
+  at init when the host set none). The PSP's 480 x 272 is already about 16:9, so it is for wider
+  displays (21:9, 32:9). It draws at the window's aspect when that is at least 3% wider than the
+  PSP's, up to the maximum; headless, at the maximum.
+- VRAM, targets, copy-backs and textures stay as they are. Into a full-width buffer the game
+  showed in the last eight presents, with the whole width's scissor, 3D in perspective is squeezed
+  toward the screen's middle through its transform, so what lay past the PSP's edges comes into
+  the 480 columns, and the window stretches it back out. While the buffer is wide, 2D (and
+  orthographic 3D) is squeezed about the middle too, so a HUD keeps the PSP's aspect. Clears,
+  draws across the whole width, 2D textured from a buffer the GPU drew and anything before the
+  buffer is wide are left as they are. A colour clear or an opaque 2D picture over the whole
+  screen, or the CPU writing all of it (a movie), starts the buffer over at the PSP's aspect.
+- The window's present reports its aspect and fits the picture at the picture's aspect
+  (`bpr_fit`); `bpr_backend_screenshot` stretches the picture to that aspect.
+- Off whenever the software draws (`BPR_CHECK`, `BPR_SOFTWARE`); off, output is unchanged. Tried
+  headless in Monster Hunter Freedom Unite at 2.37 (more of the house on both sides, the dialogue
+  box keeps its shape) and in Kingdom Hearts Birth by Sleep in a window at 21:9. Limits are in
+  docs/usage.md.
+
 ### Changed
 - Projected textures with a vertex q at or below 0 are drawn on the GPU: such a primitive keeps
   w and passes u, v and q per vertex, and the shader divides u and v by q per pixel. 1x stays
@@ -34,6 +55,9 @@ and `include/bpr/platform.h` as the contract. Before 1.0, a minor version may al
 - `bpr_demo --paths` also draws a dithered strip past a 64-wide target's stride and a projected
   triangle with one vertex's q below 0; both match the software exactly under `BPR_CHECK` on
   Direct3D 12 and Vulkan. `test_backend` checks how a projected triangle's q is passed.
+- `bpr_demo --wide A` draws with widescreen at aspect A and saves frames stretched to it (645 x
+  272 at 2.37); the macOS CI job checks that size. `--paths` under `BPR_CHECK` is unchanged on
+  Direct3D 12 and Vulkan. `test_platform` checks `bpr_fit` with a 21:9 picture.
 
 ### Website
 - A site on GitHub Pages (`site/`, published by `.github/workflows/pages.yml`): the demos as videos,
