@@ -12,7 +12,7 @@ reverb's recording.
 > **Work in progress.** The GPU backend and the SDL3 window, input and audio are in place and
 > drive [Persona's recomp](https://github.com/vVKamiVv/persona-psp-recomp). Other games' recomps
 > are being tested with it (see [Tested with games](#tested-with-games)). The latest release is
-> [v0.1.2](CHANGELOG.md); until 1.0 a minor version may still change the API.
+> [v0.2.0](CHANGELOG.md); until 1.0 a minor version may still change the API.
 
 **No game data is in this repository.** The renderer draws what a host's recomp hands it; its
 tests use no game files.
@@ -590,8 +590,8 @@ cmake --build build --config Release
 ctest --test-dir build -C Release
 ```
 
-A port pins a release rather than following `main`: `git clone --recursive --branch v0.1.2 ...`,
-a submodule checked out at the tag, or CMake's `FetchContent` with `GIT_TAG v0.1.2`. Releases
+A port pins a release rather than following `main`: `git clone --recursive --branch v0.2.0 ...`,
+a submodule checked out at the tag, or CMake's `FetchContent` with `GIT_TAG v0.2.0`. Releases
 follow semantic versioning with `include/bpr/bpr.h` and `include/bpr/platform.h` as the contract: a
 major version breaks a port's code, a minor one adds features, a patch only fixes. Before 1.0, a
 minor version may also change the API; [CHANGELOG.md](CHANGELOG.md) says what each release changes.
