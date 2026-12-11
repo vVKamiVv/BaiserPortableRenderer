@@ -85,7 +85,7 @@ if(BPR_SDL3)
     FetchContent_Declare(SDL3 GIT_REPOSITORY https://github.com/libsdl-org/SDL.git
                               GIT_TAG release-3.4.22 GIT_SHALLOW TRUE)
     FetchContent_MakeAvailable(SDL3)
-    add_library(baiser STATIC src/platform.c src/backend.c)
+    add_library(baiser STATIC src/platform.c src/backend.c src/post.c)
     target_include_directories(baiser PUBLIC include "${BPR_PSPRECOMP_DIR}/include" PRIVATE src)
     target_link_libraries(baiser PUBLIC baiser_prims SDL3::SDL3-static)
     if(MSVC)

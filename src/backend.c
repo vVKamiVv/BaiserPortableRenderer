@@ -223,6 +223,10 @@ float bpr_backend_aspect(void) {
     return a ? (float)a / 1000.0f : PSP_ASPECT;
 }
 
+SDL_GPUDevice *bpr_backend_device(void) { return g_dev; }
+int bpr_backend_msaa(void) { return g_samples == SDL_GPU_SAMPLECOUNT_8 ? 8 : g_samples == SDL_GPU_SAMPLECOUNT_4 ? 4
+                                   : g_samples == SDL_GPU_SAMPLECOUNT_2 ? 2 : 1; }
+
 SDL_GPUTexture *bpr_backend_picture(int *scale) {
     SDL_GPUTexture *t = (SDL_GPUTexture *)SDL_GetAtomicPointer(&g_picture);
     if (t && scale) *scale = g_scale;   /* after the load: init sets g_scale before the first picture */

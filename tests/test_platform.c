@@ -17,6 +17,13 @@ int bpr_backend_smoothing(void) { return 0; }
 static float g_aspect = 480.0f / 272.0f;
 float bpr_backend_aspect(void) { return g_aspect; }
 void bpr_backend_window_aspect(float aspect) { (void)aspect; }
+SDL_GPUDevice *bpr_backend_device(void) { return NULL; }
+int bpr_backend_msaa(void) { return 1; }
+int bpr_post_draw(SDL_GPUCommandBuffer *cmd, SDL_GPUDevice *dev, SDL_GPUTexture *src, int pw, int ph,
+                  SDL_GPUTexture *dst, SDL_GPUTextureFormat fmt, int x, int y, int w, int h, const bpr_post *o) {
+    (void)cmd; (void)dev; (void)src; (void)pw; (void)ph; (void)dst; (void)fmt; (void)x; (void)y; (void)w; (void)h; (void)o;
+    return -1;
+}
 void psp_ctrl_set(uint32_t buttons, uint8_t ax, uint8_t ay) { (void)buttons; (void)ax; (void)ay; }
 
 static int failures;

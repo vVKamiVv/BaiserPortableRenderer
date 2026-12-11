@@ -71,6 +71,11 @@ jobs:
           mkdir -p metal/wide
           "$DEMO" metal/wide --frames 3 --wide 2.37 2>&1 | tee metal/wide.log
           test "$(head -c 13 metal/wide/g0002.ppm | tr '\n' ' ')" = "P6 645 272 25"
+          # The window's passes (FXAA, sharpening, the CRT look) drawn into a 960 x 544 picture:
+          # the right size, and lit.
+          mkdir -p metal/post
+          "$DEMO" metal/post --frames 3 --post fxaa,sharpen,crt --shot 960x544 2>&1 | tee metal/post.log
+          python3 -c "import sys; d=open(sys.argv[1],'rb').read(); assert d.startswith(b'P6\n960 544\n255\n'), d[:16]; assert sum(d[-960*544*3:]) > 960*544*3*10" metal/post/w0002.ppm
           # The geometry-aware reverb: the demo's open field, then a hall round it; the hall's
           # reverb tail has to be well above the open field's.
           mkdir -p metal/audio
