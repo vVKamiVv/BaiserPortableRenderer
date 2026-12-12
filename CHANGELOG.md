@@ -9,6 +9,13 @@ and `include/bpr/platform.h` as the contract. Before 1.0, a minor version may al
 - SDL3, miniz and Basis Universal are fetched by commit hash, not by tag (tags can be moved):
   the same commits as `release-3.4.22`, `3.1.2` and `v2_0_3`. bcdec already was.
 
+### Docs
+- `docs/usage.md` checked line by line against the code and rewritten for a reader new to
+  BPR: a glossary, the CMake options, the window's keys and calls, which options work after init,
+  the reverb in the contents, and where to report a gap. Corrected: `BPR_POST` takes commas or
+  spaces, `BPR_ROOM_LOG` turns on with any value, the window's default scale, and the psprecomp
+  commit the reverb hook needs.
+
 ### Website
 - Sliders for widescreen, the CRT look and texture upscaling; the status and the games as rows
   with each feature's call; a real `BPR_CHECK` line from the demo; the reverb's rays, from the
