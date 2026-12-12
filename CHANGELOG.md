@@ -16,6 +16,9 @@ and `include/bpr/platform.h` as the contract. Before 1.0, a minor version may al
   spaces, the window's default scale, and the psprecomp commit the reverb hook needs.
 
 ### Fixes
+- Texture packs load on Windows from a folder whose path has characters outside the ANSI code
+  page (a user name in another script, a dash or quote in a mod's name): their files are opened
+  through the UTF-8 path the host passes (`textures.zip` already was). `BPR_CHECK_DIR` images too.
 - `bpr_window_open` fails, with a log line, once `bpr_backend.init` has succeeded: the backend's
   own device could not show its textures in that window.
 - `BPR_ROOM_LOG=0` (or empty) is off, as for `BPR_CHECK`.

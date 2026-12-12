@@ -3142,7 +3142,7 @@ SDL_GPUTexture *bpr_backend_frame(int *scale, float *aspect) {
 /* ---- the check against the software picture ------------------------------ */
 
 static void write_ppm(const char *path, const uint32_t *px, int w, int h, int stride) {
-    FILE *f = fopen(path, "wb");
+    FILE *f = bpr_fopen(path, "wb");
     if (!f) return;
     fprintf(f, "P6\n%d %d\n255\n", w, h);
     for (int y = 0; y < h; y++)

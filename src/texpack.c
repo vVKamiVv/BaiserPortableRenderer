@@ -12,6 +12,10 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#ifdef _WIN32
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+#endif
 
 /* ---- hashes -------------------------------------------------------------- */
 
@@ -397,6 +401,18 @@ void bpr_pack_close(void) {
     g_npacks = 0;
 }
 
+FILE *bpr_fopen(const char *path, const char *mode) {
+#ifdef _WIN32       /* fopen takes the ANSI code page there; hosts pass UTF-8 */
+    wchar_t wp[1024], wm[8];
+    if (!MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, path, -1, wp, 1024) ||
+        !MultiByteToWideChar(CP_UTF8, 0, mode, -1, wm, 8))
+        return NULL;
+    return _wfopen(wp, wm);
+#else
+    return fopen(path, mode);
+#endif
+}
+
 /* A file of g, the pack being opened or looked up in. */
 static void *read_file(const char *file, size_t *size) {
     *size = 0;
@@ -404,7 +420,7 @@ static void *read_file(const char *file, size_t *size) {
     if (!g->dir) return NULL;
     char path[1024];
     snprintf(path, sizeof path, "%s/%s", g->dir, file);
-    FILE *f = fopen(path, "rb");
+    FILE *f = bpr_fopen(path, "rb");
     if (!f) return NULL;
     void *d = NULL;
     long n = fseek(f, 0, SEEK_END) == 0 ? ftell(f) : -1;
@@ -440,7 +456,7 @@ int bpr_pack_open(const char *dir, const char *const *root, int nroot, const cha
     char path[1024], game[256] = "";
     snprintf(path, sizeof path, "%s/textures.zip", dir);
     g->dir = dup(dir);
-    g->in_zip = mz_zip_reader_init_file(&g->zip, path, 0);
+    g->in_zip = mz_zip_reader_init_file(&g->zip, path, 0);   /* miniz opens UTF-8 paths on Windows itself */
     g_src = 0;
     if (g->in_zip) {                                     /* the zip's root, not the folder's */
         const mz_uint n = mz_zip_reader_get_num_files(&g->zip);
