@@ -19,8 +19,8 @@ extern "C" {
 
 /* The backend. A host calls bpr_backend.init(480, 272) and, if it returns 0,
  * psp_render_use(&bpr_backend). init fails, and the host keeps the software
- * backend, when no GPU takes DXIL or SPIR-V; where a Direct3D 12 device can't be
- * made, it takes Vulkan.
+ * backend, when no GPU takes DXIL, SPIR-V or MSL; where a Direct3D 12 device can't
+ * be made, it takes Vulkan.
  *
  * The GPU draws every primitive into a render target per VRAM framebuffer,
  * and the SDL3 window (bpr/platform.h) shows that. Guest VRAM gets the GPU's
@@ -34,7 +34,7 @@ extern "C" {
  * VRAM stays exact; it also starts at the first primitive the GPU path leaves
  * to it. BPR_CHECK=1 turns it on (0 or empty: off) and compares the two pictures every frame,
  * logging the difference; BPR_CHECK_DIR=<folder> saves the
- * first 20 frames that differ by at least BPR_CHECK_MIN (mean absolute
+ * first 20 frames that differ by more than BPR_CHECK_MIN (mean absolute
  * difference, default 1) from frame BPR_CHECK_FROM on, as PPM pairs. */
 extern const psp_render_backend bpr_backend;
 
