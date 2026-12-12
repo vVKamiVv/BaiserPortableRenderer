@@ -324,6 +324,53 @@ int main(void) {
           "not an image: refused");
     CHECK(!bpr_pack_active() && bpr_pack_open("no-such-dir", NULL, 0, NULL, &err) != 0, "nothing to replace: refused");
 
+    /* A pack folder whose name is outside Windows' ANSI code page: its files and
+     * its textures.zip are read through the UTF-8 path the host passes. */
+    {
+        static const char dir[] = "pack-\xC3\xA9\xE2\x80\x93\xE6\x9C\xA8";    /* pack-, e acute, en dash, a CJK character */
+#ifdef _WIN32
+        _wmkdir(L"pack-\u00E9\u2013\u6728");
+#else
+        make_dir(dir);
+#endif
+        static const char uini[] = "[options]\nhash = quick\n";
+        static const char zini2[] = "[options]\nhash = quick\n# zip\n";
+        char ini_path[256], zip_path[256];
+        snprintf(ini_path, sizeof ini_path, "%s/textures.ini", dir);
+        snprintf(zip_path, sizeof zip_path, "%s/textures.zip", dir);
+        FILE *fu = bpr_fopen(ini_path, "wb");
+        CHECK(fu && fwrite(uini, 1, sizeof uini - 1, fu) == sizeof uini - 1, "write the folder's ini");
+        if (fu) fclose(fu);
+        CHECK(bpr_pack_open(dir, NULL, 0, NULL, &err) == 0, "a non-ASCII folder's pack opens: %s", err ? err : "");
+        size_t un;
+        char *ud = bpr_pack_read(0, "textures.ini", &un);
+        CHECK(ud && un == sizeof uini - 1, "its files read");
+        free(ud);
+        bpr_pack_close();
+        mz_zip_archive uz;
+        memset(&uz, 0, sizeof uz);
+        fu = bpr_fopen(zip_path, "wb");
+        CHECK(fu && mz_zip_writer_init_cfile(&uz, fu, 0) &&
+              mz_zip_writer_add_mem(&uz, "textures.ini", zini2, sizeof zini2 - 1, 0) &&
+              mz_zip_writer_finalize_archive(&uz), "write its zip");
+        mz_zip_writer_end(&uz);
+        if (fu) fclose(fu);
+        CHECK(bpr_pack_open(dir, NULL, 0, NULL, &err) == 0, "a non-ASCII folder's zip opens: %s", err ? err : "");
+        ud = bpr_pack_read(0, "textures.ini", &un);
+        CHECK(ud && un == sizeof zini2 - 1 && !memcmp(ud, zini2, un), "read from the zip, not the folder");
+        free(ud);
+        bpr_pack_close();
+#ifdef _WIN32
+        _wremove(L"pack-\u00E9\u2013\u6728/textures.ini");
+        _wremove(L"pack-\u00E9\u2013\u6728/textures.zip");
+        _wrmdir(L"pack-\u00E9\u2013\u6728");
+#else
+        remove(ini_path);
+        remove(zip_path);
+        remove_dir(dir);
+#endif
+    }
+
     free(ram);
     if (failures) printf("%d failures\n", failures);
     else printf("texpack: all passed\n");

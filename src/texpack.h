@@ -10,6 +10,7 @@
 #include "psprecomp/render.h"
 
 #include <stddef.h>
+#include <stdio.h>
 #include <stdint.h>
 
 /* The most image levels a key can name: hash, hash_1 ... hash_11. */
@@ -20,12 +21,12 @@
  * opened. An index past them stands for no pack: the default settings,
  * nothing to replace. */
 
-/* Loads the pack in `dir` after the ones open: textures.zip if there is one
- * (it wins over the folder), else textures.ini and the `nroot` hash-named
- * image files in the folder's root (names only). game_id (a disc ID such as
- * "ULUS10432", or NULL) picks a per-game file from [games]. Returns 0 when
- * there is something to replace; on failure *error says why and the pack is
- * not added. */
+/* Loads the pack in `dir` (a UTF-8 path) after the ones open: textures.zip
+ * if there is one (it wins over the folder), else textures.ini and the
+ * `nroot` hash-named image files in the folder's root (names only). game_id
+ * (a disc ID such as "ULUS10432", or NULL) picks a per-game file from
+ * [games]. Returns 0 when there is something to replace; on failure *error
+ * says why and the pack is not added. */
 int bpr_pack_open(const char *dir, const char *const *root, int nroot, const char *game_id, const char **error);
 /* How many packs are open. */
 int bpr_pack_active(void);
@@ -34,6 +35,9 @@ void bpr_pack_close(void);
 
 /* A pack file's bytes (from the zip or the folder), malloc'd, or NULL. */
 void *bpr_pack_read(int pack, const char *file, size_t *size);
+
+/* fopen for a UTF-8 path, on Windows too. */
+FILE *bpr_fopen(const char *path, const char *mode);
 
 /* [options] video: whether textures a video was decoded into are replaced
  * (and dumped). */
