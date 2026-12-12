@@ -122,9 +122,10 @@ device on the same GPU), BPR tries Vulkan. Setting SDL's own `SDL_GPU_DRIVER` va
 (`direct3d12`, `vulkan` or `metal`) forces one driver, with no fallback.
 
 A host that shows a window must call `bpr_window_open` before `bpr_backend.init`. `init` then
-draws on the window's GPU device. Opened after `init`, the window has a device of its own and
-cannot show the backend's pictures. With no window at all, `init` makes its own device and runs
-headless; tests and recorded runs work this way.
+draws on the window's GPU device. Opened after `init` has succeeded, the window would need a
+device of its own and could not show the backend's pictures, so `bpr_window_open` then fails.
+With no window at all, `init` makes its own device and runs headless; tests and recorded runs
+work this way.
 
 ## The window and the game's thread
 
@@ -157,7 +158,7 @@ int main(int argc, char **argv) {
 
 | Call | Thread | What it does |
 |---|---|---|
-| `bpr_window_open(title, scale)` | Main | Opens a resizable window `scale` times 480 x 272. With `scale` 0, the largest whole multiple that fits in 70% of the primary display's usable height (2 if that height is unknown). Returns 0 on success; -1 if the window or its GPU device could not be made, after undoing everything so the host can fall back to another window |
+| `bpr_window_open(title, scale)` | Main | Opens a resizable window `scale` times 480 x 272. With `scale` 0, the largest whole multiple that fits in 70% of the primary display's usable height (2 if that height is unknown). Returns 0 on success; -1 if the window or its GPU device could not be made, after undoing everything so the host can fall back to another window, or if `bpr_backend.init` has already succeeded |
 | `bpr_window_run(quit)` | Main | Reads input and presents pictures until the window is closed or `quit` (which may be NULL) returns nonzero |
 | `bpr_window_closed()` | Any | Nonzero once the window has closed. The game's thread can poll it to stop |
 | `bpr_audio_start(rate, block, fill)` | Any | Opens the default audio device for 16-bit stereo at `rate` Hz. SDL's audio thread calls `fill(stereo, frames)` for `block` frames at a time. Returns 0 if the device opened, -1 if not |
@@ -526,9 +527,9 @@ psp_sas_set_effect(bpr_reverb);               /* psprecomp's SAS reverb sends, i
 ```
 
 `psp_sas_set_effect` is declared in `psprecomp/hle.h` on the `persona` branch of
-[vVKamiVv/psprecomp](https://github.com/vVKamiVv/psprecomp/tree/persona) from commit 2d64ac5 on.
-The psprecomp commit BPR's own submodule pins (2985002) is older and lacks it, so a host that
-attaches the reverb must build against psprecomp 2d64ac5 or later.
+[vVKamiVv/psprecomp](https://github.com/vVKamiVv/psprecomp/tree/persona) from commit 2d64ac5 on,
+the commit BPR's submodule pins. A host that attaches the reverb builds against that commit or
+later.
 
 The reverb's level against the direct sound follows the room constant (Sabine's reverberant
 field, from the surface around the listener at the room's size and its absorption, with open
@@ -549,7 +550,7 @@ sits about 20 dB under the house's.
   another axis, walls facing +y are left out as floor (the room reads a little more open), and the
   real floor counts as walls.
 
-`BPR_ROOM_LOG` (any value) logs, about once a second and at each new place, how the room was
+`BPR_ROOM_LOG=1` logs, about once a second and at each new place, how the room was
 measured (`rays`, or `view` while the store of triangles fills), the triangles drawn and kept, the
 estimate, and its cost: `(X ms on the drawing path, Y on the room's thread)`.
 
@@ -642,6 +643,6 @@ call wins; the variable applies only to a host with no setting of its own.
 | `BPR_POST=<list>` | The window's post-processing: `fxaa`, `sharpen` or `sharpen=<0..1>`, `crt`, `lcd`, separated by commas or spaces. Read when the window opens, only when the host has not called `bpr_window_post` |
 | `BPR_FULLSCREEN=1` | Opens the window in borderless fullscreen; `2` in exclusive fullscreen |
 | `BPR_PACK_MB=<n>` | The GPU memory budget for texture-pack images, in MB (default 512; 0 for no limit). Over it, the images drawn longest ago are released and loaded again when next drawn |
-| `BPR_ROOM_LOG` | Set to any value: with the reverb on, logs how the room was measured, about once a second and at each new place |
+| `BPR_ROOM_LOG` | `1`: with the reverb on, logs how the room was measured, about once a second and at each new place |
 | `BPR_PACING=1` | When the window closes, prints the times between presents and the number of vblanks that passed with no new picture |
 | `SDL_GPU_DRIVER` | SDL's own: `direct3d12`, `vulkan` or `metal`. Forces that driver, with no fallback |

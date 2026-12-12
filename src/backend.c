@@ -546,7 +546,10 @@ static void room_work(const room_job *j) {
     if (!ok) e = bpr_room_estimate(j->acv, j->n, 480, 272, j->xf ? j->upv : NULL);
     static int log = -1;                /* BPR_ROOM_LOG=1: how it was measured, about once a second */
     static unsigned logged;
-    if (log < 0) log = SDL_getenv("BPR_ROOM_LOG") != NULL;
+    if (log < 0) {
+        const char *rl = SDL_getenv("BPR_ROOM_LOG");
+        log = rl && rl[0] && SDL_strcmp(rl, "0") != 0;   /* 0 or empty: off, as BPR_CHECK */
+    }
     if (log && (cut || logged++ % 16 == 0))
         SDL_Log("bpr room: %s, %d triangles drawn, %d kept%s: %.1f m, %.0f%% open, decay %.2f s (%.2f ms on the drawing path, %.2f %s)",
                 ok ? "rays" : "view", j->nw, bpr_world_count(g_world), cut ? " (a new place)" : "", e.size, e.open * 100, e.decay,

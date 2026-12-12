@@ -224,6 +224,10 @@ static void present(int filter) {
 }
 
 int bpr_window_open(const char *title, int scale) {
+    if (bpr_backend_device()) {     /* the backend made its own device; the window could not show its textures */
+        SDL_Log("bpr: open the window before bpr_backend.init");
+        return -1;
+    }
     SDL_SetHint(SDL_HINT_JOYSTICK_ALLOW_BACKGROUND_EVENTS, "1");   /* the pad works unfocused, as with XInput */
     if (!SDL_Init(SDL_INIT_VIDEO | SDL_INIT_GAMEPAD)) {
         SDL_Log("bpr: SDL_Init: %s", SDL_GetError());

@@ -13,8 +13,17 @@ and `include/bpr/platform.h` as the contract. Before 1.0, a minor version may al
 - `docs/usage.md` checked line by line against the code and rewritten for a reader new to
   BPR: a glossary, the CMake options, the window's keys and calls, which options work after init,
   the reverb in the contents, and where to report a gap. Corrected: `BPR_POST` takes commas or
-  spaces, `BPR_ROOM_LOG` turns on with any value, the window's default scale, and the psprecomp
-  commit the reverb hook needs.
+  spaces, the window's default scale, and the psprecomp commit the reverb hook needs.
+
+### Fixes
+- `bpr_window_open` fails, with a log line, once `bpr_backend.init` has succeeded: the backend's
+  own device could not show its textures in that window.
+- `BPR_ROOM_LOG=0` (or empty) is off, as for `BPR_CHECK`.
+- psprecomp moved to 2d64ac5 on its `persona` branch: VRAM accesses reported before they happen,
+  the SAS effect hook for the reverb, and its other fixes since 2985002.
+- Header comments: `init` also takes MSL; `BPR_CHECK_DIR` saves frames above `BPR_CHECK_MIN`;
+  `bpr_window_screenshot` draws as the window does. `test_upscale` builds without fused
+  multiply-adds like the other tests.
 
 ### Website
 - Sliders for widescreen, the CRT look and texture upscaling; the status and the games as rows

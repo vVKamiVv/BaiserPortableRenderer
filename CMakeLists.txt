@@ -153,7 +153,7 @@ if(BPR_BUILD_TESTS)
     endif()
 endif()
 
-foreach(t baiser_prims baiser bpr_demo test_backend test_texpack test_frames test_acoustics test_platform)
+foreach(t baiser_prims baiser bpr_demo test_backend test_texpack test_frames test_acoustics test_platform test_upscale)
     if(TARGET ${t})
         bpr_no_fma(${t})
     endif()

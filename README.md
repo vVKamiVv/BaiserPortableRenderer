@@ -406,9 +406,10 @@ bicubic filtering rather than stretched nearest or bilinear.
 
 The platform layer (`include/bpr/platform.h`, `src/platform.c`) replaces psprecomp's Win32
 window. The window lives on the process's main thread, as macOS requires, so the host runs the
-game on a thread of its own: `bpr_window_open` opens the window on the main thread, the host
-starts the game's thread, then `bpr_window_run(quit)` runs the window there until it is closed or
-`quit` returns nonzero. `bpr_window_closed` can be asked from any thread.
+game on a thread of its own: `bpr_window_open` opens the window on the main thread (before
+`bpr_backend.init`, which then draws on the window's GPU device), the host starts the game's
+thread, then `bpr_window_run(quit)` runs the window there until it is closed or `quit` returns
+nonzero. `bpr_window_closed` can be asked from any thread.
 
 The window reads the game's front buffer (`psp_display_read`) and presents it through SDL's GPU
 API (Direct3D 12, Vulkan or Metal), scaled with the picture's aspect (the PSP's, or wider with

@@ -44,7 +44,8 @@ extern "C" {
 #endif
 
 /* Open the window, `scale` times the PSP's 480x272, or with `scale` 0 as
- * large a whole multiple as fits most of the screen. Call on the main thread.
+ * large a whole multiple as fits most of the screen. Call on the main thread,
+ * before bpr_backend.init: once init has made its device, this returns -1.
  * Returns 0 once the window is open, -1 if it could not be. */
 int bpr_window_open(const char *title, int scale);
 
@@ -78,9 +79,9 @@ void bpr_window_post(int fxaa, float sharpen, int look);
 /* The picture as the window would show it in a w x h window (bars, scaling
  * filter, bpr_window_post's passes): w x h RGBA8 pixels, alpha opaque; free()
  * it. NULL when the GPU did not draw the buffer shown. Works without a window
- * too. On the game's thread, after a present: it waits for the GPU. Close to
- * the window's, not byte for byte: sharp bilinear is drawn in one pass here,
- * and frames in between (bpr_backend_smoothing) are not shown. */
+ * too. On the game's thread, after a present: it waits for the GPU. Drawn the
+ * way the window draws it, but into RGBA8 rather than the window's swapchain
+ * format, and without frames in between (bpr_backend_smooth). */
 uint32_t *bpr_window_screenshot(int w, int h);
 
 /* A stick at x, y (-32768..32767, y down) to the PSP's 0..255 axes, 128 at
