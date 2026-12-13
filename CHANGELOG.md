@@ -29,12 +29,17 @@ and `include/bpr/platform.h` as the contract. Before 1.0, a minor version may al
   multiply-adds like the other tests.
 
 ### Website
-- Sliders for widescreen, the CRT look and texture upscaling; the status and the games as rows
-  with each feature's call; a real `BPR_CHECK` line from the demo; the reverb's rays, from the
-  measured rooms, in place of the webs; blackletter for headings only; headings, a main landmark,
-  keyboard steps on the slider and a share preview.
-- The page in three parts (see it, trust it, use it) with the releases after the questions; each
-  release links to its page; keys and environment settings listed apart; one stylesheet.
+- A new design in violet and gold, in manga ink and screentone, with a blackletter wordmark. The
+  ten demos are a list beside one player: sliders for resolution, MSAA, anisotropic filtering,
+  texture packs, upscaling, widescreen and the CRT look, the 4K clip, and the reverb clips labelled
+  with the room the rays measured at each moment. The status can be filtered by done and opt-in; the
+  games are rows; a real `BPR_CHECK` line from the demo answers the code; keys and environment
+  settings are listed apart; the releases sit on a timeline, each linking to its page.
+- Motion where it means something: the wordmark's plate settling into register, the check log
+  typed out, each game's Matched stamped in. All of it is off under reduced motion, and the hero
+  and exactness videos pause off screen.
+- A skip link, a main landmark, keyboard use of the tabs, sliders and audio player, text for
+  every video and comparison, links to a single demo, and a share preview.
 
 ## 0.2.0 (2026-12-11)
 
