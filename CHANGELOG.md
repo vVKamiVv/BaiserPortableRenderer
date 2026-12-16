@@ -6,8 +6,19 @@ and `include/bpr/platform.h` as the contract. Before 1.0, a minor version may al
 ## Unreleased
 
 ### Build
+- CI also runs on pull requests. Every CI run gets a token that can only read the repository. A
+  new CI job, `tools/shaders.py check`, fails when a committed header in `src/shaders/` was not
+  built from the current `shaders/*.hlsl`: each header records a SHA-256 hash of its sources, and
+  the check compares it with the hash of the sources as they are.
 - SDL3, miniz and Basis Universal are fetched by commit hash, not by tag (tags can be moved):
   the same commits as `release-3.4.22`, `3.1.2` and `v2_0_3`. bcdec already was.
+
+### API
+- `bpr_audio_stop()` (new) stops the sound and closes the audio device.
+- `bpr_audio_start` returns -1 while sound is already playing. Before, a second call opened a
+  second device next to the first. To change the rate, call `bpr_audio_stop` first, then start
+  again. It also returns -1 for a `rate` or `block` of 0 or less and for a NULL `fill`. A `block`
+  of 0 used to hang SDL's audio thread in an endless loop.
 
 ### Docs
 - `docs/usage.md` checked line by line against the code and rewritten for a reader new to
@@ -16,14 +27,69 @@ and `include/bpr/platform.h` as the contract. Before 1.0, a minor version may al
   spaces, the window's default scale, and the psprecomp commit the reverb hook needs.
 
 ### Fixes
+- Texture packs are read as untrusted input, with the checks in the bullets below.
+- A `[reducehashranges]` entry whose value is 0 or less, or above 1, is ignored, so that size
+  keeps the default of 0.5. Before, a value such as 4.0 hashed memory past the end of the texture.
+- File names in a pack's `[games]` file must stay inside the pack, as names in `textures.ini`
+  already did.
+- A pack file over 258 MB (256 MB plus 2 MB) is not read. For a zip entry, the size the zip
+  records is checked before the entry is unpacked. Before, a small PNG, ZIM, DDS or KTX2 file, or
+  a zip entry, could claim gigabytes.
+- A pack image whose header gives more than 8192 x 8192 pixels in all is not decoded.
+- A pack PNG must start with its IHDR chunk (the header that gives its size). Its compressed data
+  may not inflate to more than the rows IHDR names, because SDL's PNG decoder grows its buffer to
+  whatever the data inflates to.
+- A Zstandard-compressed KTX2 level may claim no more bytes than its 4 x 4 blocks hold (16 bytes
+  each).
+- A decoded pack image (all its mip levels together) larger than `BPR_PACK_MB` is refused, and so
+  is one larger than 1 GB, whatever `BPR_PACK_MB` is.
+- `[hashranges]`, `[reducehashranges]` and `[filtering]` take at most 65536 entries each. Later
+  entries are ignored.
+- A `textures.zip` that exists but can't be read refuses the whole pack. Before, the folder's
+  loose files were used instead.
+- A pack image that can't get GPU memory is logged and tried again the next time its texture is
+  decoded. Before, it was left out for the rest of the session.
+- With frames in between (`bpr_backend_smooth`) off, a texture decoded again is written into the
+  GPU buffer it already has. Draws queued before that write no longer show the new texels: they are
+  sent to the GPU first.
+- An indexed (palette) texture's cache key hashes as many palette bytes as the largest CLOAD (the
+  GE command that loads a palette) has copied, up to 2048. Before, it always hashed the first 1024
+  bytes, so palettes that differed only after byte 1024 shared one decoded texture.
+- Texture uploads go to the GPU in batches of about 256 MB. A batch is sent before an upload would
+  take it past 256 MB; one larger upload goes alone. The batch's byte total is counted in 64 bits.
+  Before, many large pack images queued at once wrapped the 32-bit total. The staging buffer that
+  uploads are copied through is released after a batch once it has grown past 512 MB, instead of
+  being kept for the session.
+- BPR keeps 4 depth buffers. A fifth depth-buffer address takes over the buffer used longest ago
+  (never the one for address 0), after that buffer's depth is copied back to VRAM. Before, every
+  draw with a fifth depth buffer used the first buffer's depth.
+- These limits are logged once each when a game reaches them: more than 4 depth buffers, more than
+  8 framebuffers (the ninth and later are drawn in software), and more than 256 GPU pipelines
+  (draws that need a new one are not drawn). A swapchain texture that can't be acquired is also
+  logged once.
+- With frames in between on, a frame taller than 512 rows is not redrawn as an in-between frame.
+  Its draws could copy past the 512 rows the redraw's pictures hold.
+- Depth copied back to VRAM stops at the last row its depth texture holds.
+- A CPU store into VRAM no longer checks every cached texture. It checks them only when the store
+  lands inside the address range of the VRAM textures drawn this frame.
+- A minimised window does no GPU work and waits 10 ms between turns of its loop. Before, it tried
+  to present again at once, which on Vulkan kept a CPU core busy (measured: about 0.9 s of CPU time
+  a second before, 0.2 to 0.3 s after).
+- A window that fails to open shuts down only SDL's video and gamepad parts, not the audio a host
+  started.
+- Unplugging the gamepad in use switches to another one still plugged in.
+- Above 48 kHz, the reverb's delays keep the lengths in samples they have at 48 kHz, so they are
+  shorter in time. Before, at 96 kHz all eight comb filters were cut to the same 2048-sample
+  buffer length, so the reverb tail repeated every 2048 samples.
 - Texture packs load on Windows from a folder whose path has characters outside the ANSI code
   page (a user name in another script, a dash or quote in a mod's name): their files are opened
   through the UTF-8 path the host passes (`textures.zip` already was). `BPR_CHECK_DIR` images too.
 - `bpr_window_open` fails, with a log line, once `bpr_backend.init` has succeeded: the backend's
   own device could not show its textures in that window.
 - `BPR_ROOM_LOG=0` (or empty) is off, as for `BPR_CHECK`.
-- psprecomp moved to 2d64ac5 on its `persona` branch: VRAM accesses reported before they happen,
-  the SAS effect hook for the reverb, and its other fixes since 2985002.
+- psprecomp moved to 91b60b1 on its `persona` branch: VRAM accesses reported before they happen,
+  the SAS effect hook for the reverb, a bounds check in `psp_mem_ptr` that a size near 4 GB
+  wrapped round and passed, and its other fixes since 2985002.
 - Header comments: `init` also takes MSL; `BPR_CHECK_DIR` saves frames above `BPR_CHECK_MIN`;
   `bpr_window_screenshot` draws as the window does. `test_upscale` builds without fused
   multiply-adds like the other tests.

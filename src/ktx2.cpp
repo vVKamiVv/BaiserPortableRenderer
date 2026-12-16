@@ -4,6 +4,9 @@
 // PPSSPP's texture replacer reads them, ETC1S counts as opaque.
 
 #include "basisu_transcoder.h"
+extern "C" {
+#include "texpack.h"                     // BPR_IMAGE_MAX_PX
+}
 
 #include <cstdint>
 #include <cstdlib>
@@ -25,7 +28,15 @@ extern "C" uint32_t *bpr_ktx2_decode(const uint8_t *d, size_t n, int level, int 
     basist::ktx2_transcoder t;
     basist::ktx2_image_level_info li;
     if (level < 0 || !open_ktx2(t, d, n) || !t.start_transcoding() || !t.get_image_level_info(li, (uint32_t)level, 0, 0) ||
-        li.m_orig_width > 16384 || li.m_orig_height > 16384)    // as image.c: the transcoder leaves the size unbounded
+        li.m_orig_width > 16384 || li.m_orig_height > 16384 ||    // as image.c: the transcoder leaves the size unbounded
+        (uint64_t)li.m_orig_width * li.m_orig_height > BPR_IMAGE_MAX_PX)
+        return nullptr;
+    // Zstandard: the transcoder allocates the size the level claims before checking it, so it may
+    // claim no more than the level's 4x4 blocks (16 bytes each, UASTC; ETC1S has no such size). One
+    // 2D image a level: open_ktx2 takes no arrays or cube maps.
+    if (t.get_header().m_supercompression_scheme == basist::KTX2_SS_ZSTANDARD &&
+        t.get_level_index()[level].m_uncompressed_byte_length.get_uint64() >
+            (uint64_t)((li.m_orig_width + 3) / 4) * ((li.m_orig_height + 3) / 4) * 16)
         return nullptr;
     const size_t px = (size_t)li.m_orig_width * li.m_orig_height;
     uint32_t *out = px ? static_cast<uint32_t *>(std::malloc(px * 4)) : nullptr;

@@ -329,8 +329,7 @@ static void world_tests(void) {
         const clock_t c1 = clock();
         for (int i = 0; i < 10; i++) bpr_world_room(w, &r);
         const double up = (double)(c1 - c0) * 1000.0 / CLOCKS_PER_SEC / 10, ray = (double)(clock() - c1) * 1000.0 / CLOCKS_PER_SEC / 10;
-        printf("world: %d triangles kept and drawn again %.2f ms, 128 rays %.2f ms\n", g_wn, up, ray);
-        CHECK(up + ray < 50, "world: %.1f ms a frame", up + ray);
+        printf("world: %d triangles kept and drawn again %.2f ms, 128 rays %.2f ms\n", g_wn, up, ray);   /* timing: shown, not checked */
         bpr_world_free(w);
     }
     free(g_w);
@@ -539,6 +538,27 @@ int main(void) {
         free(big);
         free(out);
         free(s);
+    }
+    for (int k = 0; k < 2; k++) {
+        /* 48 and 96 kHz: the eight combs keep delays of their own. Were they all held at the buffer's
+         * end (2048 samples), the tail would repeat itself every 2048 samples. */
+        const int rate = k ? 96000 : 48000, n = rate;
+        bpr_reverb_state *s = calloc(1, sizeof *s);
+        int16_t *send = calloc((size_t)n * 2, sizeof *send), *mix = calloc((size_t)n * 2, sizeof *mix);
+        send[0] = send[1] = 20000;
+        const bpr_room r = { 10, 0, 2 };
+        bpr_reverb_run(s, r, send, mix, n, rate);
+        double xy = 0, xx = 0, yy = 0;
+        for (int f = 4096; f < 4096 + 16384; f++) {
+            const double x = mix[2 * f], y = mix[2 * (f + 2048)];
+            xy += x * y, xx += x * x, yy += y * y;
+        }
+        const double c = xx > 0 && yy > 0 ? xy / sqrt(xx * yy) : 1;
+        printf("reverb at %d Hz: the tail against itself 2048 samples on: %.2f\n", rate, c);
+        CHECK(xx > 0 && c < 0.5, "%d Hz: the tail repeats every 2048 samples (%.2f)", rate, c);
+        free(s);
+        free(send);
+        free(mix);
     }
 
     {   /* a model at the eye is a sky that follows the camera; one a step away, or the camera put

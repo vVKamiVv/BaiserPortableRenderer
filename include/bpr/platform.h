@@ -58,8 +58,16 @@ int bpr_window_closed(void);
 
 /* Play 16-bit stereo at `rate` Hz on the default device. The device thread
  * calls `fill` for `block` frames at a time whenever it needs more. Returns 0
- * if the device opened. */
+ * if the device opened. Returns -1 if it did not, if rate or block is 0 or
+ * less, if fill is NULL, or if sound is already playing (call bpr_audio_stop
+ * first). */
 int bpr_audio_start(int rate, int block, void (*fill)(int16_t *stereo, int frames));
+
+/* Stops the sound bpr_audio_start started and closes the device. Once it
+ * returns, `fill` is not called again. With nothing playing, it does nothing.
+ * Never call start and stop at the same time from different threads, and never
+ * call either from inside `fill`. */
+void bpr_audio_stop(void);
 
 /* The largest rectangle of the PSP's aspect inside a cw x ch area, centred:
  * where the picture goes, black bars around it. */

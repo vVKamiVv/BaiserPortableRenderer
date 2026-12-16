@@ -16,6 +16,11 @@
 /* The most image levels a key can name: hash, hash_1 ... hash_11. */
 #define BPR_PACK_LEVELS 12
 
+/* A pack's files come from anywhere: the largest image it may hold, decoded (8192 x 8192,
+ * 256 MB), and the largest file it may hold, so a few bytes compressed can't claim more. */
+#define BPR_IMAGE_MAX_PX (8192u * 8192u)
+#define BPR_PACK_FILE_MAX ((size_t)BPR_IMAGE_MAX_PX * 4 + (2u << 20))   /* + room for an unpacked PNG's framing */
+
 /* Several packs may be open at once, each with its own textures.ini
  * settings; the functions below take a pack's index, 0 for the first one
  * opened. An index past them stands for no pack: the default settings,
@@ -33,7 +38,8 @@ int bpr_pack_active(void);
 /* Closes them all. */
 void bpr_pack_close(void);
 
-/* A pack file's bytes (from the zip or the folder), malloc'd, or NULL. */
+/* A pack file's bytes (from the zip or the folder), malloc'd, or NULL; NULL too for a file
+ * over BPR_PACK_FILE_MAX. */
 void *bpr_pack_read(int pack, const char *file, size_t *size);
 
 /* fopen for a UTF-8 path, on Windows too. */
@@ -79,9 +85,15 @@ uint32_t bpr_quick_hash(const void *p, uint32_t size, int aligned);
 uint32_t bpr_xxh32(const void *p, size_t n, uint32_t seed);
 uint64_t bpr_xxh64(const void *p, size_t n, uint64_t seed);
 
+/* Whether a PNG may be given to a decoder (SDL's stb_image grows its buffer to whatever the data
+ * inflates to): IHDR first, within BPR_IMAGE_MAX_PX, and its IDAT data inflating to no more than
+ * the rows that size needs. */
+int bpr_png_fits(const uint8_t *d, size_t n);   /* data it can't inflate, or a CgBI chunk: refused */
+
 /* DDS (BC1, BC2, BC3, BC7), KTX2 (Basis ETC1S or UASTC) and ZIM images
  * (image.c, ktx2.cpp): how many levels the file holds (0: not one of these,
- * or broken), and level `level` decoded to 0xAABBGGRR texels, malloc'd. */
+ * or broken), and level `level` decoded to 0xAABBGGRR texels, malloc'd; NULL
+ * for one over BPR_IMAGE_MAX_PX. */
 int bpr_image_levels(const uint8_t *data, size_t n);
 uint32_t *bpr_image_decode(const uint8_t *data, size_t n, int level, int *w, int *h);
 int bpr_ktx2_levels(const uint8_t *data, size_t n);

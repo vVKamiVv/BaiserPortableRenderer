@@ -365,6 +365,10 @@ can be layered.
 - Textures a video was decoded into (below) are left alone unless the pack sets `video`.
 - `dump` saves each decoded texture as a PNG under the name a pack would give it (with several
   packs, under the first one's settings).
+- A pack is read as untrusted input: file sizes, image sizes, how far a PNG's data may inflate,
+  KTX2 levels and the entries per `textures.ini` section are capped, and file names must stay
+  inside the pack. An image over a limit is logged and not used. A `textures.zip` that exists but
+  can't be read refuses the whole pack. [docs/usage.md](docs/usage.md#options) gives the limits.
 
 The rules were learned from PPSSPP's texture replacer and written fresh (`src/texpack.c`,
 `src/image.c`, `src/ktx2.cpp`); xxHash is written from its published spec. The hashes match
@@ -430,7 +434,9 @@ for a launcher's fullscreen setting; F11 or Alt+Enter still leave it.
 
 The same thread turns the keyboard and a gamepad into sceCtrl input (`psp_ctrl_set`); gamepads
 are mapped by position (south = Cross), and the full table is in `platform.h`.
-`bpr_audio_start` plays 16-bit stereo through SDL3, pulling samples from a host callback.
+`bpr_audio_start` plays 16-bit stereo through SDL3, pulling samples from a host callback, and
+`bpr_audio_stop` stops it and closes the device. A second `bpr_audio_start` while sound plays
+returns -1; to change the rate, stop first.
 
 ### Post-processing
 
@@ -648,11 +654,11 @@ their size (its header gives the steps).
 | Test (target) | Covers |
 |---|---|
 | `backend` (`test_backend`) | Primitives to triangles and lines, and which 2D draws map one texel to one pixel (no GPU) |
-| `texpack` (`test_texpack`) | Texture-pack hashes, keys, `textures.ini` and `textures.zip` lookups, levels, `[games]`, several packs at once, DDS and ZIM images |
+| `texpack` (`test_texpack`) | Texture-pack hashes, keys, `textures.ini` and `textures.zip` lookups, levels, `[games]`, several packs at once, DDS and ZIM images, the untrusted-input limits (paths outside the pack, a zip entry too large, a broken `textures.zip`, bad PNGs) |
 | `frames` (`test_frames`) | Matrix blending, drawing a primitive again through other matrices, pairing primitives across frames |
 | `acoustics` (`test_acoustics`) | The geometry-aware reverb: the rays through a closed room, one without a roof, open ground (also seen by a camera pitched down 50 degrees), a street and far walls, a roofed room whose back the camera never sees (and the same without the roof); the kept triangles (drawn again, in and out of view, drawn once, NaN, a new place, past the cap), a camera the game puts in the world matrix that moves and turns, and 60,000 triangles' cost; the view's estimate: distances against a plane's exact ones, a closed box, open ground, both windings, off-screen, overflowing, NaN and degenerate triangles, the worst case's cost; the reverb's tail, its level (a small closed room far louder than a big half-open space), nothing with no decay or all open, bad rates and room values |
 | `upscale` (`test_upscale`) | The upscaling filter: flat textures unchanged at every factor, a straight edge left sharp, a diagonal staircase smoothed, no colour from transparent texels, a gentle ramp smooth and rising, an alpha-0 texture's RGB kept, an odd factor on an odd, non-square size, bad sizes refused |
-| `platform` (`test_platform`) | With SDL3: letterbox maths (a 21:9 picture too) and stick mapping (it opens no window) |
+| `platform` (`test_platform`) | With SDL3: letterbox maths (a 21:9 picture too), stick mapping and `bpr_audio_start` refusing bad arguments (it opens no window or audio device) |
 
 The generated shaders (`ge_dxil.h`, `ge_spirv.h` and the MSL source `ge_msl.h`, and the window's
 `post_dxil.h`, `post_spirv.h` and `post_msl.h`) are checked in under `src/shaders/`. After
@@ -663,8 +669,13 @@ with `python tools/shaders.py dxil` (DXC from the Windows SDK), `python tools/sh
 `spirv-cross`, with resource slots in SDL_GPU's Metal order); `--dxc`, `--glslang` and
 `--spirv-cross` give a tool's path.
 
-CI (`.github/workflows/ci.yml`) builds and runs the unit tests (which open no GPU device) on
-Windows, Ubuntu and macOS (Apple Silicon, `macos-15`) runners. On macOS, CI also runs `bpr_demo`
+`python tools/shaders.py check` fails when a header in `src/shaders/` was not built from the
+current `shaders/*.hlsl`: each header records a SHA-256 hash of its sources.
+
+CI (`.github/workflows/ci.yml`) runs on pushes to `main` and on pull requests, with a token that
+can only read the repository. One job runs `tools/shaders.py check`. The others build and run the
+unit tests (which open no GPU device) on Windows, Ubuntu and macOS (Apple Silicon, `macos-15`)
+runners. On macOS, CI also runs `bpr_demo`
 with `--paths` on Metal (with `BPR_GPU_DEBUG=1`, which turns on SDL's GPU validation, off by
 default): 60 frames under `BPR_CHECK`, every one equal to the software rasterizer's, then 30
 frames at 2x with 4x MSAA and 16x anisotropic filtering, not compared with the software. Both

@@ -26,6 +26,8 @@ int bpr_post_draw(SDL_GPUCommandBuffer *cmd, SDL_GPUDevice *dev, SDL_GPUTexture 
 }
 void psp_ctrl_set(uint32_t buttons, uint8_t ax, uint8_t ay) { (void)buttons; (void)ax; (void)ay; }
 
+static void silence(int16_t *stereo, int frames) { for (int i = 0; i < frames * 2; i++) stereo[i] = 0; }
+
 static int failures;
 
 #define CHECK(cond, ...) \
@@ -54,6 +56,14 @@ int main(void) {
     CHECK(ax == 255 && ay == 128, "full right: %d %d", ax, ay);
     bpr_stick(0, -32768, &ax, &ay);
     CHECK(ax == 128 && ay == 0, "full up is 0 (PSP y grows downwards): %d %d", ax, ay);
+
+    /* Sound: what can't play is refused before any device opens (a block of 0 hung the audio
+     * thread); stopping with nothing playing does nothing. */
+    CHECK(bpr_audio_start(0, 512, silence) == -1, "rate 0 refused");
+    CHECK(bpr_audio_start(48000, 0, silence) == -1, "block 0 refused");
+    CHECK(bpr_audio_start(48000, -512, silence) == -1, "a negative block refused");
+    CHECK(bpr_audio_start(48000, 512, NULL) == -1, "no fill refused");
+    bpr_audio_stop();
 
     if (failures) { fprintf(stderr, "platform: %d failure(s)\n", failures); return 1; }
     puts("platform: all tests passed");

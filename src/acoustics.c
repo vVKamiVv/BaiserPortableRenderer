@@ -14,6 +14,16 @@
 
 static const bpr_room NONE = { 0, 1, 0 };
 
+/* What the room absorbs: its walls ABSORB, what is open all of it. */
+static float absorption(float open) { return (1 - open) * ABSORB + open; }
+
+/* Eyring: RT60 = 0.161 V / (-S ln(1 - a)), with the mean free path 4V / S taken as the mean
+ * distance (size), and what is open as a surface that absorbs all. */
+static float eyring(float size, float open) {
+    const float a = absorption(open);
+    return a < 1 ? fminf(0.04f * size / -logf(1 - a), 8) : 0;
+}
+
 /* Whether the triangle, seen from the camera at the origin, faces up: its normal turned toward
  * the camera within about 45 degrees of up. */
 static int faces_up(const bpr_acv *a, const bpr_acv *b, const bpr_acv *c, const float up[3]) {
@@ -95,10 +105,7 @@ bpr_room bpr_room_estimate(const bpr_acv *v, int n, int width, int height, const
     bpr_room r;
     r.open = 1.0f - (float)hits / (float)points;
     r.size = sum / (float)hits;
-    /* Eyring: RT60 = 0.161 V / (-S ln(1 - a)), with the mean free path 4V / S taken as the mean
-     * distance, and what is open as a surface that absorbs all. */
-    const float a = (1 - r.open) * ABSORB + r.open;
-    r.decay = a < 1 ? fminf(0.04f * r.size / -logf(1 - a), 8) : 0;
+    r.decay = eyring(r.size, r.open);
     return r;
 }
 
@@ -625,7 +632,6 @@ static float ray_tri(const float o[3], const float d[3], const float *p) {
     return t > 1e-4f ? t : -1;
 }
 
-/* Whether p, met along d, faces up: its normal turned toward the ray within about 45 degrees of +y. */
 /* Whether the ray d met triangle p from above: the side it met faces up (within 45 degrees). */
 static int floor_met(const float *p, const float d[3], const float up[3]) {
     const float e1[3] = { p[3] - p[0], p[4] - p[1], p[5] - p[2] }, e2[3] = { p[6] - p[0], p[7] - p[1], p[8] - p[2] };
@@ -804,8 +810,7 @@ int bpr_world_room(bpr_world *w, bpr_room *r) {
     }
     r->open = 1.0f - (float)hits / counted;
     r->size = sum / (float)hits;
-    const float a = (1 - r->open) * ABSORB + r->open;
-    r->decay = a < 1 ? fminf(0.04f * r->size / -logf(1 - a), 8) : 0;
+    r->decay = eyring(r->size, r->open);
     return 1;
 }
 
@@ -830,12 +835,14 @@ void bpr_reverb_run(bpr_reverb_state *s, bpr_room r, const int16_t *send, int16_
     }
     const float open = r.open >= 0 && r.open <= 1 ? r.open : 1;      /* NaN: open */
     const float decay = isfinite(r.decay) && r.decay > 0 ? r.decay : 0;
-    const float k = (float)rate / 44100.0f;  /* Freeverb's delays are for 44.1 kHz */
+    /* Freeverb's delays are for 44.1 kHz, scaled to the rate up to 48 kHz; above, 48 kHz's: shorter
+     * in time, but each still its own (scaled further, all would meet the buffers' end as one). */
+    const float k = fminf((float)rate, 48000.0f) / 44100.0f;
     int cl[2][8], al[2][4];
     float g[2][8];
     for (int ch = 0; ch < 2; ch++) {
         for (int i = 0; i < 8; i++) {
-            cl[ch][i] = delay(COMB[i] + ch * SPREAD, k, 2048);     /* up to 48 kHz in full */
+            cl[ch][i] = delay(COMB[i] + ch * SPREAD, k, 2048);
             /* the feedback that takes the comb's loop down 60 dB in the decay time */
             g[ch][i] = decay > 0 ? fminf(powf(10.0f, -3.0f * (float)cl[ch][i] / ((float)rate * decay)), 0.999f) : 0;
         }
@@ -845,7 +852,7 @@ void bpr_reverb_run(bpr_reverb_state *s, bpr_room r, const int16_t *send, int16_
      * surface round the listener at the room's size, a its absorption with what is open taking all
      * (Sabine's reverberant field, 4 / R). A small closed room is loud (a closed 6.6 m room about
      * 0.75), a hall less, open ground next to nothing; no decay: nothing comes back. */
-    const float size = isfinite(r.size) && r.size > 0 ? r.size : 0, ab = (1 - open) * ABSORB + open;
+    const float size = isfinite(r.size) && r.size > 0 ? r.size : 0, ab = absorption(open);
     const float rc = 4 * 3.14159265f * size * size * ab / fmaxf(1 - ab, 1e-6f);
     const float wet = decay > 0 && ab < 1 ? fminf(1, 10 / sqrtf(fmaxf(rc, 1e-6f))) : 0;
     const float damp = 0.2f;

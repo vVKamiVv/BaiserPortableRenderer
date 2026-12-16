@@ -161,7 +161,8 @@ int main(int argc, char **argv) {
 | `bpr_window_open(title, scale)` | Main | Opens a resizable window `scale` times 480 x 272. With `scale` 0, the largest whole multiple that fits in 70% of the primary display's usable height (2 if that height is unknown). Returns 0 on success; -1 if the window or its GPU device could not be made, after undoing everything so the host can fall back to another window, or if `bpr_backend.init` has already succeeded |
 | `bpr_window_run(quit)` | Main | Reads input and presents pictures until the window is closed or `quit` (which may be NULL) returns nonzero |
 | `bpr_window_closed()` | Any | Nonzero once the window has closed. The game's thread can poll it to stop |
-| `bpr_audio_start(rate, block, fill)` | Any | Opens the default audio device for 16-bit stereo at `rate` Hz. SDL's audio thread calls `fill(stereo, frames)` for `block` frames at a time. Returns 0 if the device opened, -1 if not |
+| `bpr_audio_start(rate, block, fill)` | Any | Opens the default audio device for 16-bit stereo at `rate` Hz. SDL's audio thread calls `fill(stereo, frames)` for `block` frames at a time. Returns 0 if the device opened. Returns -1 if it did not, if `rate` or `block` is 0 or less, if `fill` is NULL, or if sound is already playing (call `bpr_audio_stop` first) |
+| `bpr_audio_stop()` | Any | Stops the sound `bpr_audio_start` started and closes the device. Once it returns, `fill` is not called again. With nothing playing, it does nothing. Afterwards, `bpr_audio_start` can open the device again. Never call the two at the same time from different threads, and never call either from inside `fill` |
 
 Create the game's thread with a 16 MiB stack. psprecomp gives each guest thread a 16 MiB host
 stack, and its boot thread is whichever thread calls `psp_threadman_reset`, which here is the
@@ -259,6 +260,22 @@ rules, so a pack made for PPSSPP works unchanged. A host can look for one where 
 (`memstick/PSP/TEXTURES/<disc ID>`) and let the player choose another folder. Pack images are kept
 in GPU memory within `BPR_PACK_MB` (512 MB by default). Pack images replace textures only on the
 GPU; the software rasterizer and `BPR_CHECK` use the game's original textures.
+
+A pack is read as untrusted input, so a small compressed file can't claim gigabytes of memory:
+
+- A pack file is at most 258 MB (256 MB, the largest decoded image, plus 2 MB). A larger file is
+  not read.
+- An image's header may give at most 8192 x 8192 pixels in all. A PNG's compressed data may not
+  inflate to more than the rows its header names.
+- A decoded image, all its mip levels together, may be no larger than `BPR_PACK_MB`, and never
+  larger than 1 GB, whatever `BPR_PACK_MB` is.
+- `[hashranges]`, `[reducehashranges]` and `[filtering]` take at most 65536 entries each.
+- File names in `textures.ini` and its `[games]` file must stay inside the pack: no `..`, no drive
+  letter, no absolute path.
+- A `textures.zip` that exists but can't be read refuses the whole pack. BPR does not fall back to
+  the folder's loose files.
+
+Each refused image is logged.
 
 ## Widescreen
 
