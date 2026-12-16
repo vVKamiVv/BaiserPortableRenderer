@@ -180,15 +180,19 @@ static void draw_picture(SDL_GPUCommandBuffer *cmd, SDL_GPUDevice *dev, SDL_GPUT
 }
 
 /* Black, then the PSP picture scaled into the swapchain with its aspect. */
-static void present(int filter) {
+static int present(int filter) {
     static uint32_t px[W * H];
+    if (SDL_GetWindowFlags(g_win) & SDL_WINDOW_MINIMIZED) return 0;   /* nothing shows: no GPU work */
     SDL_GPUCommandBuffer *cmd = SDL_AcquireGPUCommandBuffer(g_dev);
-    if (!cmd) return;
+    if (!cmd) return 0;
     SDL_GPUTexture *sw;
     Uint32 sw_w, sw_h;
-    if (!SDL_WaitAndAcquireGPUSwapchainTexture(cmd, g_win, &sw, &sw_w, &sw_h) || !sw) {
+    const int got = SDL_WaitAndAcquireGPUSwapchainTexture(cmd, g_win, &sw, &sw_w, &sw_h);
+    if (!got || !sw) {
+        static int told;
+        if (!got && !told) { told = 1; SDL_Log("bpr: no swapchain texture: %s", SDL_GetError()); }
         SDL_SubmitGPUCommandBuffer(cmd);        /* minimised: nothing to draw into */
-        return;
+        return 0;
     }
     /* The GPU backend's picture when it drew the shown framebuffer (with
      * frames in between, the newest one drawn again for now), else guest
@@ -221,6 +225,26 @@ static void present(int filter) {
                      x, y, w, h, filter, &g_big, &g_big_w);
     }
     SDL_SubmitGPUCommandBuffer(cmd);
+    return 1;
+}
+
+SDL_GPUDevice *bpr_gpu_device_create(void) {
+    const SDL_PropertiesID pr = SDL_CreateProperties();
+    SDL_SetBooleanProperty(pr, SDL_PROP_GPU_DEVICE_CREATE_SHADERS_DXIL_BOOLEAN, true);
+    SDL_SetBooleanProperty(pr, SDL_PROP_GPU_DEVICE_CREATE_SHADERS_SPIRV_BOOLEAN, true);
+    SDL_SetBooleanProperty(pr, SDL_PROP_GPU_DEVICE_CREATE_SHADERS_MSL_BOOLEAN, true);
+    SDL_SetBooleanProperty(pr, SDL_PROP_GPU_DEVICE_CREATE_PREFERLOWPOWER_BOOLEAN,
+                           SDL_getenv("BPR_LOW_POWER") && SDL_getenv("BPR_LOW_POWER")[0] == '1');
+    SDL_SetBooleanProperty(pr, SDL_PROP_GPU_DEVICE_CREATE_DEBUGMODE_BOOLEAN,
+                           SDL_getenv("BPR_GPU_DEBUG") && SDL_getenv("BPR_GPU_DEBUG")[0] == '1');
+    SDL_GPUDevice *dev = SDL_CreateGPUDeviceWithProperties(pr);
+    if (!dev && !SDL_getenv("SDL_GPU_DRIVER")) {
+        SDL_Log("bpr: %s; trying Vulkan", SDL_GetError());
+        SDL_SetStringProperty(pr, SDL_PROP_GPU_DEVICE_CREATE_NAME_STRING, "vulkan");
+        dev = SDL_CreateGPUDeviceWithProperties(pr);
+    }
+    SDL_DestroyProperties(pr);
+    return dev;
 }
 
 int bpr_window_open(const char *title, int scale) {
@@ -241,22 +265,7 @@ int bpr_window_open(const char *title, int scale) {
     }
     g_win = SDL_CreateWindow(title ? title : "psprecomp", W * scale, H * scale,
                              SDL_WINDOW_RESIZABLE | SDL_WINDOW_HIGH_PIXEL_DENSITY);
-    /* BPR_LOW_POWER=1: the low-power GPU where there are two, as the backend's own device. */
-    const SDL_PropertiesID pr = SDL_CreateProperties();
-    SDL_SetBooleanProperty(pr, SDL_PROP_GPU_DEVICE_CREATE_SHADERS_SPIRV_BOOLEAN, true);
-    SDL_SetBooleanProperty(pr, SDL_PROP_GPU_DEVICE_CREATE_SHADERS_DXIL_BOOLEAN, true);
-    SDL_SetBooleanProperty(pr, SDL_PROP_GPU_DEVICE_CREATE_SHADERS_MSL_BOOLEAN, true);
-    SDL_SetBooleanProperty(pr, SDL_PROP_GPU_DEVICE_CREATE_PREFERLOWPOWER_BOOLEAN,
-                           SDL_getenv("BPR_LOW_POWER") && SDL_getenv("BPR_LOW_POWER")[0] == '1');
-    /* SDL's validation (on macOS Apple's Metal validation layer) only with BPR_GPU_DEBUG=1. */
-    SDL_SetBooleanProperty(pr, SDL_PROP_GPU_DEVICE_CREATE_DEBUGMODE_BOOLEAN,
-                           SDL_getenv("BPR_GPU_DEBUG") && SDL_getenv("BPR_GPU_DEBUG")[0] == '1');
-    g_dev = g_win ? SDL_CreateGPUDeviceWithProperties(pr) : NULL;
-    if (g_win && !g_dev && !SDL_getenv("SDL_GPU_DRIVER")) {    /* as in backend.c: Vulkan when D3D12 fails */
-        SDL_SetStringProperty(pr, SDL_PROP_GPU_DEVICE_CREATE_NAME_STRING, "vulkan");
-        g_dev = SDL_CreateGPUDeviceWithProperties(pr);
-    }
-    SDL_DestroyProperties(pr);
+    g_dev = g_win ? bpr_gpu_device_create() : NULL;
     if (g_dev && SDL_ClaimWindowForGPUDevice(g_dev, g_win)) {
         SDL_SetGPUSwapchainParameters(g_dev, g_win, SDL_GPU_SWAPCHAINCOMPOSITION_SDR, SDL_GPU_PRESENTMODE_VSYNC);
         const SDL_GPUTextureCreateInfo ti = { .type = SDL_GPU_TEXTURETYPE_2D, .format = SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM,
@@ -284,7 +293,7 @@ int bpr_window_open(const char *title, int scale) {
         SDL_DestroyGPUDevice(g_dev);           /* also releases the window it claimed */
     }
     if (g_win) SDL_DestroyWindow(g_win);
-    SDL_Quit();
+    SDL_QuitSubSystem(SDL_INIT_VIDEO | SDL_INIT_GAMEPAD);     /* not audio a host started */
     g_win = NULL; g_dev = NULL; g_tex = NULL; g_tb = NULL;
     return -1;
 }
@@ -340,7 +349,14 @@ void bpr_window_run(int (*quit)(void)) {
                 if (!pad) pad = SDL_OpenGamepad(e.gdevice.which);
                 break;
             case SDL_EVENT_GAMEPAD_REMOVED:
-                if (pad && SDL_GetGamepadID(pad) == e.gdevice.which) { SDL_CloseGamepad(pad); pad = NULL; }
+                if (pad && SDL_GetGamepadID(pad) == e.gdevice.which) {
+                    SDL_CloseGamepad(pad);
+                    pad = NULL;
+                    int n = 0;          /* another one still plugged in takes over */
+                    SDL_JoystickID *ids = SDL_GetGamepads(&n);
+                    for (int i = 0; ids && i < n && !pad; i++) pad = SDL_OpenGamepad(ids[i]);
+                    SDL_free(ids);
+                }
                 break;
             case SDL_EVENT_KEY_DOWN:
                 if (e.key.repeat) break;
@@ -374,8 +390,8 @@ void bpr_window_run(int (*quit)(void)) {
             if (pacing && shown != ~0ull && v > shown + 1) g_unshown += (unsigned)(v - shown - 1);
             shown = v;
             shown_at = SDL_GetTicks();
-            present(filter);
-            if (pacing) pace();
+            if (!present(filter)) SDL_Delay(10);   /* minimised: no vsync to wait on */
+            else if (pacing) pace();
         } else {
             SDL_Delay(1);       /* nothing new to show: about a millisecond, so input and frames stay prompt */
         }
@@ -448,6 +464,7 @@ int bpr_window_closed(void) { return SDL_GetAtomicInt(&g_closed) != 0; }
 static void (*g_fill)(int16_t *, int);
 static int g_block;
 static int16_t *g_pcm;
+static SDL_AudioStream *g_stream;
 
 static void SDLCALL audio_more(void *unused, SDL_AudioStream *s, int need, int total) {
     (void)unused; (void)total;
@@ -458,17 +475,34 @@ static void SDLCALL audio_more(void *unused, SDL_AudioStream *s, int need, int t
 }
 
 int bpr_audio_start(int rate, int block, void (*fill)(int16_t *stereo, int frames)) {
+    if (rate <= 0 || block <= 0 || !fill || g_stream) return -1;   /* block 0 would loop forever */
     if (!SDL_InitSubSystem(SDL_INIT_AUDIO)) return -1;
     g_fill = fill;
     g_block = block;
     g_pcm = SDL_malloc((size_t)block * 4);
-    if (!g_pcm) return -1;
+    if (!g_pcm) { SDL_QuitSubSystem(SDL_INIT_AUDIO); return -1; }
     char frames[16];
     SDL_snprintf(frames, sizeof frames, "%d", block);
     SDL_SetHint(SDL_HINT_AUDIO_DEVICE_SAMPLE_FRAMES, frames);   /* the device asks a block at a time */
     const SDL_AudioSpec spec = { SDL_AUDIO_S16, 2, rate };
     SDL_AudioStream *s = SDL_OpenAudioDeviceStream(SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK, &spec, audio_more, NULL);
-    if (!s) { SDL_Log("bpr: no audio device: %s", SDL_GetError()); return -1; }
+    if (!s) {
+        SDL_Log("bpr: no audio device: %s", SDL_GetError());
+        SDL_free(g_pcm);
+        g_pcm = NULL;
+        SDL_QuitSubSystem(SDL_INIT_AUDIO);
+        return -1;
+    }
+    g_stream = s;
     SDL_ResumeAudioStreamDevice(s);
     return 0;
+}
+
+void bpr_audio_stop(void) {
+    if (!g_stream) return;
+    SDL_DestroyAudioStream(g_stream);   /* the device thread is done with fill once it returns */
+    g_stream = NULL;
+    SDL_free(g_pcm);
+    g_pcm = NULL;
+    SDL_QuitSubSystem(SDL_INIT_AUDIO);
 }

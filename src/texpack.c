@@ -125,11 +125,15 @@ typedef struct { uint64_t ck; uint32_t h; int nlev; char *file[BPR_PACK_LEVELS];
 /* src: 0 a root file, 1 textures.ini, 2 the [games] file. seq: later wins. */
 typedef struct { uint64_t ck; uint32_t h; int level, seq, src; char *file; } named;
 typedef struct { uint64_t ck; uint32_t h; int mode; } filt;
+/* [hashranges], [reducehashranges] and [filtering] entries a pack may hold each: each is looked
+ * through for every texture keyed, so a pack can't stall a game with millions. */
+#define MAX_ENTRIES 65536
+
 typedef struct { uint32_t addr; int w, h, nw, nh; } hrange;
 typedef struct { int w, h; float v; } rrange;
 
 typedef struct {
-    int active, hash, ignore_addr, reduce, video, skip_dxt1[2];
+    int hash, ignore_addr, reduce, video, skip_dxt1[2];
     char *dir;
     mz_zip_archive zip;
     int in_zip;                 /* textures.zip opened: it wins over the folder */
@@ -160,6 +164,21 @@ static char *dup(const char *s) {
 static named *g_named;
 static int g_nnamed, g_cnamed;
 
+static void free_named(void) {
+    for (int i = 0; i < g_nnamed; i++) free(g_named[i].file);
+    free(g_named);
+    g_named = NULL;
+    g_nnamed = g_cnamed = 0;
+}
+
+/* A name from the pack's ini, made a path inside the pack (backslashes as slashes), or 0 when
+ * it would leave it: "..", an absolute path, a drive. */
+static int inside_pack(char *f) {
+    for (char *c = f; *c; c++)
+        if (*c == '\\') *c = '/';
+    return !(strstr(f, "../") || strcmp(f, "..") == 0 || *f == '/' || strchr(f, ':'));
+}
+
 static int g_src;                               /* where add_named's entries come from */
 
 static void add_named(uint64_t ck, uint32_t h, int level, const char *file) {
@@ -172,9 +191,7 @@ static void add_named(uint64_t ck, uint32_t h, int level, const char *file) {
     }
     char *f = dup(file);
     if (!f) return;
-    for (char *c = f; *c; c++)
-        if (*c == '\\') *c = '/';
-    if (strstr(f, "../") || strcmp(f, "..") == 0 || *f == '/' || strchr(f, ':')) { free(f); return; }   /* inside the pack only */
+    if (!inside_pack(f)) { free(f); return; }
     g_named[g_nnamed] = (named){ ck, h, level, g_nnamed, g_src, f };
     g_nnamed++;
 }
@@ -222,10 +239,7 @@ static void build_aliases(void) {
         if (!a.nlev) a.file[a.nlev++] = dup("");            /* no level 0: left alone */
         if (a.file[0]) g->a[g->na++] = a;
     }
-    for (int i = 0; i < g_nnamed; i++) free(g_named[i].file);
-    free(g_named);
-    g_named = NULL;
-    g_nnamed = g_cnamed = 0;
+    free_named();
 }
 
 /* "hash[_level]" as PPSSPP reads it: up to 16 hex digits of cache key, up to
@@ -276,6 +290,7 @@ static void parse_hashrange(const char *k, const char *v) {
     unsigned int a, w, h, nw, nh;
     if (sscanf(k, "%x , %u , %u", &a, &w, &h) != 3 || sscanf(v, "%u , %u", &nw, &nh) != 2) return;
     if (nw > w || nh > h || !nw || !nh) return;     /* bigger than the texture, or empty: ignored */
+    if (g->nr >= MAX_ENTRIES) return;
     hrange *r = realloc(g->r, (size_t)(g->nr + 1) * sizeof *g->r);
     if (!r) return;
     g->r = r;
@@ -285,7 +300,9 @@ static void parse_hashrange(const char *k, const char *v) {
 static void parse_reducerange(const char *k, const char *v) {
     unsigned int w, h;
     float f;
-    if (sscanf(k, "%u , %u", &w, &h) != 2 || sscanf(v, "%f", &f) != 1 || f == 0.0f) return;
+    if (sscanf(k, "%u , %u", &w, &h) != 2 || sscanf(v, "%f", &f) != 1) return;
+    if (!(f > 0.0f && f <= 1.0f)) return;       /* a part of the texture; not NaN, nothing past it */
+    if (g->nrr >= MAX_ENTRIES) return;
     rrange *rr = realloc(g->rr, (size_t)(g->nrr + 1) * sizeof *g->rr);
     if (!rr) return;
     g->rr = rr;
@@ -298,6 +315,7 @@ static void parse_filter(const char *k, const char *v) {
     if (!parse_hash(k, &ck, &h, NULL)) return;
     const int mode = same_nocase(v, "nearest") ? 1 : same_nocase(v, "linear") ? 2 : same_nocase(v, "auto") ? 0 : -1;
     if (mode < 0) return;
+    if (g->nf >= MAX_ENTRIES) return;
     filt *nf = realloc(g->f, (size_t)(g->nf + 1) * sizeof *g->f);
     if (!nf) return;
     g->f = nf;
@@ -387,10 +405,7 @@ static void drop(pack *p) {
     free(p->dir);
     if (p->in_zip) mz_zip_reader_end(&p->zip);
     free(p);
-    for (int i = 0; i < g_nnamed; i++) free(g_named[i].file);
-    free(g_named);
-    g_named = NULL;
-    g_nnamed = g_cnamed = 0;
+    free_named();
     g = &none;
 }
 
@@ -416,7 +431,14 @@ FILE *bpr_fopen(const char *path, const char *mode) {
 /* A file of g, the pack being opened or looked up in. */
 static void *read_file(const char *file, size_t *size) {
     *size = 0;
-    if (g->in_zip) return mz_zip_reader_extract_file_to_heap(&g->zip, file, size, 0);   /* names: any case */
+    if (g->in_zip) {                    /* names: any case; the size it claims checked before it is unpacked */
+        mz_uint32 i;
+        mz_zip_archive_file_stat st;
+        if (!mz_zip_reader_locate_file_v2(&g->zip, file, NULL, 0, &i) || !mz_zip_reader_file_stat(&g->zip, i, &st) ||
+            st.m_uncomp_size > BPR_PACK_FILE_MAX)
+            return NULL;
+        return mz_zip_reader_extract_to_heap(&g->zip, i, size, 0);
+    }
     if (!g->dir) return NULL;
     char path[1024];
     snprintf(path, sizeof path, "%s/%s", g->dir, file);
@@ -424,7 +446,7 @@ static void *read_file(const char *file, size_t *size) {
     if (!f) return NULL;
     void *d = NULL;
     long n = fseek(f, 0, SEEK_END) == 0 ? ftell(f) : -1;
-    if (n >= 0 && fseek(f, 0, SEEK_SET) == 0 && (d = malloc((size_t)n + 1)) != NULL) {
+    if (n >= 0 && (unsigned long)n <= BPR_PACK_FILE_MAX && fseek(f, 0, SEEK_SET) == 0 && (d = malloc((size_t)n + 1)) != NULL) {
         if (fread(d, 1, (size_t)n, f) == (size_t)n) *size = (size_t)n;
         else { free(d); d = NULL; }
     }
@@ -457,6 +479,10 @@ int bpr_pack_open(const char *dir, const char *const *root, int nroot, const cha
     snprintf(path, sizeof path, "%s/textures.zip", dir);
     g->dir = dup(dir);
     g->in_zip = mz_zip_reader_init_file(&g->zip, path, 0);   /* miniz opens UTF-8 paths on Windows itself */
+    if (!g->in_zip) {                   /* there but broken (a download cut short): not the folder instead */
+        FILE *z = bpr_fopen(path, "rb");
+        if (z) { fclose(z); *error = "textures.zip can't be read"; drop(p); return -1; }
+    }
     g_src = 0;
     if (g->in_zip) {                                     /* the zip's root, not the folder's */
         const mz_uint n = mz_zip_reader_get_num_files(&g->zip);
@@ -471,6 +497,7 @@ int bpr_pack_open(const char *dir, const char *const *root, int nroot, const cha
     int r = load_ini("textures.ini", 1, game_id, game, sizeof game, error);
     if (r == 1 && g->in_zip) { *error = "textures.zip has no textures.ini"; r = -1; }
     if (r == 0 && *game && strcmp(game, "true") != 0 && !same_nocase(game, "textures.ini")) {
+        if (!inside_pack(game)) { *error = "textures.ini: the [games] file is outside the pack"; drop(p); return -1; }
         r = load_ini(game, 2, NULL, NULL, 0, error);
         if (r == 1) { *error = "textures.ini: the [games] file is missing"; r = -1; }
     }
@@ -478,7 +505,6 @@ int bpr_pack_open(const char *dir, const char *const *root, int nroot, const cha
     if (g->hash == HASH_QUICK) g->ignore_addr = g->reduce = 0;     /* both need a safer hash */
     build_aliases();
     if (r == 1 && !g->na) { *error = "no textures.ini and no hash-named images"; drop(p); return -1; }
-    g->active = 1;
     g_packs[g_npacks++] = p;
     return 0;
 }
@@ -593,7 +619,6 @@ const char *const *bpr_pack_find(int pack, uint64_t cachekey, uint32_t hash, int
     use(pack);
     *filter = 0;
     *nlev = 0;
-    if (!g->active) return NULL;
     lookup_range((uint32_t)(cachekey >> 32), *w, *h, w, h);
     if (g->ignore_addr) cachekey &= 0xFFFFFFFFull;
     const alias *a = find_alias(cachekey, hash);

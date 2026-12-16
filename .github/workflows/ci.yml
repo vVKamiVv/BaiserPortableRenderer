@@ -2,8 +2,17 @@ name: CI
 on:
   push:
     branches: [main]
+  pull_request:
   workflow_dispatch:
+permissions:
+  contents: read                        # pull requests run with a token that can only read
 jobs:
+  # The committed shader headers against shaders/*.hlsl: a shader changed without its headers fails.
+  shaders:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: python3 tools/shaders.py check
   build-test:
     name: ${{ matrix.os }}
     runs-on: ${{ matrix.os }}

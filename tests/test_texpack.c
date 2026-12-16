@@ -88,6 +88,38 @@ static int write_ini_at(const char *path, const char *text) {
 
 static int write_ini(const char *text) { return write_ini_at("textures.ini", text); }
 
+/* A PNG chunk appended at png + *n (length, type, data, CRC). */
+static void chunk(uint8_t *png, size_t *n, const char *type, const uint8_t *data, uint32_t len) {
+    uint8_t *c = png + *n;
+    c[0] = (uint8_t)(len >> 24); c[1] = (uint8_t)(len >> 16); c[2] = (uint8_t)(len >> 8); c[3] = (uint8_t)len;
+    memcpy(c + 4, type, 4);
+    if (len) memcpy(c + 8, data, len);
+    const mz_ulong crc = mz_crc32(mz_crc32(0, NULL, 0), c + 4, len + 4);
+    c[8 + len] = (uint8_t)(crc >> 24); c[9 + len] = (uint8_t)(crc >> 16); c[10 + len] = (uint8_t)(crc >> 8); c[11 + len] = (uint8_t)crc;
+    *n += 12 + len;
+}
+
+/* A w x h 8-bit RGBA PNG whose IDAT is `raw` (rows with filter bytes) zlib-packed, maybe with a
+ * chunk named `first` before IHDR or `after` after it. */
+static size_t make_png(uint8_t *png, uint32_t w, uint32_t h, const uint8_t *raw, size_t raw_n, const char *first,
+                       const char *after) {
+    static const uint8_t junk[8] = { 0, 0, 0, 1, 0, 0, 0, 1 };
+    size_t n = 8;
+    memcpy(png, "\x89PNG\r\n\x1a\n", 8);
+    if (first) chunk(png, &n, first, junk, 8);
+    uint8_t ihdr[13] = { (uint8_t)(w >> 24), (uint8_t)(w >> 16), (uint8_t)(w >> 8), (uint8_t)w,
+                         (uint8_t)(h >> 24), (uint8_t)(h >> 16), (uint8_t)(h >> 8), (uint8_t)h, 8, 6, 0, 0, 0 };
+    chunk(png, &n, "IHDR", ihdr, 13);
+    if (after) chunk(png, &n, after, junk, 0);
+    mz_ulong zn = (mz_ulong)mz_compressBound((mz_ulong)raw_n);
+    uint8_t *z = malloc(zn);
+    mz_compress(z, &zn, raw, (mz_ulong)raw_n);
+    chunk(png, &n, "IDAT", z, (uint32_t)zn);
+    free(z);
+    chunk(png, &n, "IEND", NULL, 0);
+    return n;
+}
+
 int main(void) {
     ram = malloc(RAM_SIZE);
     if (!ram) return 1;
@@ -220,6 +252,31 @@ int main(void) {
     remove("nohash.ini");
     remove("textures.ini");
 
+    /* reduceHash: a part between 0 and 1 is kept; past it (or 0 or below) the default half, so
+     * the hash never reads past the texture. Names that leave the pack are refused. */
+    CHECK(write_ini("[options]\nhash = xxh32\nreduceHash = true\n"
+                    "[reducehashranges]\n64,64 = 4.0\n32,32 = -1\n16,16 = 0.25\n"
+                    "[hashes]\n"
+                    "0e0000000000000000000005 = ../up.png\n0e0000000000000000000006 = C:/drive.png\n"
+                    "0e0000000000000000000007 = /root.png\n0e0000000000000000000008 = sub\\..\\..\\up.png\n"
+                    "0e0000000000000000000009 = sub/ok.png\n"), "write ini");
+    CHECK(bpr_pack_open(".", NULL, 0, NULL, &err) == 0, "reduce pack opens: %s", err ? err : "");
+    st = tex(RAM_BASE, 64, 64, 64, PSP_TPSM_8888);
+    CHECK(counts(&st, 0, 100) && !counts(&st, 0, 9000), "reduce 4.0: the default half, not four textures' worth");
+    st = tex(RAM_BASE, 32, 32, 32, PSP_TPSM_8888);
+    CHECK(counts(&st, 0, 100) && !counts(&st, 0, 2100), "reduce -1: the default half");
+    st = tex(RAM_BASE, 16, 16, 16, PSP_TPSM_8888);
+    CHECK(counts(&st, 0, 200) && !counts(&st, 0, 300), "reduce 0.25: a quarter");
+    CHECK(!find(0x0E00000000000000ull, 5u, &filter) && !find(0x0E00000000000000ull, 6u, &filter) &&
+          !find(0x0E00000000000000ull, 7u, &filter) && !find(0x0E00000000000000ull, 8u, &filter),
+          "names outside the pack are refused");
+    f = find(0x0E00000000000000ull, 9u, &filter);
+    CHECK(f && !strcmp(f, "sub/ok.png"), "a name inside it is kept");
+    bpr_pack_close();
+    CHECK(write_ini("[options]\nhash = xxh32\n[games]\nULUS10432 = ../outside.ini\n"), "write ini");
+    CHECK(bpr_pack_open(".", NULL, 0, "ULUS10432", &err) != 0 && strstr(err, "outside"), "a [games] file outside the pack is refused");
+    remove("textures.ini");
+
     /* textures.zip wins over the folder: its root's hash-named files, any case. */
     mz_zip_archive zip;
     memset(&zip, 0, sizeof zip);
@@ -245,6 +302,29 @@ int main(void) {
     mz_zip_writer_end(&zip);
     CHECK(bpr_pack_open(".", NULL, 0, NULL, &err) != 0 && strstr(err, "no textures.ini"), "a zip needs textures.ini");
     remove("textures.zip");
+
+    /* A zip file that unpacks past BPR_PACK_FILE_MAX (zeros: a few hundred KB packed) isn't
+     * unpacked; one cut short (or not a zip) refuses the pack, not the folder beside it instead. */
+    {
+        const size_t big_n = BPR_PACK_FILE_MAX + 1;
+        uint8_t *big = calloc(big_n, 1);
+        memset(&zip, 0, sizeof zip);
+        CHECK(big && mz_zip_writer_init_file(&zip, "textures.zip", 0) &&
+              mz_zip_writer_add_mem(&zip, "textures.ini", zini, sizeof zini - 1, 0) &&
+              mz_zip_writer_add_mem(&zip, "big.png", big, big_n, MZ_BEST_SPEED) &&
+              mz_zip_writer_finalize_archive(&zip), "write a zip with a large file");
+        mz_zip_writer_end(&zip);
+        free(big);
+        CHECK(bpr_pack_open(".", NULL, 0, NULL, &err) == 0, "large-file zip opens: %s", err ? err : "");
+        d = bpr_pack_read(0, "big.png", &n);
+        CHECK(!d, "a file past the limit isn't unpacked");
+        free(d);
+        bpr_pack_close();
+        CHECK(write_file("textures.zip", "PK\x03\x04 cut short", 15) && write_ini(zini), "write a broken zip");
+        CHECK(bpr_pack_open(".", NULL, 0, NULL, &err) != 0 && strstr(err, "textures.zip"), "a broken textures.zip is refused");
+        remove("textures.zip");
+        remove("textures.ini");
+    }
 
     /* Two packs: each keys a texture with its own settings, the first that
      * names it wins, and the second still has what only it names. */
@@ -302,6 +382,35 @@ int main(void) {
     CHECK(!bpr_image_decode(dds, sizeof dds - 1, 1, &iw, &ih), "a cut-short DDS is refused");
     put32(dds + 28, 0xFFFFFFFFu);
     CHECK(bpr_image_levels(dds, sizeof dds) == 0, "a DDS with a negative level count is refused");
+    put32(dds + 28, 1);
+    put32(dds + 12, 16384);
+    put32(dds + 16, 16384);
+    CHECK(bpr_image_levels(dds, sizeof dds) == 0, "a DDS past BPR_IMAGE_MAX_PX is refused");
+
+    /* PNG, checked before SDL's decoder sees it: IHDR first, within the pixel limit, and data that
+     * inflates to no more than the rows IHDR names (the decoder grows its buffer to whatever it is). */
+    {
+        static uint8_t png[1 << 16];
+        uint8_t rows[2 * (1 + 2 * 4)] = { 0 };
+        size_t pn = make_png(png, 2, 2, rows, sizeof rows, NULL, NULL);
+        CHECK(bpr_png_fits(png, pn), "a 2x2 PNG fits");
+        png[33 + 8] = 0x88;             /* the IDAT's zlib header: a 64 KB window, which stb takes */
+        png[33 + 9] = 0x1C;
+        CHECK(!bpr_png_fits(png, pn), "data this can't inflate is refused");
+        pn = make_png(png, 2, 2, rows, sizeof rows, NULL, NULL);
+        png[33] = 0x3F, png[34] = png[35] = png[36] = 0xFF;   /* the IDAT claims 1 GB the file doesn't hold */
+        CHECK(!bpr_png_fits(png, pn), "a chunk past the file's end is refused");
+        pn = make_png(png, 2, 2, rows, sizeof rows, "CgBI", NULL);
+        CHECK(!bpr_png_fits(png, pn), "a chunk before IHDR is refused");
+        pn = make_png(png, 2, 2, rows, sizeof rows, NULL, "CgBI");
+        CHECK(!bpr_png_fits(png, pn), "a CgBI chunk after IHDR is refused");
+        pn = make_png(png, 16384, 16384, rows, sizeof rows, NULL, NULL);
+        CHECK(!bpr_png_fits(png, pn), "a PNG past BPR_IMAGE_MAX_PX is refused");
+        uint8_t *zeros = calloc(1u << 20, 1);
+        pn = make_png(png, 1, 1, zeros, 1u << 20, NULL, NULL);
+        free(zeros);
+        CHECK(pn < sizeof png && !bpr_png_fits(png, pn), "a 1x1 PNG whose data inflates to 1 MB is refused");
+    }
 
     /* ZIM: RGBA8888, raw and zlib. */
     uint8_t zim[16 + 8] = { 'Z', 'I', 'M', 'G' };
@@ -320,6 +429,10 @@ int main(void) {
     px = bpr_image_decode(zz, 16 + zn, 0, &iw, &ih);
     CHECK(px && px[0] == 0x11223344u && px[1] == 0x55667788u && bpr_image_levels(zz, 16 + zn) == 1, "zlib ZIM");
     free(px);
+    put32(zim + 4, 16384);
+    put32(zim + 8, 16384);
+    CHECK(bpr_image_levels(zim, sizeof zim) == 0 && !bpr_image_decode(zim, sizeof zim, 0, &iw, &ih),
+          "a ZIM past BPR_IMAGE_MAX_PX is refused before any memory is taken");
     CHECK(!bpr_image_decode((const uint8_t *)"nothing at all", 14, 0, &iw, &ih) && !bpr_image_levels((const uint8_t *)"x", 1),
           "not an image: refused");
     CHECK(!bpr_pack_active() && bpr_pack_open("no-such-dir", NULL, 0, NULL, &err) != 0, "nothing to replace: refused");

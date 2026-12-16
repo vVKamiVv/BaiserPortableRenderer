@@ -12,6 +12,55 @@
 #include <stdlib.h>
 #include <string.h>
 
+static uint32_t be32(const uint8_t *p) { return (uint32_t)p[0] << 24 | (uint32_t)p[1] << 16 | (uint32_t)p[2] << 8 | p[3]; }
+
+int bpr_png_fits(const uint8_t *d, size_t n) {
+    if (n < 33 || memcmp(d, "\x89PNG\r\n\x1a\n", 8) || be32(d + 8) != 13 || memcmp(d + 12, "IHDR", 4)) return 0;
+    const uint64_t w = be32(d + 16), h = be32(d + 20);
+    const int depth = d[24], type = d[25];
+    const int ch = type == 0 || type == 3 ? 1 : type == 2 ? 3 : type == 4 ? 2 : type == 6 ? 4 : 0;
+    if (!w || !h || w * h > BPR_IMAGE_MAX_PX || !ch || depth < 1 || depth > 16) return 0;
+    /* The rows with their filter bytes; interlaced, each of Adam7's 15h/8 + 7 rows (at most) adds
+     * a filter byte and a partly used one. */
+    const uint64_t most = ((w * ch * depth + 7) / 8 + 1) * h + 4 * h + 64;
+    tinfl_decompressor inf;
+    tinfl_init(&inf);
+    uint8_t *dict = malloc(TINFL_LZ_DICT_SIZE);     /* output wraps here: only its count is kept */
+    if (!dict) return 0;
+    size_t at = 0;
+    uint64_t out = 0;
+    int fits = 1;
+    for (size_t p = 33; p + 12 <= n;) {
+        const uint32_t len = be32(d + p);
+        if (len > n - p - 12) { fits = 0; goto done; }   /* cut short: the decoder allocates the length first */
+        const uint8_t *c = d + p + 8;
+        if (!memcmp(d + p + 4, "IEND", 4)) break;
+        if (!memcmp(d + p + 4, "CgBI", 4)) { fits = 0; goto done; }   /* Apple's: stb inflates it headerless */
+        if (!memcmp(d + p + 4, "IDAT", 4)) {
+            size_t in = 0;
+            for (;;) {
+                size_t in_n = len - in, out_n = TINFL_LZ_DICT_SIZE - at;
+                const tinfl_status st = tinfl_decompress(&inf, c + in, &in_n, dict, dict + at, &out_n,
+                                                         TINFL_FLAG_PARSE_ZLIB_HEADER | TINFL_FLAG_HAS_MORE_INPUT);
+                in += in_n;
+                at = (at + out_n) & (TINFL_LZ_DICT_SIZE - 1);
+                out += out_n;
+                if (out > most) { fits = 0; goto done; }
+                /* Data this can't inflate is refused, not left to the decoder, which takes more (a
+                 * window over 32 KB, incomplete codes); a bad Adler-32 it ignores, and comes once all
+                 * the output is counted. */
+                if (st == TINFL_STATUS_DONE || st == TINFL_STATUS_ADLER32_MISMATCH) goto done;
+                if (st < 0) { fits = 0; goto done; }
+                if (st == TINFL_STATUS_NEEDS_MORE_INPUT) break;
+            }
+        }
+        p += 12 + (size_t)len;
+    }
+done:
+    free(dict);
+    return fits;
+}
+
 static uint32_t le32(const uint8_t *p) { return (uint32_t)p[0] | (uint32_t)p[1] << 8 | (uint32_t)p[2] << 16 | (uint32_t)p[3] << 24; }
 
 /* ---- DDS ----------------------------------------------------------------- */
@@ -35,7 +84,8 @@ static int dds_header(const uint8_t *d, size_t n, dds *o) {
         o->bc = f == 71 || f == 72 ? BC1 : f == 74 || f == 75 ? BC2 : f == 77 || f == 78 ? BC3 : f == 98 || f == 99 ? BC7 : BC_NONE;
         o->data = 148;
     }
-    return o->bc != BC_NONE && o->w > 0 && o->h > 0 && o->w <= 16384 && o->h <= 16384 && o->levels >= 1 && o->levels <= 16;
+    return o->bc != BC_NONE && o->w > 0 && o->h > 0 && o->w <= 16384 && o->h <= 16384 &&
+           (uint64_t)o->w * (uint64_t)o->h <= BPR_IMAGE_MAX_PX && o->levels >= 1 && o->levels <= 16;
 }
 
 static int dim(int v, int l) { return v >> l > 0 ? v >> l : 1; }
@@ -78,7 +128,7 @@ static int zim_header(const uint8_t *d, size_t n, int *w, int *h) {
     if (n < 16 || memcmp(d, "ZIMG", 4) != 0 || (le32(d + 12) & 15) != 0) return 0;     /* RGBA8888 only */
     *w = (int)le32(d + 4);
     *h = (int)le32(d + 8);
-    return *w > 0 && *h > 0 && *w <= 16384 && *h <= 16384;
+    return *w > 0 && *h > 0 && *w <= 16384 && *h <= 16384 && (uint64_t)*w * (uint64_t)*h <= BPR_IMAGE_MAX_PX;
 }
 
 static uint32_t *zim_decode(const uint8_t *d, size_t n, int *w, int *h) {

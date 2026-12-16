@@ -33,6 +33,12 @@ void bpr_backend_window_aspect(float aspect);
  * when widescreen drew it squeezed. */
 float bpr_backend_aspect(void);
 
+/* A new GPU device taking any of DXIL, SPIR-V and MSL, or NULL (SDL_GetError says why), for
+ * the window and for the backend headless. BPR_LOW_POWER=1: the low-power GPU where there are
+ * two; BPR_GPU_DEBUG=1: SDL's validation (on macOS Apple's Metal layer). A Direct3D 12 device
+ * that fails (beside a Vulkan one the host made on the same GPU) is followed by Vulkan. */
+SDL_GPUDevice *bpr_gpu_device_create(void);
+
 /* The backend's GPU device (the window's, or its own headless), NULL before init. */
 SDL_GPUDevice *bpr_backend_device(void);
 

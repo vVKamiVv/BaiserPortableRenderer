@@ -45,6 +45,7 @@
 #define MAX_PIPES   256
 #define MAX_TEX     1024    /* a power of two: the texture cache is open-addressed */
 #define MAX_UPLOADS 64
+#define UPLOAD_BYTES (256u << 20)         /* a batch's uploads, at most (one larger goes alone) */
 #define PIECE       ((MAX_VERTS - 12) / 72 * 6) /* input vertices whose triangles fit a batch (BPR_TRIS_MAX): longer primitives are split */
 
 /* shaders/ge.hlsl's cbuffer U, and its flag bits. */
@@ -94,6 +95,7 @@ typedef struct {
     SDL_GPUTexture *zc, *zr;
     int readable;                   /* tex (zr with MSAA) can be sampled: packed into g_vm on the GPU (cs_zpack) */
     uint64_t seq;                   /* as target's */
+    uint64_t used;                  /* when zbuf_for last named it (g_zuse) */
 } zbuf;
 typedef struct { uint32_t key; SDL_GPUGraphicsPipeline *p; } pipe;
 /* own: the decoded texture; buf: what draws read, own or a pack's image of
@@ -196,6 +198,7 @@ typedef struct {
 static batch g_b;                   /* the game's, sent on its thread */
 static upload g_up[MAX_UPLOADS];
 static int g_nup;
+static uint64_t g_upbytes;              /* g_up's bytes */
 static uint32_t g_frame;
 static void *g_picture;                /* SDL_SetAtomicPointer / SDL_GetAtomicPointer */
 static int g_scale = 1, g_msaa = 1, g_full;     /* bpr_backend_options */
@@ -842,6 +845,7 @@ static int cut(int t) {
     f->t = t;
     f->at = SDL_GetTicksNS();
     f->moving = 0;
+    if (g_t[t].rows > TH) f->ok = 0;    /* taller than a redraw's pictures: its draws could copy past them */
     if (f->ok) {
         uint64_t *k = grow(f->key, &f->ckey, f->np, sizeof *f->key);
         if (k) f->key = k;
@@ -950,19 +954,64 @@ static int zmake(zbuf *zb, int rows) {
     return 1;
 }
 
-static int zbuf_for(uint32_t addr) {
+static void zsync(zbuf *zb);
+
+static int zbuf_new(uint32_t addr);
+static uint64_t g_zuse;                 /* counts zbuf_for's answers: a slot's `used` is its last */
+
+/* Every slot taken: the one asked for longest ago, not address 0's, takes addr, its depth sent
+ * back to its own VRAM first. The slot a draw in progress holds was asked for since, so it is not
+ * the one. Kept frames may name it: they are dropped. */
+static int zbuf_reuse(uint32_t addr) {
+    int o = -1;
     for (int i = 0; i < g_nz; i++)
-        if (g_z[i].addr == addr) return i;
-    if (g_nz == MAX_ZBUFS) return 0;
+        if (g_z[i].addr && (o < 0 || g_z[i].used < g_z[o].used)) o = i;
+    if (o < 0) return 0;
+    static int told;
+    if (!told) { told = 1; SDL_Log("bpr: more than %d depth buffers: the one used longest ago is reused", MAX_ZBUFS); }
+    flush();                            /* queued draws test against it */
+    zbuf *zb = &g_z[o];
+    if (!g_sw || g_check) {             /* software alone keeps VRAM exact: nothing to send back */
+        zsync(zb);
+        static int lost;
+        if (zb->stale && !lost) { lost = 1; SDL_Log("bpr: depth at 0x%08X not read back before its buffer was reused", zb->addr); }
+    }
+    zb->addr = addr;
+    zb->fresh = 1;
+    zb->dirty = addr != 0;              /* from VRAM, as a new one */
+    zb->stale = 0;
+    zb->zbw = 0;
+    zb->h = SH;
+    SDL_LockMutex(g_mu);
+    g_shown[0].ok = g_shown[1].ok = g_rec.ok = 0;
+    SDL_UnlockMutex(g_mu);
+    return o;
+}
+
+static int zbuf_for(uint32_t addr) {
+    int i = 0;
+    while (i < g_nz && g_z[i].addr != addr) i++;
+    if (i == g_nz && g_nz == MAX_ZBUFS) i = zbuf_reuse(addr);
+    else if (i == g_nz) i = zbuf_new(addr);
+    if (i >= 0) g_z[i].used = ++g_zuse;
+    return i;
+}
+
+static int zbuf_new(uint32_t addr) {
     zbuf *zb = &g_z[g_nz];
     *zb = (zbuf){ addr, NULL, 1, addr != 0, 0, NULL, SH };     /* starts as VRAM has it */
     if (!zmake(zb, SH)) return g_nz ? 0 : -1;
     return g_nz++;
 }
 
+/* A batch's uploads all land before its draws: a buffer written in place (a texture decoded
+ * again, without smoothing) sends the draws queued with its old contents first. */
 static void queue_upload(void *data, uint32_t size, SDL_GPUBuffer *buf) {
-    if (g_nup == MAX_UPLOADS) flush();
+    int drawn = 0;
+    for (int i = 0; i < g_b.nd && !drawn; i++) drawn = g_b.d[i].tex == buf;
+    if (drawn || g_nup == MAX_UPLOADS || (g_nup && g_upbytes + size > UPLOAD_BYTES)) flush();
     g_up[g_nup++] = (upload){ data, size, buf };
+    g_upbytes += size;
 }
 
 static void push(batch *b, void (*full)(void), const draw_rec *proto, uint32_t rest, int n);
@@ -1106,10 +1155,14 @@ static uint32_t tex_bytes(const psp_draw_state *st) {
  * read them. */
 static uint32_t *load_level(int pack, const char *file, const uint8_t *d, size_t n, int level, int *w, int *h) {
     uint8_t *own = NULL;
-    if (!d && !(d = own = bpr_pack_read(pack, file, &n))) { SDL_Log("bpr: texture pack: %s: not found", file); return NULL; }
+    if (!d && !(d = own = bpr_pack_read(pack, file, &n))) { SDL_Log("bpr: texture pack: %s: not found, or over %zu MB", file, BPR_PACK_FILE_MAX >> 20); return NULL; }
     uint32_t *px = NULL;
+    int told = 0;
     if (n >= 4 && !memcmp(d, "\x89PNG", 4)) {
-        SDL_Surface *s = level ? NULL : SDL_LoadPNG_IO(SDL_IOFromConstMem(d, n), true);
+        /* Checked first: a small file can claim a huge picture, or data that inflates past it. */
+        const int fits = level || bpr_png_fits(d, n);
+        if (!fits) { SDL_Log("bpr: texture pack: %s: larger than %u pixels, or not a PNG this reads", file, BPR_IMAGE_MAX_PX); told = 1; }
+        SDL_Surface *s = level || !fits ? NULL : SDL_LoadPNG_IO(SDL_IOFromConstMem(d, n), true);
         SDL_Surface *c = s ? SDL_ConvertSurface(s, SDL_PIXELFORMAT_ABGR8888) : NULL;
         if (s) SDL_DestroySurface(s);
         if (c && (px = malloc((size_t)c->w * (size_t)c->h * 4)) != NULL) {
@@ -1122,7 +1175,7 @@ static uint32_t *load_level(int pack, const char *file, const uint8_t *d, size_t
     } else {
         px = bpr_image_decode(d, n, level, w, h);
     }
-    if (!px && !level) SDL_Log("bpr: texture pack: %s: not an image this can read", file);
+    if (!px && !level && !told) SDL_Log("bpr: texture pack: %s: not an image this can read (or over %u pixels)", file, BPR_IMAGE_MAX_PX);
     free(own);
     return px;
 }
@@ -1136,6 +1189,16 @@ static int lsize(int v, int l) { return v >> l > 0 ? v >> l : 1; }
  * level 0 is padded to that much of itself with transparent black, which
  * the texture's wrapping then repeats. */
 static void image_budget(void);
+
+/* BPR_PACK_MB in bytes (512 MB by default), 0 for no limit. */
+static size_t pack_budget(void) {
+    static size_t budget = (size_t)-1;
+    if (budget == (size_t)-1) {
+        const char *mb = SDL_getenv("BPR_PACK_MB");
+        budget = (size_t)(mb ? SDL_atoi(mb) : 512) << 20;
+    }
+    return budget;
+}
 
 static const image *pack_image(int pack, const char *const *files, int nfiles, float pw, float ph) {
     char name[1100];
@@ -1175,11 +1238,24 @@ static const image *pack_image(int pack, const char *const *files, int nfiles, f
     }
     free(d);
     const int W = pad ? (int)((float)w0 * pw + 0.5f) : w0, H = pad ? (int)((float)h0 * ph + 0.5f) : h0;
-    size_t total = 0;
-    for (int l = 0; l < nlev; l++) total += (size_t)lsize(W, l) * (size_t)lsize(H, l);
-    uint32_t *px = total * 4 <= 0x40000000u ? calloc(total, 4) : NULL;
+    uint64_t sum = 0;                   /* in 64 bits: a 32-bit size_t could wrap */
+    for (int l = 0; l < nlev; l++) sum += (uint64_t)lsize(W, l) * (uint64_t)lsize(H, l);
+    /* One image within the budget (and 1 GB however large the budget): one over it fails for good. */
+    const size_t most = pack_budget() && pack_budget() < 0x40000000u ? pack_budget() : 0x40000000u;
+    if (sum * 4 > most) {
+        SDL_Log("bpr: texture pack: %s: %llu MB, over the %zu MB an image may take (BPR_PACK_MB)", files[0],
+                (unsigned long long)(sum * 4 >> 20), most >> 20);
+        for (int l = 0; l < nlev; l++) free(lv[l]);
+        return NULL;
+    }
+    const size_t total = (size_t)sum;
+    uint32_t *px = calloc(total, 4);
     const SDL_GPUBufferCreateInfo bi = { .usage = SDL_GPU_BUFFERUSAGE_GRAPHICS_STORAGE_READ, .size = (uint32_t)(total * 4) };
     im->buf = px ? SDL_CreateGPUBuffer(g_dev, &bi) : NULL;
+    if (!im->buf) {                     /* out of memory, maybe for a moment: tried again when the texture is next decoded */
+        SDL_Log("bpr: texture pack: %s: no memory for %zu MB: %s", files[0], total * 4 >> 20, px ? SDL_GetError() : "");
+        im->evicted = 1;
+    }
     if (im->buf) {
         size_t off = 0;
         for (int l = 0; l < nlev; l++) {
@@ -1207,11 +1283,7 @@ static const image *pack_image(int pack, const char *const *files, int nfiles, f
  * frame or the last; a texture that stood for one finds it again when next drawn,
  * loaded anew. A whole HD pack decoded can take gigabytes, a small GPU far less. */
 static void image_budget(void) {
-    static size_t budget = (size_t)-1;
-    if (budget == (size_t)-1) {
-        const char *mb = SDL_getenv("BPR_PACK_MB");
-        budget = (size_t)(mb ? SDL_atoi(mb) : 512) << 20;
-    }
+    const size_t budget = pack_budget();
     if (!budget || g_img_bytes <= budget) return;
     for (int k = 0; k < MAX_TEX; k++)   /* drawn through a cached texture, which texture() returns without coming here */
         for (int i = 0; g_tex[k].buf && i < g_nimg; i++)
@@ -1317,7 +1389,6 @@ static int gpu_levels(const psp_draw_state *st) {
     return st->tex_levels;
 }
 
-static void zsync(zbuf *zb);
 static void resolve(target *t);
 static void vram_read(uint32_t addr, uint32_t size);
 static void sync_older(uint32_t addr, uint32_t size, uint64_t before);
@@ -1325,7 +1396,6 @@ static void take_over(target *t);
 static void overdrawn(const target *u);
 static void bpr_vram_access(uint32_t addr, uint32_t size, int write);
 static int newer_over(uint32_t a, uint64_t seq);
-static uint32_t vram_addr(uint32_t a);
 
 /* The bytes a texture's levels span in guest memory. */
 static void tex_span(const psp_draw_state *st, int levels, uint32_t *lo, uint32_t *hi) {
@@ -1495,7 +1565,7 @@ static SDL_GPUCommandBuffer *vm_cmd(uint32_t lo, uint32_t hi, const int *over, i
     const SDL_GPUStorageBufferReadWriteBinding bb = { .buffer = g_vm };
     for (int k = 0; k < nz; k++) {     /* the depth first: older than every picture packed after it */
         zbuf *zb = &g_z[zs[k]];
-        const int xe = SDL_min(zb->dx1, (int)zb->zbw), ye = SDL_min(zb->dy1, zb->h);
+        const int xe = SDL_min(zb->dx1, (int)zb->zbw), ye = SDL_min(SDL_min(zb->dy1, zb->h), zb->rows);   /* rows: its texture's */
         zb->stale = 0;
         if (ye <= zb->dy0 || xe <= zb->dx0) continue;
         SDL_GPUTexture *from = zb->tex;
@@ -1832,6 +1902,17 @@ static int drawn_since(uint32_t lo, uint32_t hi, uint64_t at) {
     return 0;
 }
 
+/* The bytes of every texture checked this frame lie within g_chk_lo..g_chk_hi: tex_written,
+ * called for every CPU store into VRAM, looks no further for one outside. */
+static uint32_t g_chk_lo, g_chk_hi, g_chk_frame = ~0u;
+
+static void checked_now(texent *e) {
+    e->checked = g_frame;
+    if (e->lo - 0x04000000u >= 0x00200000u) return;     /* not in VRAM: tex_written is told only of VRAM */
+    if (g_chk_frame != g_frame) { g_chk_frame = g_frame; g_chk_lo = e->lo; g_chk_hi = e->hi; }
+    else { g_chk_lo = SDL_min(g_chk_lo, e->lo); g_chk_hi = SDL_max(g_chk_hi, e->hi); }
+}
+
 static const texent *texture(const psp_draw_state *st, int max_v) {
     const int want = g_sw ? 0 : SDL_GetAtomicInt(&g_up_want);  /* the software's VRAM keeps the game's texels */
     if (SDL_GetTicksNS() - g_present_ns > 100000000u) up_install();    /* no present lately */
@@ -1859,7 +1940,8 @@ static const texent *texture(const psp_draw_state *st, int max_v) {
     }
     /* The palette is part of the key: one texture drawn with two CLUTs in a
      * frame is two decodes. */
-    if (indexed && st->clut) key = hash_bytes(key, st->clut, 1024);
+    const int clut_n = SDL_clamp(st->clut_max_bytes, 0, 2048);     /* the whole palette: up to 512 32-bit colours */
+    if (indexed && st->clut && clut_n) key = hash_bytes(key, st->clut, (uint32_t)clut_n);
     uint32_t lo, hi;
     tex_span(st, levels, &lo, &hi);
     /* Over a buffer the GPU draws into: built on the GPU or read back from its picture, a scaled
@@ -1907,7 +1989,7 @@ static const texent *texture(const psp_draw_state *st, int max_v) {
      * have held still for 30 frames, decoded again for it. */
     const int upgrade = e->later && g_upscale > 1 && !e->pending && g_frame - e->changed >= 30 &&
                         SDL_GetAtomicInt(&g_up_waiting) < UP_QUEUE;
-    if (e->buf && e->hash == h && !upgrade) { e->checked = g_frame; e->at = g_seq; return e; }
+    if (e->buf && e->hash == h && !upgrade) { checked_now(e); e->at = g_seq; return e; }
     /* Its texels changed within 60 frames of the last decode: a texture the game keeps rewriting,
      * drawn unfiltered until it holds still (a filter every frame would cost too much). */
     const int moving = e->buf && e->hash && e->hash != h && g_frame - e->decoded < 60;
@@ -1930,7 +2012,7 @@ static const texent *texture(const psp_draw_state *st, int max_v) {
             if (!e->key) g_ntex++;
             e->key = key;
             e->hash = h;
-            e->checked = g_frame;
+            checked_now(e);
             e->at = g_seq;
             e->buf = im->buf;
             e->w = im->w;
@@ -1972,7 +2054,7 @@ static const texent *texture(const psp_draw_state *st, int max_v) {
     if (keyed && g_dump_dir && !(files && !*files[0])) dump(st, hit.cachekey, hit.hash, px, hit.w, hit.h);
     e->hash = h;                        /* only now: a failed decode is tried again */
     e->later = up > 1 && (moving || !up_submit(e, st, levels, px, size, need, up));
-    e->checked = g_frame;
+    checked_now(e);
     e->at = g_seq;
     e->decoded = g_frame;
     queue_upload(px, size, e->own);
@@ -2001,7 +2083,11 @@ static SDL_GPUGraphicsPipeline *pipeline(uint32_t key) {
 
 /* Under g_pipe_mu (or in init): made and put in the table; timed for the report unless init's own. */
 static SDL_GPUGraphicsPipeline *make_pipeline(uint32_t key, int timed) {
-    if (g_npipes == MAX_PIPES) return NULL;
+    if (g_npipes == MAX_PIPES) {        /* the draws that need another are left out */
+        static int told;
+        if (!told) { told = 1; SDL_Log("bpr: more than %d pipelines: draws with new states are not drawn", MAX_PIPES); }
+        return NULL;
+    }
     uint64_t dt;
     SDL_GPUGraphicsPipeline *p = create_pipeline(key, &dt);
     if (timed) {
@@ -2421,8 +2507,6 @@ static int src_alpha(uint32_t f) {
 }
 
 static void software_one(const psp_vertex *v, int count, const psp_draw_state *st, int x0, int y0, int x1, int y1);
-static void tex_written(uint32_t addr, uint32_t size);
-static void vram_sync(target *t);
 static void written(target *t, int x0, int x1, int y0, int y1);
 
 /* Textures let go of: released a few presents on, when the window, which takes the shown
@@ -2846,12 +2930,14 @@ static void gpu_draw(int prim, const psp_vertex *v, int count, const psp_draw_st
 /* b's vertices, then `nup` uploads, into their buffers. */
 static void upload_all(SDL_GPUCommandBuffer *cmd, batch *b, const upload *up, int nup) {
     const uint32_t vbytes = (uint32_t)b->nv * sizeof(bpr_vert);
-    uint32_t total = vbytes;
+    uint64_t total = vbytes;            /* queue_upload keeps it near UPLOAD_BYTES, one image at most 1 GB past it */
     for (int i = 0; i < nup; i++) total += up[i].size;
     if (!total) return;
+    if (total > 0xFFFFFFFFu) { SDL_Log("bpr: %llu bytes to upload at once", (unsigned long long)total); return; }
     if (total > b->tbsize) {            /* grown, not made afresh each flush; SDL frees the old one once the GPU is done */
         if (b->tb) SDL_ReleaseGPUTransferBuffer(g_dev, b->tb);
-        b->tbsize = total > (1u << 20) ? total + total / 2 : 1u << 20;
+        const uint64_t grown = total > (1u << 20) ? total + total / 2 : 1u << 20;
+        b->tbsize = total > UPLOAD_BYTES || grown > 0xFFFFFFFFu ? (uint32_t)total : (uint32_t)grown;   /* let go after: no room spare */
         const SDL_GPUTransferBufferCreateInfo ti = { .usage = SDL_GPU_TRANSFERBUFFERUSAGE_UPLOAD, .size = b->tbsize };
         b->tb = SDL_CreateGPUTransferBuffer(g_dev, &ti);
         if (!b->tb) b->tbsize = 0;
@@ -2971,6 +3057,12 @@ static void flush(void) {
     }
     for (int i = 0; i < g_nup; i++) free(g_up[i].data);
     g_nup = g_b.nv = g_b.nd = 0;
+    g_upbytes = 0;
+    if (g_b.tbsize > 2 * UPLOAD_BYTES) {   /* grown for one large image: not kept for the session */
+        SDL_ReleaseGPUTransferBuffer(g_dev, g_b.tb);
+        g_b.tb = NULL;
+        g_b.tbsize = 0;
+    }
 }
 
 /* With MSAA, t's picture from its samples, once, for something about to read it. */
@@ -3549,23 +3641,7 @@ static int bpr_init(int width, int height) {
     SDL_GPUDevice *dev = bpr_platform_device();
     if (!dev) {     /* headless: a device of its own, no window */
         if (!SDL_InitSubSystem(SDL_INIT_VIDEO)) SDL_Log("bpr: SDL video: %s", SDL_GetError());
-        /* BPR_LOW_POWER=1: the low-power GPU where there are two (another vendor's, to test on). */
-        const SDL_PropertiesID pr = SDL_CreateProperties();
-        SDL_SetBooleanProperty(pr, SDL_PROP_GPU_DEVICE_CREATE_SHADERS_DXIL_BOOLEAN, true);
-        SDL_SetBooleanProperty(pr, SDL_PROP_GPU_DEVICE_CREATE_SHADERS_SPIRV_BOOLEAN, true);
-        SDL_SetBooleanProperty(pr, SDL_PROP_GPU_DEVICE_CREATE_SHADERS_MSL_BOOLEAN, true);
-        SDL_SetBooleanProperty(pr, SDL_PROP_GPU_DEVICE_CREATE_PREFERLOWPOWER_BOOLEAN,
-                               SDL_getenv("BPR_LOW_POWER") && SDL_getenv("BPR_LOW_POWER")[0] == '1');
-        SDL_SetBooleanProperty(pr, SDL_PROP_GPU_DEVICE_CREATE_DEBUGMODE_BOOLEAN,     /* BPR_GPU_DEBUG=1: SDL's validation */
-                               SDL_getenv("BPR_GPU_DEBUG") && SDL_getenv("BPR_GPU_DEBUG")[0] == '1');
-        dev = SDL_CreateGPUDeviceWithProperties(pr);
-        /* A D3D12 device can fail beside a Vulkan device the host already made on the same GPU. */
-        if (!dev && !SDL_getenv("SDL_GPU_DRIVER")) {
-            SDL_Log("bpr: %s; trying Vulkan", SDL_GetError());
-            SDL_SetStringProperty(pr, SDL_PROP_GPU_DEVICE_CREATE_NAME_STRING, "vulkan");
-            dev = SDL_CreateGPUDeviceWithProperties(pr);
-        }
-        SDL_DestroyProperties(pr);
+        dev = bpr_gpu_device_create();
         if (!dev) { SDL_Log("bpr: no GPU device: %s", SDL_GetError()); return -1; }
     }
     /* Direct3D 12 takes DXIL, Vulkan SPIR-V, Metal MSL (source, compiled by the driver at init). */
@@ -3747,7 +3823,11 @@ static void bpr_set_target(uint32_t addr, uint32_t stride, int fmt) {
     if (!addr || !stride || stride > TW) return;
     int i = find_target(addr);
     if (i < 0) {
-        if (g_nt == MAX_TARGETS) return;
+        if (g_nt == MAX_TARGETS) {      /* drawn in software, at 1x */
+            static int told;
+            if (!told) { told = 1; SDL_Log("bpr: more than %d framebuffers: 0x%08X and later ones drawn in software", MAX_TARGETS, addr); }
+            return;
+        }
         SDL_GPUTexture *tex = make_texture(SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM,
                                            SDL_GPU_TEXTUREUSAGE_COLOR_TARGET | SDL_GPU_TEXTUREUSAGE_SAMPLER,
                                            SDL_GPU_SAMPLECOUNT_1, SH);
@@ -4126,7 +4206,7 @@ static void zsync(zbuf *zb) {
     zb->stale = 0;
     g_zsyncs++;
     tex_written(zb->addr, zb->zbw * (uint32_t)zb->dy1 * 2u);
-    const int xe = SDL_min(zb->dx1, (int)zb->zbw), ye = SDL_min(zb->dy1, zb->h);
+    const int xe = SDL_min(zb->dx1, (int)zb->zbw), ye = SDL_min(SDL_min(zb->dy1, zb->h), zb->rows);   /* rows: its texture's */
     long miss = 0;
     for (int y = zb->dy0; y < ye; y++) {
         uint8_t *row = psp_mem_ptr(zb->addr + (uint32_t)y * zb->zbw * 2, zb->zbw * 2);
@@ -4157,6 +4237,7 @@ static void zsync(zbuf *zb) {
  * drawing into it again and texturing from it once more within one frame. */
 static void tex_written(uint32_t addr, uint32_t size) {
     addr = vram_addr(addr);
+    if (g_chk_frame != g_frame || addr >= g_chk_hi || addr + size <= g_chk_lo) return;   /* past every checked texture */
     for (int k = 0; k < MAX_TEX; k++)
         if (g_tex[k].buf && g_tex[k].checked == g_frame && addr < g_tex[k].hi && addr + size > g_tex[k].lo)
             g_tex[k].checked = g_frame - 1;
