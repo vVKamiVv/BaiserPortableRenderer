@@ -31,10 +31,49 @@ void bpr_mat_distance(const float a[12], const float b[12], float *move, float *
 void bpr_retransform(const psp_xform *xf, const psp_vertex *in, int n, int fog, psp_vertex *out);
 
 /* Pairs each primitive of frame b with the same one in frame a. A primitive
- * is named by its vertex address, type and vertex count, and among
- * primitives with the same name by its order. keys_a / keys_b: one key per
- * primitive (bpr_prim_key); pair[i] gets the index in a, or -1. */
+ * is named by a key, and among primitives with the same key by its order.
+ * keys_a / keys_b: one key per primitive; pair[i] gets the index in a, or -1.
+ * xy_a / xy_b (or NULL): each primitive's first vertex, x then y. Among 2D
+ * primitives with the same key (the same picture several times: tiles,
+ * repeated letters), b's k-th is paired with a's (k + s)-th, for the shift s
+ * whose pairs moved least by their median: s from min(0, na' - nb') - 1 to
+ * max(0, na' - nb') + 1, na' and nb' the copies in each frame; a tie keeps the
+ * smaller shift. One tile scrolled out at the front pairs the rest each with
+ * itself, not with its neighbour; one copy far off doesn't shift the rest.
+ * A transformed primitive's key (bpr_prim_key) is its vertex address, type and
+ * vertex count: its model's vertices stay where they are. A 2D (through-mode)
+ * one's (bpr_prim_key_2d) is its picture: type, count, texture address (0 when
+ * untextured), and each vertex's texture coordinates and colour, but not its
+ * position. 2D vertices are mostly written each frame into reused memory, so
+ * one sprite more or fewer drawn before it (a blinking colon in a clock) puts
+ * another sprite at its address. The same picture moved keeps its key. The
+ * two kinds of key never match each other. */
 uint64_t bpr_prim_key(uint32_t vaddr, int prim, int count);
-void bpr_pair(const uint64_t *keys_a, int na, const uint64_t *keys_b, int nb, int *pair);
+uint64_t bpr_prim_key_2d(int prim, const psp_vertex *v, int count, uint32_t tex);
+void bpr_pair(const uint64_t *keys_a, int na, const uint64_t *keys_b, int nb, const int *xy_a, const int *xy_b,
+              int *pair);
+
+/* The lowest row and the leftmost and rightmost columns a primitive's vertices
+ * reach, in pixels, within the box x0..x1, y0..y1: an edge on a row's top or a
+ * column's left leaves it (not for lines); a vertex behind the eye reaches the
+ * box's edges. */
+void bpr_reach(const psp_vertex *v, int count, int lines, int x0, int y0, int x1, int y1,
+               int *left, int *right, int *bottom);
+/* The box a draw that doesn't reach past the stride is cut to, in pixels,
+ * inclusive (x0, y0, x1, y1): the scissor from 0, cut at the right and bottom
+ * its vertices reach, at stride - 1 and at the target's last row. Returns 0,
+ * box unset, when the scissor is empty there. */
+int bpr_plain_box(const psp_vertex *v, int count, int prim, const psp_draw_state *st, int stride, int rows,
+                  int box[4]);
+
+/* A 2D (through-mode) primitive between its place in frame a (va) and in
+ * frame b (vb), t of the way, into out: returns 1. Returns 0, out unset, when
+ * it is not the same picture moved, so it is drawn as in b: a corner moved
+ * more than 64 pixels (the k-th copy of a picture is now another copy, far
+ * off), or a texture coordinate or colour differs (pairs made by
+ * bpr_prim_key_2d share them unless two keys collide). A picture that
+ * scrolls by its texture coordinates is drawn as in b: moving its corners
+ * would stretch it. */
+int bpr_lerp_2d(const psp_vertex *va, const psp_vertex *vb, int n, float t, psp_vertex *out);
 
 #endif

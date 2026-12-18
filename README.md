@@ -475,11 +475,21 @@ The window then presents at every refresh and draws the newest frame again for t
   are drawn through the moved one, with no delay; 2D stays as drawn. When a move has just ended,
   the last frame is held rather than going back.
 - Without a hook, each primitive is drawn between its place in the last two frames, so the
-  picture runs one game frame late. Primitives are paired by vertex address, type and vertex
-  count, then by order. World, view and projection blend: rotation by quaternion slerp, scale
-  and translation linearly. 2D vertices move linearly unless one jumps more than 64 pixels. A
-  matrix that moves more than 2000 units or turns more than 0.75 between frames counts as a cut
-  and is not blended.
+  picture runs one game frame late. 3D primitives are paired by vertex address, type and vertex
+  count, then by order. 2D (through-mode) primitives are paired by their picture: type, vertex
+  count, texture address (0 when untextured), and every vertex's texture coordinates and colour,
+  not position. Copies of one picture (tiles, repeated letters) are paired in order, shifted by
+  the number of copies that entered or left at the front when that lowers the median distance
+  moved. World, view and projection blend: rotation by quaternion slerp, scale and translation
+  linearly. A paired 2D primitive moves linearly between its two places only when its picture is
+  unchanged and no corner moved more than 64 pixels; an animation frame change, a fade, a scroll
+  by texture coordinates or a larger jump is drawn as in the newer frame. A world or view matrix
+  that moves 2000 units or more, or turns 0.75 or more, between frames counts as a cut and is not
+  blended.
+
+In both modes, a primitive drawn somewhere other than in the game's frame gets the scissor box
+for where it is drawn (bounded by the game's scissor, the target's stride and its rows), not the
+box the game's frame cut it to.
 
 A frame that begins by covering the 480 columns shown (clear sprites, or VRAM the CPU wrote) is
 drawn again from black. A frame that repaints only part of its buffer is drawn again from a copy
@@ -655,7 +665,7 @@ their size (its header gives the steps).
 |---|---|
 | `backend` (`test_backend`) | Primitives to triangles and lines, and which 2D draws map one texel to one pixel (no GPU) |
 | `texpack` (`test_texpack`) | Texture-pack hashes, keys, `textures.ini` and `textures.zip` lookups, levels, `[games]`, several packs at once, DDS and ZIM images, the untrusted-input limits (paths outside the pack, a zip entry too large, a broken `textures.zip`, bad PNGs) |
-| `frames` (`test_frames`) | Matrix blending, drawing a primitive again through other matrices, pairing primitives across frames |
+| `frames` (`test_frames`) | Matrix blending, drawing a primitive again through other matrices, 3D and 2D primitive pairing (including shifted copies), 2D interpolation guards, and the scissor box for moved draws |
 | `acoustics` (`test_acoustics`) | The geometry-aware reverb: the rays through a closed room, one without a roof, open ground (also seen by a camera pitched down 50 degrees), a street and far walls, a roofed room whose back the camera never sees (and the same without the roof); the kept triangles (drawn again, in and out of view, drawn once, NaN, a new place, past the cap), a camera the game puts in the world matrix that moves and turns, and 60,000 triangles' cost; the view's estimate: distances against a plane's exact ones, a closed box, open ground, both windings, off-screen, overflowing, NaN and degenerate triangles, the worst case's cost; the reverb's tail, its level (a small closed room far louder than a big half-open space), nothing with no decay or all open, bad rates and room values |
 | `upscale` (`test_upscale`) | The upscaling filter: flat textures unchanged at every factor, a straight edge left sharp, a diagonal staircase smoothed, no colour from transparent texels, a gentle ramp smooth and rising, an alpha-0 texture's RGB kept, an odd factor on an odd, non-square size, bad sizes refused |
 | `platform` (`test_platform`) | With SDL3: letterbox maths (a 21:9 picture too), stick mapping and `bpr_audio_start` refusing bad arguments (it opens no window or audio device) |

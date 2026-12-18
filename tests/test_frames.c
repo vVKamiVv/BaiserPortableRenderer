@@ -123,9 +123,125 @@ int main(void) {
     const uint64_t kb[5] = { bpr_prim_key(0x200, 3, 6), bpr_prim_key(0x100, 3, 6), bpr_prim_key(0x100, 3, 6),
                              bpr_prim_key(0x100, 3, 6), bpr_prim_key(0x300, 6, 4) };
     int pair[5];
-    bpr_pair(ka, 5, kb, 5, pair);
+    bpr_pair(ka, 5, kb, 5, NULL, NULL, pair);
     CHECK(pair[0] == 1 && pair[1] == 0 && pair[2] == 2 && pair[3] == -1 && pair[4] == -1,
           "pairs %d %d %d %d %d", pair[0], pair[1], pair[2], pair[3], pair[4]);
+
+    /* 2D between two frames: only the same picture moved. */
+    psp_vertex sa[2] = { 0 }, sb[2], sm[2];
+    sa[0].x = 100 * 16; sa[0].y = 50 * 16; sa[1].x = 116 * 16; sa[1].y = 66 * 16;
+    sa[0].u = 32; sa[0].v = 0; sa[1].u = 48; sa[1].v = 16;
+    sa[0].rgba = sa[1].rgba = 0xFFFFFFFF;
+    memcpy(sb, sa, sizeof sb);
+    sb[0].x += 8 * 16; sb[1].x += 8 * 16;
+    CHECK(bpr_lerp_2d(sa, sb, 2, 0.5f, sm) && sm[0].x == 104 * 16 && sm[1].x == 120 * 16 && sm[0].y == sa[0].y &&
+          sm[0].u == 32 && sm[1].u == 48, "the same sprite 8 px on: half way, its texture kept (%d %d)", sm[0].x, sm[1].x);
+    sb[0].u = 40; sb[1].u = 56;         /* the next glyph written where the last one was */
+    CHECK(!bpr_lerp_2d(sa, sb, 2, 0.5f, sm), "another picture at the same address: drawn as in b");
+    memcpy(sb, sa, sizeof sb);          /* a background piece that scrolls: corner and texture move together */
+    sb[1].x -= 4 * 16; sb[1].u -= 4;
+    CHECK(!bpr_lerp_2d(sa, sb, 2, 0.5f, sm), "scrolled by its texture coordinates: drawn as in b");
+    memcpy(sb, sa, sizeof sb);
+    sb[0].x += 65 * 16; sb[1].x += 65 * 16;
+    CHECK(!bpr_lerp_2d(sa, sb, 2, 0.5f, sm), "a jump of 65 px: drawn as in b");
+    memcpy(sb, sa, sizeof sb);
+    sb[0].x += 2 * 16; sb[1].x += 2 * 16; sb[0].rgba = sb[1].rgba = 0xFF00FFFF;
+    CHECK(!bpr_lerp_2d(sa, sb, 2, 0.5f, sm), "another colour: drawn as in b");
+
+    /* 2D pairs by picture, not address: a clock's colon gone before "ll" in a reused buffer. */
+    psp_vertex gl[4][2] = { 0 };
+    const float gu[4] = { 80, 48, 48, 72 };     /* ':', 'l', 'l', 's' in a font texture */
+    for (int i = 0; i < 4; i++)
+        for (int k = 0; k < 2; k++) {
+            gl[i][k].x = (40 + 8 * i + 8 * k) * 16;
+            gl[i][k].y = (20 + 12 * k) * 16;
+            gl[i][k].u = gu[i] + 8 * k;
+            gl[i][k].v = 12.0f * k;
+            gl[i][k].rgba = 0xFFFFFFFF;
+        }
+    uint64_t k2a[4], k2b[3];
+    for (int i = 0; i < 4; i++) k2a[i] = bpr_prim_key_2d(PSP_PRIM_SPRITES, gl[i], 2, 0x04100000);
+    for (int i = 0; i < 3; i++) k2b[i] = bpr_prim_key_2d(PSP_PRIM_SPRITES, gl[i + 1], 2, 0x04100000);
+    int pair2[3];
+    bpr_pair(k2a, 4, k2b, 3, NULL, NULL, pair2);
+    CHECK(pair2[0] == 1 && pair2[1] == 2 && pair2[2] == 3, "each glyph with itself: %d %d %d", pair2[0], pair2[1], pair2[2]);
+    memcpy(sb, gl[1], sizeof sb);
+    sb[0].x += 5 * 16; sb[1].x += 5 * 16;
+    CHECK(bpr_prim_key_2d(PSP_PRIM_SPRITES, sb, 2, 0x04100000) == k2a[1], "the same picture moved: the same key");
+    CHECK(bpr_prim_key_2d(PSP_PRIM_SPRITES, gl[1], 2, 0x04200000) != k2a[1], "another texture: another key");
+    memcpy(sb, gl[1], sizeof sb);
+    sb[0].v = -0.0f;                    /* gl[1][0].v is 0 */
+    CHECK(bpr_prim_key_2d(PSP_PRIM_SPRITES, sb, 2, 0x04100000) == k2a[1], "-0 and 0: the same key");
+    CHECK(bpr_prim_key_2d(PSP_PRIM_SPRITES, gl[1], 2, 0) != bpr_prim_key(0, PSP_PRIM_SPRITES, 2) &&
+          !(bpr_prim_key(0xFFFFFFFFu, 7, 0xFFFFFF) >> 27 & 1) && (k2a[0] >> 27 & 1), "2D and 3D keys never match");
+
+    /* Identical tiles scrolling left a pixel a frame: the first one leaves, a new one comes in. */
+    psp_vertex tl[2] = { 0 };
+    tl[1].x = 16 * 16; tl[1].y = 16 * 16; tl[1].u = 16; tl[1].v = 16; tl[0].rgba = tl[1].rgba = 0xFFFFFFFF;
+    const uint64_t kt = bpr_prim_key_2d(PSP_PRIM_SPRITES, tl, 2, 0x04100000);
+    const uint64_t kta[3] = { kt, kt, kt }, ktb[3] = { kt, kt, kt };
+    const int xa[6] = { -15 * 16, 0, 1 * 16, 0, 17 * 16, 0 }, xb[6] = { 0, 0, 16 * 16, 0, 32 * 16, 0 };
+    int pt[3];
+    bpr_pair(kta, 3, ktb, 3, xa, xb, pt);
+    CHECK(pt[0] == 1 && pt[1] == 2 && pt[2] == -1, "tiles: each with itself, the new one alone: %d %d %d", pt[0], pt[1], pt[2]);
+    bpr_pair(kta, 3, ktb, 2, xa, xb, pt);
+    CHECK(pt[0] == 1 && pt[1] == 2, "one tile fewer: %d %d", pt[0], pt[1]);
+    const int xs[6] = { 0, 0, 16 * 16, 0, 32 * 16, 0 };     /* nothing moved: order */
+    bpr_pair(kta, 3, ktb, 3, xs, xb, pt);
+    CHECK(pt[0] == 0 && pt[1] == 1 && pt[2] == 2, "still: by order: %d %d %d", pt[0], pt[1], pt[2]);
+    /* Scrolling right, a tile comes in at the front: a shift the other way. */
+    const uint64_t kt4[4] = { kt, kt, kt, kt };
+    const int xr_a[6] = { 0, 0, 16 * 16, 0, 32 * 16, 0 }, xr_b[8] = { -15 * 16, 0, 1 * 16, 0, 17 * 16, 0, 33 * 16, 0 };
+    int p4[4];
+    bpr_pair(kta, 3, kt4, 4, xr_a, xr_b, p4);
+    CHECK(p4[0] == -1 && p4[1] == 0 && p4[2] == 1 && p4[3] == 2, "one in at the front: %d %d %d %d", p4[0], p4[1], p4[2], p4[3]);
+    /* Two leave at the front: a shift by two. */
+    const int x2_a[8] = { -31 * 16, 0, -15 * 16, 0, 1 * 16, 0, 17 * 16, 0 }, x2_b[4] = { 0, 0, 16 * 16, 0 };
+    bpr_pair(kt4, 4, kta, 2, x2_a, x2_b, pt);
+    CHECK(pt[0] == 2 && pt[1] == 3, "two out at the front: %d %d", pt[0], pt[1]);
+    /* A tie (each moved 8 by order, the shifted one too) keeps the order. */
+    const int xt_a[4] = { 0, 0, 16 * 16, 0 }, xt_b[4] = { 8 * 16, 0, 24 * 16, 0 };
+    bpr_pair(kta, 2, ktb, 2, xt_a, xt_b, pt);
+    CHECK(pt[0] == 0 && pt[1] == 1, "a tie: by order: %d %d", pt[0], pt[1]);
+    /* Five still letters and one copy replaced far off: no shift. */
+    const uint64_t kt6[6] = { kt, kt, kt, kt, kt, kt };
+    const int xo_a[12] = { 160, 160, 288, 160, 416, 160, 544, 160, 672, 160, 6400, 4000 };
+    const int xo_b[12] = { 160, 160, 288, 160, 416, 160, 544, 160, 672, 160, 800, 160 };
+    int p6[6];
+    bpr_pair(kt6, 6, kt6, 6, xo_a, xo_b, p6);
+    CHECK(p6[0] == 0 && p6[1] == 1 && p6[4] == 4 && p6[5] == 5, "one far off: no shift: %d %d %d %d", p6[0], p6[1], p6[4], p6[5]);
+    const int x3[6] = { 0, 0, 16 * 16, 0, 32 * 16, 0 };     /* 3D keys are never shifted */
+    const uint64_t k3[3] = { bpr_prim_key(0x100, 3, 3), bpr_prim_key(0x100, 3, 3), bpr_prim_key(0x100, 3, 3) };
+    bpr_pair(k3, 3, k3, 3, x3, xa, pt);
+    CHECK(pt[0] == 0 && pt[1] == 1 && pt[2] == 2, "3D by order: %d %d %d", pt[0], pt[1], pt[2]);
+
+    /* The box a plain draw is cut to: where its vertices reach, the stride and the rows. */
+    psp_draw_state bst;
+    memset(&bst, 0, sizeof bst);
+    bst.sc_x1 = 479; bst.sc_y1 = 271;
+    psp_vertex bv[2] = { 0 };
+    bv[0].x = 160; bv[0].y = 160; bv[1].x = 320; bv[1].y = 320;     /* 10..20 px: the last column and row 19 */
+    int bx[4];
+    CHECK(bpr_plain_box(bv, 2, PSP_PRIM_SPRITES, &bst, 512, 272, bx) && bx[0] == 0 && bx[1] == 0 && bx[2] == 19 &&
+          bx[3] == 19, "box %d %d %d %d", bx[0], bx[1], bx[2], bx[3]);
+    bv[1].x += 9;                       /* past a pixel's start: one column more */
+    CHECK(bpr_plain_box(bv, 2, PSP_PRIM_SPRITES, &bst, 512, 272, bx) && bx[2] == 20, "moved: column %d", bx[2]);
+    bv[1].x = 9000; bv[1].y = 9000;
+    CHECK(bpr_plain_box(bv, 2, PSP_PRIM_SPRITES, &bst, 256, 200, bx) && bx[2] == 255 && bx[3] == 199,
+          "cut at the stride and the rows: %d %d", bx[2], bx[3]);
+    bv[1].behind = 1;
+    bst.sc_x0 = 8; bst.sc_y0 = 4;
+    CHECK(bpr_plain_box(bv, 2, PSP_PRIM_SPRITES, &bst, 512, 272, bx) && bx[0] == 8 && bx[1] == 4 && bx[2] == 479 &&
+          bx[3] == 271, "behind the eye: the scissor %d %d %d %d", bx[0], bx[1], bx[2], bx[3]);
+    bst.sc_x1 = 7;
+    CHECK(!bpr_plain_box(bv, 2, PSP_PRIM_SPRITES, &bst, 512, 272, bx), "an empty scissor: none");
+    /* A line reaches the pixel its end is on: a sprite's edge there leaves it. */
+    memset(&bst, 0, sizeof bst);
+    bst.sc_x1 = 479; bst.sc_y1 = 271;
+    psp_vertex lv[2] = { 0 };
+    lv[1].x = 320; lv[1].y = 320;
+    CHECK(bpr_plain_box(lv, 2, PSP_PRIM_LINES, &bst, 512, 272, bx) && bx[2] == 20 && bx[3] == 20, "line: %d %d", bx[2], bx[3]);
+    CHECK(bpr_plain_box(lv, 2, PSP_PRIM_SPRITES, &bst, 512, 272, bx) && bx[2] == 19 && bx[3] == 19, "sprite: %d %d", bx[2], bx[3]);
 
     if (failures) printf("%d failures\n", failures);
     else printf("frames: all passed\n");

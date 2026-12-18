@@ -706,6 +706,7 @@ typedef struct {
     uint32_t rest;
     draw_rec d;
     psp_draw_state st;              /* clut and xf cleared: emit reads the rest */
+    int stride;                     /* a plain draw (gpu_draw's, not past the stride): the target's stride; else 0 */
 } rec_prim;
 /* A frame's primitives, from one present to the next that shows new ones. */
 typedef struct {
@@ -715,9 +716,10 @@ typedef struct {
     int nv, cv;
     psp_xform *xf;
     int nxf, cxf;
-    uint64_t *key;                  /* per primitive: its name (bpr_prim_key) */
+    uint64_t *key;                  /* per primitive: its name (bpr_prim_key, bpr_prim_key_2d) */
     int *pair;                      /* and the same primitive in the frame before, or -1 */
-    int ckey, cpair;
+    int *xy;                        /* and its first vertex, x then y (bpr_pair) */
+    int ckey, cpair, cxy;
     int t;                          /* the target shown */
     uint64_t at;                    /* when, SDL_GetTicksNS */
     int ok;                         /* complete, and nothing it names released */
@@ -750,8 +752,9 @@ static void *grow(void *p, int *cap, int need, size_t size) {
     return n;
 }
 
-/* A primitive and the draw made for it, kept in the frame being drawn. */
-static void record(const draw_rec *d, uint32_t rest, int prim, const psp_vertex *v, int count, const psp_draw_state *st) {
+/* A primitive and the draw made for it, kept in the frame being drawn. stride: see rec_prim. */
+static void record(const draw_rec *d, uint32_t rest, int prim, const psp_vertex *v, int count, const psp_draw_state *st,
+                   int stride) {
     frame_rec *f = &g_rec;
     if (!g_smooth || !f->ok) return;
     rec_prim *p = grow(f->p, &f->cp, f->np + 1, sizeof *f->p);
@@ -772,7 +775,7 @@ static void record(const draw_rec *d, uint32_t rest, int prim, const psp_vertex 
         }
     }
     rec_prim *r = &f->p[f->np++];
-    *r = (rec_prim){ prim, count, f->nv, xi, rest, *d, *st };
+    *r = (rec_prim){ prim, count, f->nv, xi, rest, *d, *st, stride };
     r->st.clut = NULL;
     r->st.xf = NULL;
     memcpy(f->v + f->nv, v, (size_t)count * sizeof *v);
@@ -851,12 +854,21 @@ static int cut(int t) {
         if (k) f->key = k;
         int *pr = k ? grow(f->pair, &f->cpair, f->np, sizeof *f->pair) : NULL;
         if (pr) f->pair = pr;
-        if (!pr) f->ok = 0;
+        int *xy = pr ? grow(f->xy, &f->cxy, 2 * f->np, sizeof *f->xy) : NULL;
+        if (xy) f->xy = xy;
+        if (!xy) f->ok = 0;
     }
     if (f->ok) {
-        for (int i = 0; i < f->np; i++) f->key[i] = bpr_prim_key(f->p[i].st.vaddr, f->p[i].prim, f->p[i].count);
+        for (int i = 0; i < f->np; i++) {
+            const rec_prim *r = &f->p[i];
+            const uint32_t tex = r->st.tex_enable && !r->st.clear ? r->st.tex_addr : 0;    /* as gpu_draw reads it */
+            f->key[i] = r->xf >= 0 ? bpr_prim_key(r->st.vaddr, r->prim, r->count)
+                                   : bpr_prim_key_2d(r->prim, f->v + r->first, r->count, tex);
+            f->xy[2 * i] = f->v[r->first].x;
+            f->xy[2 * i + 1] = f->v[r->first].y;
+        }
         const frame_rec *a = &g_shown[1];   /* only this thread writes g_shown */
-        if (a->ok) bpr_pair(a->key, a->np, f->key, f->np, f->pair);
+        if (a->ok) bpr_pair(a->key, a->np, f->key, f->np, a->xy, f->xy, f->pair);
         else for (int i = 0; i < f->np; i++) f->pair[i] = -1;
         f->moving = g_cam_capture && g_cam_capture(f->cam);
         f->whole = covers(f, t);
@@ -1081,7 +1093,7 @@ static void snap_draw(target *t, int z, int x0, int y0, int x1, int y1) {
     d.u.u0[0] = F_COPY | F_CLAMPU | F_CLAMPV;
     d.u.u1[0] = TW;
     d.u.u1[1] = (uint32_t)t->h;
-    record(&d, 0, PSP_PRIM_SPRITES, c, 2, &st);
+    record(&d, 0, PSP_PRIM_SPRITES, c, 2, &st, 0);
     push(&g_b, NULL, &d, 0, bpr_triangles(PSP_PRIM_SPRITES, c, 2, &st, TW, t->rows, g_b.v + g_b.nv, &skipped));
 }
 
@@ -1122,7 +1134,7 @@ static void zsnapshot(target *t, int z) {
                    .bc = { 1, 1, 1, 1 }, .rows = t->rows,
                    .pipe = 1u << 22 | 1u << 16 | (uint32_t)SDL_GPU_COMPAREOP_ALWAYS << 17 | 1u << 21 };
     d.u.u1[0] = TW;
-    record(&d, 0, PSP_PRIM_SPRITES, c, 2, &st);
+    record(&d, 0, PSP_PRIM_SPRITES, c, 2, &st, 0);
     push(&g_b, NULL, &d, 0, bpr_triangles(PSP_PRIM_SPRITES, c, 2, &st, TW, t->rows, g_b.v + g_b.nv, &skipped));
 }
 
@@ -2591,14 +2603,8 @@ static void gpu_draw(int prim, const psp_vertex *v, int count, const psp_draw_st
     if (x1 < x0 || y1 < y0) return;
     /* The lowest row and the rightmost column it can reach, within the scissor: a target covers
      * VRAM that far down, and past its stride a pixel lands in the next rows, as on the PSP. */
-    int bottom = y0, right = x0, left = x1;
-    for (int i = 0; i < count; i++) {
-        const int y = lines ? v[i].y >> 4 : (v[i].y - 1) >> 4;      /* an edge on a row's top leaves it */
-        const int x = lines ? v[i].x >> 4 : (v[i].x - 1) >> 4;
-        bottom = v[i].behind ? y1 : SDL_max(bottom, SDL_min(y, y1));
-        right = v[i].behind ? x1 : SDL_max(right, SDL_min(x, x1));
-        left = v[i].behind ? x0 : SDL_min(left, SDL_max(v[i].x >> 4, x0));
-    }
+    int bottom, right, left;
+    bpr_reach(v, count, lines, x0, y0, x1, y1, &left, &right, &bottom);
     const int stride = (int)g_t[g_cur].stride, wrap = right >= stride;
     /* At most DRAW_ROWS: snapshot's buffer and check()'s are that tall. */
     reach(&g_t[g_cur], SDL_min(bottom + 1 + (wrap ? right / stride : 0), DRAW_ROWS));
@@ -2899,7 +2905,7 @@ static void gpu_draw(int prim, const psp_vertex *v, int count, const psp_draw_st
                (key & 7u << 12) | zk;      /* the first pass's colour channels, after the write mask */
     }
     if (!wrap) {
-        record(&d, rest, prim, v, count, st);
+        record(&d, rest, prim, v, count, st, stride);
         emit(&g_b, flush, &d, rest, prim, v, count, st);
         return;
     }
@@ -2922,7 +2928,7 @@ static void gpu_draw(int prim, const psp_vertex *v, int count, const psp_draw_st
             mv[i].x -= k * stride * 16;
             mv[i].y += k * 16;
         }
-        if (!st->xf) record(&dk, rest, prim, mv, count, st);
+        if (!st->xf) record(&dk, rest, prim, mv, count, st, 0);
         emit(&g_b, flush, &dk, rest, prim, mv, count, st);
     }
 }
@@ -3119,7 +3125,8 @@ static int g_cam_hits, g_cam_prims;     /* the last redraw: transformed primitiv
  * come out the same. MOVED, t game frames after b was shown: if the camera
  * hook saw a move, the 3D world through the camera it gives for t (no
  * delay); otherwise each primitive between its place in frame a and in b,
- * t of the way (b one frame late). 2D is drawn as in b during a camera move.
+ * t of the way (b one frame late), 2D only where it is the same picture moved
+ * (bpr_lerp_2d). 2D is drawn as in b during a camera move.
  * Returns 0 when there is nothing to draw. Call with g_mu held. */
 static int redraw(const frame_rec *b, const frame_rec *a, int mode, float t) {
     if (!b->ok || !b->np) return 0;
@@ -3194,21 +3201,17 @@ static int redraw(const frame_rec *b, const frame_rec *a, int mode, float t) {
             bpr_retransform(&xf, v, r->count, st.fog, nv);
             st.xf = &xf;
             v = nv;
-        } else if (ra && ra->xf < 0 && ra->count == r->count && ra->d.tex == r->d.tex) {
-            /* 2D: each vertex between its places, unless one jumped (another sprite in the same buffer). */
-            const psp_vertex *va = a->v + ra->first;
-            int jump = 0;
-            for (int k = 0; k < r->count && !jump; k++)
-                jump = abs(va[k].x - v[k].x) > 64 * 16 || abs(va[k].y - v[k].y) > 64 * 16;
-            if (!jump) {
-                for (int k = 0; k < r->count; k++) {
-                    nv[k] = v[k];
-                    nv[k].x = va[k].x + (int)SDL_lroundf((float)(v[k].x - va[k].x) * al);
-                    nv[k].y = va[k].y + (int)SDL_lroundf((float)(v[k].y - va[k].y) * al);
-                }
-                v = nv;
-            }
+        } else if (ra && ra->xf < 0 && ra->count == r->count && ra->d.tex == r->d.tex &&
+                   bpr_lerp_2d(a->v + ra->first, v, r->count, al, nv)) {
+            v = nv;                     /* 2D: the same picture, between its places */
         }
+        /* A plain draw's box ends where the frame's vertices did: moved, they may reach past it
+         * (half a pixel on is a column more). The box for where they are now; copies past the
+         * stride and snapshots keep theirs. */
+        int box[4];
+        if (mode == MOVED && r->stride && bpr_plain_box(v, r->count, r->prim, &st, r->stride, r->d.rows, box))
+            d.sc = (SDL_Rect){ box[0] * g_scale, box[1] * g_scale, (box[2] - box[0] + 1) * g_scale,
+                               (box[3] - box[1] + 1) * g_scale };
         emit(&g_rb, flush_redraw, &d, r->rest, r->prim, v, r->count, &st);
     }
     flush_redraw();

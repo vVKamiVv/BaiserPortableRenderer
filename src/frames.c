@@ -153,6 +153,23 @@ uint64_t bpr_prim_key(uint32_t vaddr, int prim, int count) {
     return (uint64_t)vaddr << 32 | (uint64_t)(prim & 7) << 24 | (uint64_t)(count & 0xFFFFFF);
 }
 
+/* Bit 27, above the type: set in 2D keys only. */
+uint64_t bpr_prim_key_2d(int prim, const psp_vertex *v, int count, uint32_t tex) {
+    uint32_t h = 2166136261u;           /* FNV-1a over the texture and each vertex's u, v and colour */
+    uint32_t w[3] = { tex, 0, 0 };
+    for (int k = -1; k < count; k++) {
+        if (k >= 0) {
+            const float u = v[k].u == 0.0f ? 0.0f : v[k].u, t = v[k].v == 0.0f ? 0.0f : v[k].v;   /* -0 as 0 */
+            memcpy(&w[0], &u, 4);
+            memcpy(&w[1], &t, 4);
+            w[2] = v[k].rgba;
+        }
+        const unsigned char *b = (const unsigned char *)w;
+        for (int j = 0; j < (k < 0 ? 4 : 12); j++) h = (h ^ b[j]) * 16777619u;
+    }
+    return (uint64_t)h << 32 | 1u << 27 | (uint64_t)(prim & 7) << 24 | (uint64_t)(count & 0xFFFFFF);
+}
+
 typedef struct { uint64_t key; int i; } keyed;
 
 static int cmp_keyed(const void *x, const void *y) {
@@ -161,21 +178,111 @@ static int cmp_keyed(const void *x, const void *y) {
     return (a->i > b->i) - (a->i < b->i);
 }
 
-void bpr_pair(const uint64_t *keys_a, int na, const uint64_t *keys_b, int nb, int *pair) {
+int bpr_lerp_2d(const psp_vertex *va, const psp_vertex *vb, int n, float t, psp_vertex *out) {
+    for (int k = 0; k < n; k++)
+        if (abs(va[k].x - vb[k].x) > 64 * 16 || abs(va[k].y - vb[k].y) > 64 * 16 ||
+            va[k].u != vb[k].u || va[k].v != vb[k].v || va[k].rgba != vb[k].rgba) return 0;
+    for (int k = 0; k < n; k++) {
+        out[k] = vb[k];
+        out[k].x = va[k].x + (int)lroundf((float)(vb[k].x - va[k].x) * t);
+        out[k].y = va[k].y + (int)lroundf((float)(vb[k].y - va[k].y) * t);
+    }
+    return 1;
+}
+
+static int cmp_i64(const void *x, const void *y) {
+    const int64_t a = *(const int64_t *)x, b = *(const int64_t *)y;
+    return (a > b) - (a < b);
+}
+
+/* Of runs a[0..ra) and b[0..rb) of 2D primitives with one key: the shift s
+ * (b's m-th with a's (m + s)-th) whose pairs moved least by their median, so
+ * that one copy far off doesn't outweigh the rest. d: room for min(ra, rb). */
+static int best_shift(const keyed *a, int ra, const keyed *b, int rb, const int *xy_a, const int *xy_b, int64_t *d) {
+    const int lo = (ra < rb ? ra - rb : 0) - 1, hi = (ra > rb ? ra - rb : 0) + 1;
+    const int m = ra < rb ? ra : rb;
+    if (((int64_t)hi - lo + 1) * m > 1 << 16) return 0;     /* too many to try: by order */
+    int best = 0;
+    int64_t best_d = -1;
+    for (int k = 0; k <= 2 * (hi > -lo ? hi : -lo); k++) {
+        const int s = k & 1 ? (k + 1) / 2 : -(k / 2);      /* 0, 1, -1, 2, -2, ...: a tie keeps the smaller */
+        if (s < lo || s > hi) continue;
+        int n = 0;
+        for (int j = s < 0 ? -s : 0; j < rb && j + s < ra; j++, n++) {
+            const int *p = xy_b + 2 * b[j].i, *q = xy_a + 2 * a[j + s].i;
+            d[n] = llabs((int64_t)p[0] - q[0]) + llabs((int64_t)p[1] - q[1]);
+        }
+        if (!n) continue;
+        qsort(d, (size_t)n, sizeof *d, cmp_i64);
+        if (best_d < 0 || d[(n - 1) / 2] < best_d) {
+            best_d = d[(n - 1) / 2];
+            best = s;
+        }
+    }
+    return best;
+}
+
+void bpr_pair(const uint64_t *keys_a, int na, const uint64_t *keys_b, int nb, const int *xy_a, const int *xy_b,
+              int *pair) {
     for (int i = 0; i < nb; i++) pair[i] = -1;
     keyed *a = malloc(((size_t)na + 1) * sizeof *a), *b = malloc(((size_t)nb + 1) * sizeof *b);
+    int64_t *d = xy_a && xy_b ? malloc(((size_t)nb + 1) * sizeof *d) : NULL;
     if (a && b) {
         for (int i = 0; i < na; i++) a[i] = (keyed){ keys_a[i], i };
         for (int i = 0; i < nb; i++) b[i] = (keyed){ keys_b[i], i };
         qsort(a, (size_t)na, sizeof *a, cmp_keyed);
         qsort(b, (size_t)nb, sizeof *b, cmp_keyed);
-        /* Equal keys sort by order, so a merge pairs the k-th of a name in b with the k-th in a. */
+        /* Equal keys sort by order: a run of one key in each, paired k-th with k-th, or shifted (above). */
         for (int i = 0, j = 0; i < na && j < nb;) {
-            if (a[i].key < b[j].key) i++;
-            else if (a[i].key > b[j].key) j++;
-            else pair[b[j++].i] = a[i++].i;
+            if (a[i].key < b[j].key) { i++; continue; }
+            if (a[i].key > b[j].key) { j++; continue; }
+            int i1 = i, j1 = j;
+            while (i1 < na && a[i1].key == a[i].key) i1++;
+            while (j1 < nb && b[j1].key == b[j].key) j1++;
+            const int ra = i1 - i, rb = j1 - j;
+            const int s = d && (a[i].key >> 27 & 1) && (ra > 1 || rb > 1)
+                              ? best_shift(a + i, ra, b + j, rb, xy_a, xy_b, d) : 0;
+            for (int m = 0; m < rb; m++)
+                if (m + s >= 0 && m + s < ra) pair[b[j + m].i] = a[i + m + s].i;
+            i = i1;
+            j = j1;
         }
     }
     free(a);
     free(b);
+    free(d);
 }
+
+void bpr_reach(const psp_vertex *v, int count, int lines, int x0, int y0, int x1, int y1,
+               int *left, int *right, int *bottom) {
+    int b = y0, r = x0, l = x1;
+    for (int i = 0; i < count; i++) {
+        const int y = lines ? v[i].y >> 4 : (v[i].y - 1) >> 4;
+        const int x = lines ? v[i].x >> 4 : (v[i].x - 1) >> 4;
+        const int yc = y < y1 ? y : y1, xc = x < x1 ? x : x1, lx = v[i].x >> 4 > x0 ? v[i].x >> 4 : x0;
+        b = v[i].behind ? y1 : b > yc ? b : yc;
+        r = v[i].behind ? x1 : r > xc ? r : xc;
+        l = v[i].behind ? x0 : l < lx ? l : lx;
+    }
+    *left = l;
+    *right = r;
+    *bottom = b;
+}
+
+int bpr_plain_box(const psp_vertex *v, int count, int prim, const psp_draw_state *st, int stride, int rows,
+                  int box[4]) {
+    const int lines = prim == PSP_PRIM_POINTS || prim == PSP_PRIM_LINES || prim == PSP_PRIM_LINE_STRIP;
+    const int x0 = st->sc_x0 > 0 ? st->sc_x0 : 0, y0 = st->sc_y0 > 0 ? st->sc_y0 : 0;
+    if (st->sc_x1 < x0 || st->sc_y1 < y0) return 0;
+    int left, right, bottom;
+    bpr_reach(v, count, lines, x0, y0, st->sc_x1, st->sc_y1, &left, &right, &bottom);
+    if (right > stride - 1) right = stride - 1;
+    if (bottom > rows - 1) bottom = rows - 1;
+    if (right < x0 || bottom < y0) return 0;
+    box[0] = x0;
+    box[1] = y0;
+    box[2] = right;
+    box[3] = bottom;
+    return 1;
+}
+
