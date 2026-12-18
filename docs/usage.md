@@ -475,10 +475,31 @@ Other limits:
 picture at every refresh. BPR keeps each frame the game shows, and the window draws it again for
 each refresh:
 
-- With no camera hook, each primitive is drawn between its place in the last two frames
+- With no camera hook, primitives are drawn between their places in the last two kept frames
   (interpolation), so the picture runs one game frame late.
 - With a camera hook, while the hook says the camera moves by a rule the host knows, the 3D world
-  is drawn from where the camera is by then, with no delay. 2D is drawn as it was.
+  is drawn from where the camera is by then, with no delay. 2D stays as drawn.
+
+**Pairing and moving primitives.** In interpolation mode, primitives are paired across the two
+kept frames by a key:
+
+- 3D primitives are paired by vertex address, primitive type and vertex count, then order. Their
+  world, view and projection matrices blend (rotation by quaternion slerp, scale and translation
+  linearly). A world or view matrix that moves 2000 units or more, or turns 0.75 or more, between
+  frames counts as a cut and is not blended.
+- 2D (through-mode) primitives are paired by their picture: primitive type, vertex count, texture
+  address (0 when untextured), and every vertex's texture coordinates and colour, not position.
+  Copies of one picture (tiles, repeated letters) are paired in order, shifted by the number of
+  copies that entered or left at the front when that lowers the median distance moved.
+- A paired 2D primitive moves linearly between its two places only when its picture is unchanged
+  and no corner moved more than 64 pixels. An animation frame change, a fade, a scroll by texture
+  coordinates or a larger jump is drawn as in the newer frame.
+
+In both modes, a primitive drawn somewhere other than in the game's frame gets the scissor box for
+where it is drawn (bounded by the game's scissor, the target's stride and its rows), rather than
+the box the game's frame cut it to.
+
+**The camera hook.**
 
 ```c
 /* Called on the game's thread as each frame is shown. Returns nonzero if the camera is
