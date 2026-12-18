@@ -472,32 +472,52 @@ Other limits:
 ## Frames in between and the camera hook
 
 `bpr_backend_smooth(1)` (before init) gives a display faster than the game's frame rate a new
-picture at every refresh. BPR keeps each frame the game shows, and the window draws it again for
-each refresh:
+picture at every refresh. Each time the game presents a target into which new primitives were
+drawn, BPR records that frame (keeping the last two), and the window redraws the newest kept frame
+at every display refresh:
 
-- With no camera hook, primitives are drawn between their places in the last two kept frames
-  (interpolation), so the picture runs one game frame late.
-- With a camera hook, while the hook says the camera moves by a rule the host knows, the 3D world
-  is drawn from where the camera is by then, with no delay. 2D stays as drawn.
+- **Interpolation (the default, when no camera hook is moving the camera):** BPR draws paired
+  primitives between their places in the last two kept frames, so the picture runs one game frame
+  late. Unpaired primitives are drawn as in the newer frame.
+- **Camera hook (`bpr_backend_camera`):** while the hook reports that the camera is moving by a
+  rule the host knows, BPR redraws the 3D world from the camera's position at that refresh, with
+  no one-frame delay. 2D primitives stay as drawn. When a camera move ends, BPR holds the newest
+  frame as drawn instead of interpolating backward to the older frame; on later still frames it
+  falls back to interpolation.
 
-**Pairing and moving primitives.** In interpolation mode, primitives are paired across the two
-kept frames by a key:
+**Pairing and moving primitives.** In interpolation mode, BPR pairs each primitive in the newer
+kept frame with one in the older frame by a key (3D and 2D keys never match each other):
 
-- 3D primitives are paired by vertex address, primitive type and vertex count, then order. Their
-  world, view and projection matrices blend (rotation by quaternion slerp, scale and translation
-  linearly). A world or view matrix that moves 2000 units or more, or turns 0.75 or more, between
-  frames counts as a cut and is not blended.
-- 2D (through-mode) primitives are paired by their picture: primitive type, vertex count, texture
-  address (0 when untextured), and every vertex's texture coordinates and colour, not position.
-  Copies of one picture (tiles, repeated letters) are paired in order, shifted by the number of
-  copies that entered or left at the front when that lowers the median distance moved.
-- A paired 2D primitive moves linearly between its two places only when its picture is unchanged
-  and no corner moved more than 64 pixels. An animation frame change, a fade, a scroll by texture
-  coordinates or a larger jump is drawn as in the newer frame.
+- **3D primitives** (transformed draws) are paired by vertex buffer address in guest memory,
+  primitive type and vertex count, then draw order. For a paired primitive, BPR checks the
+  difference between the older and newer `world` and `view` matrices: if either changes by 2000
+  units or more on any translation axis, or by 0.75 or more in any element of its 3x3
+  rotation/scale part, BPR treats it as a cut and draws the primitive with the newer frame's
+  matrices. Otherwise, `world` and `view` blend (rotation by quaternion spherical linear
+  interpolation along the shorter arc, per-axis scale and translation linearly; mirrors and shears
+  blend element by element), the 4x4 projection matrix blends element by element linearly, and BPR
+  retransforms the vertices (recomputing fog if enabled).
+- **2D primitives** (through-mode draws, whose vertices are already in screen coordinates without
+  a 3D transform) are paired by their picture: primitive type, vertex count, texture address (0 when
+  untextured or a clear), and every vertex's texture coordinates and colour, ignoring screen
+  position. When one picture appears several times in a frame (tiles, repeated letters), BPR pairs
+  the copies in draw order, or with a small index shift around the difference in copy counts when
+  that lowers the median distance their first vertices moved (for example, when copies scroll on
+  or off at the front of the list; ties keep the smaller shift).
+- **When a 2D primitive moves:** a paired 2D primitive's vertices move linearly in x and y between
+  the two kept frames only when both frames use the same GPU texture buffer (texels were not
+  overwritten at that address), both have matching vertex count, texture coordinates and colour on
+  every vertex, and no vertex moved more than 64 pixels in x or y. An unpaired primitive, a
+  texture update, an animation frame change, a fade, a scroll by texture coordinates or a jump
+  past 64 pixels is drawn as in the newer frame.
 
-In both modes, a primitive drawn somewhere other than in the game's frame gets the scissor box for
-where it is drawn (bounded by the game's scissor, the target's stride and its rows), rather than
-the box the game's frame cut it to.
+**Scissor box for moved draws.** A scissor box is the clipping rectangle that limits which pixels
+a draw can write to. During normal drawing, BPR shrinks each plain draw's GPU scissor box on the
+right and bottom to where its vertices end in the game's frame. In both camera-hook and
+interpolation modes, BPR recomputes the scissor box of every plain draw (a draw that does not wrap
+past the target's stride) from its moved vertex positions, bounded by the game's scissor rectangle
+(from 0), the target's stride and the target's row count. VRAM snapshots and 2D draws that wrapped
+past the stride keep their recorded scissor box.
 
 **The camera hook.**
 
@@ -508,27 +528,29 @@ the box the game's frame cut it to.
 static int capture(void *state);
 
 /* Called on the window's thread, t game frames after that frame was shown (0 to 1 and
- * beyond). `from` is the VIEW matrix the game drew its 3D world with; the hook writes the
- * one for time t into `to` (both 4x3, in the GE's order). Returns 0 to draw the frame as
- * it is. */
+ * beyond). The hook writes both `from` (the 4x3 VIEW matrix the game drew its 3D world
+ * with) and `to` (the 4x3 VIEW matrix for time t), in the GE's order. Returns nonzero to
+ * apply the move, or 0 to draw the frame as it is. */
 static int move(const void *state, float t, float from[12], float to[12]);
 
 bpr_backend_smooth(1);
 bpr_backend_camera(capture, move);
 ```
 
-Primitives drawn with the `from` matrix are drawn again with `to`; 2D stays as drawn. When a
-camera move has just ended, the last frame is held rather than going back. Persona's recomp has a
-hook for its first-person dungeon
+BPR matches 3D primitives whose recorded VIEW matrix is within 1.0 in translation and 0.001 in
+every 3x3 element of `from`, moves them to `to` (recomputing fog if enabled), and leaves other 3D
+primitives and all 2D primitives as drawn. If `move` returns 0 or `from` has no inverse, the frame
+is drawn as it is. Persona's recomp has a hook for its first-person dungeon
 ([`src/camera_persona.c`](https://github.com/vVKamiVv/persona-psp-recomp/blob/main/src/camera_persona.c)),
 which reads the game's own walk and turn state.
 
-`BPR_REDRAW_CHECK=1` turns frames in between on and checks them: each shown frame drawn again
-must match the game's own, and a frame the hook moved on by one game frame is compared with the
-game's next frame. Results are printed as `bpr redraw:` lines. `BPR_REDRAW_DIR=<folder>` (the
-folder must exist) saves up to 40 pairs: the game's frame (`fNNNNNN_game.ppm`) and the frame
-drawn halfway to the next (`fNNNNNN_half.ppm`, or `fNNNNNN_half_cam.ppm` while the hook moved
-the camera).
+`BPR_REDRAW_CHECK=1` turns frames in between on and checks them: each shown frame drawn again must
+match the game's own, and a frame the hook moved on by one game frame is compared with the game's
+next frame. Results are printed as `bpr redraw:` lines. With `BPR_REDRAW_CHECK=1`,
+`BPR_REDRAW_DIR=<folder>` (the folder must exist; starts at `BPR_CHECK_FROM`, default 0) saves up
+to 40 pairs: the game's frame (`fNNNNNN_game.ppm`) and a half-frame redraw (`fNNNNNN_half.ppm`,
+halfway from the previous kept frame in interpolation mode, or `fNNNNNN_half_cam.ppm`, halfway
+toward the next frame while the camera hook moved the camera).
 
 ## The geometry-aware reverb
 
