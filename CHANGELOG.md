@@ -3,32 +3,41 @@
 BaiserPortableRenderer follows [semantic versioning](https://semver.org/) with `include/bpr/bpr.h`
 and `include/bpr/platform.h` as the contract. Before 1.0, a minor version may also change the API.
 
-## Unreleased
+## 0.3.1 (2026-12-18)
 
 ### Fixes
 - Frames in between (`bpr_backend_smooth`): 2D primitives no longer slide into another sprite's
-  place. Before, all primitives were paired across the two kept frames by vertex address; a game
+  place. Before, BPR paired all primitives across the two kept frames by vertex address; a game
   writing 2D vertices into reused memory shifts every later sprite's address whenever one sprite
   more or fewer is drawn before it, moving each sprite toward its neighbour (such as Persona's
   menu text and battle sprites built from parts). 3D primitives keep vertex-address keys (address,
-  type, vertex count, then order). 2D (through-mode) primitives are now keyed by their picture:
-  type, vertex count, texture address (0 when untextured), and every vertex's texture coordinates
-  and colour, not position. Copies of one picture (tiles, repeated letters) are paired in order,
-  shifted by the number of copies that entered or left at the front when that lowers the median
-  distance moved. A paired 2D primitive moves linearly between its two places only when its
-  picture is unchanged and no corner moved more than 64 pixels; an animation frame change, a fade,
-  or a scroll by texture coordinates is drawn as in the newer frame. Measured headless in Persona
-  with the same game frames (in-between pixels more than 24 off both neighbouring game frames):
-  menu 8,206 to 0, city map 2,574 to 0, cloud map 1,221 to 224 (a bouncing arrow).
-- Frames in between: a primitive drawn somewhere other than in the game's frame (moved by the
-  camera hook, or between its places) now gets the scissor box for where it is drawn, rather than
-  the box the game's frame cut it to (which ends at the primitive's right and bottom edges there).
-  Before, a background in two strips scrolling a pixel at a time showed a black column where the
-  strips met, and walls the camera moved closer lost slices. Measured headless in Persona with the
-  same game frames (camera-moved frames against the game's next frame, mean absolute difference
-  per colour channel, 0 to 255): first-person dungeon walk 9.056 to 0.554, battle 8.383 to 0.414.
+  type, vertex count, then draw order). 2D primitives (through-mode draws, whose vertices are
+  already in screen coordinates without a 3D transform) are now keyed by their picture: primitive
+  type, vertex count, texture address (0 when untextured or a clear), and every vertex's texture
+  coordinates and colour, ignoring screen position. Copies of one picture (tiles, repeated
+  letters) are paired in draw order, or with a small index shift around the difference in copy
+  counts when that lowers the median distance their first vertices moved (such as when copies
+  scroll on or off at the front of the list; ties keep the smaller shift). A paired 2D primitive
+  moves linearly in x and y only when both frames use the same GPU texture buffer, every vertex's
+  texture coordinates and colour match, and no vertex moved more than 64 pixels in x or y; an
+  animation frame change, a fade, a texture update, a scroll by texture coordinates or a jump past
+  64 pixels is drawn as in the newer frame. Measured headless in Persona with the same game frames
+  (in-between pixels more than 24 off both neighbouring game frames): menu 8,206 to 0, city map
+  2,574 to 0, cloud map 1,221 to 224 (a bouncing arrow).
+- Frames in between: in camera-hook and interpolation modes, each plain draw (a draw that does not
+  wrap past the target's stride) now gets its clipping rectangle (scissor box) recomputed for its
+  moved vertex positions, bounded by the game's scissor rectangle (from 0), the target's stride
+  and the target's row count. Before, moved primitives kept the scissor box shrunk to their right
+  and bottom edges in the game's frame, so a background in two strips scrolling a pixel at a time
+  showed a black column where the strips met, and walls the camera moved closer lost slices. VRAM
+  snapshots and 2D draws that wrapped past the stride keep their recorded box. Each plain draw now
+  records its target's stride, so the window thread's redraw no longer reads the target table.
+  Measured headless in Persona with the same game frames (camera-moved frames against the game's
+  next frame, mean absolute difference per colour channel, 0 to 255): first-person dungeon walk
+  9.056 to 0.554, battle 8.383 to 0.414.
 - `test_frames` now also checks 2D picture-key pairing (including shifted runs of identical
-  copies), 2D interpolation guards, and the moved-draw scissor box (`bpr_plain_box`).
+  copies), 2D movement checks (unchanged picture, within 64 pixels), and the moved-draw clipping
+  rectangle (`bpr_plain_box`).
 
 ## 0.3.0 (2026-12-18)
 
