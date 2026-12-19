@@ -15,7 +15,7 @@
 extern "C" {
 #endif
 
-#define BPR_VERSION "0.3.2"
+#define BPR_VERSION "0.3.3"
 
 /* The backend. A host calls bpr_backend.init(480, 272) and, if it returns 0,
  * psp_render_use(&bpr_backend). init fails, and the host keeps the software
