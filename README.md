@@ -283,24 +283,39 @@ software pixel, so edges differ (a mean of about 0.7 in Persona's dungeon at 2x 
 
 ### Resolution and MSAA
 
-`bpr_backend_options(scale, msaa, full_colour)` sets the picture's size (1 to 8 times the PSP's,
-or 0 for enough to cover the display's height), multisample anti-aliasing (2, 4 or 8 samples,
-fewer if the GPU can't; if a game's worth of targets doesn't fit in GPU memory, `init` lowers
-MSAA, then the scale, and says so) and full colour (no dithering or 16-bit rounding). With MSAA
-the samples are resolved into the picture once, when something reads it (the window, a check, a
-copy-back, a draw that reads its target), not after every batch. VRAM stays at 1x; VRAM the CPU
-wrote is drawn into the scaled target nearest-neighbour. Above 1x a line is one straight quad, a
-PSP pixel wide across its minor axis, rather than PSP-sized steps (`bpr_line_smooth`); points
-stay one PSP pixel. Without MSAA a triangle is moved a sixteenth of a PSP pixel, so the GPU's
-pixel centre is where the software samples; with MSAA the samples decide coverage, so triangles
-stay where the GE puts them: a shape's edge on a pixel boundary stays sharp, and where two meet,
-as in a movie or a screen drawn in strips, no seam shows. Above 1x a 2D draw that maps the
-game's own texture one texel to one PSP pixel (text, menus, logos; `bpr_one_to_one`) takes the
-nearest texel even when the game asks for bilinear: at the PSP's size the filter has nothing to
-blend there (but a sixteenth, from where the PSP samples), while between the PSP's pixels it
-would reach past the sprite into the texels beside it, a font's next glyph or a tile's far side,
-and draw a line at every edge. Stretched or rotated sprites, a texture pack's images and videos
-keep their filtering.
+`bpr_backend_options(scale, msaa, full_colour)` sets three things. `scale` is the picture's size:
+1 to 8 times the PSP's, or 0 for enough to cover the display's height. `msaa` is multisample
+anti-aliasing: 2, 4 or 8 samples, fewer if the GPU can't. `full_colour` turns off dithering and
+16-bit rounding. If a game's worth of targets doesn't fit in GPU memory, `init` lowers MSAA, then
+the scale, and says so. With MSAA the samples are resolved into the picture once, when something
+reads it (the window, a check, a copy-back, a draw that reads its target), not after every batch.
+VRAM stays at 1x; VRAM the CPU wrote is drawn into the scaled target nearest-neighbour. Above 1x a
+line is one straight quad, a PSP pixel wide across its minor axis, rather than PSP-sized steps
+(`bpr_line_smooth`); points stay one PSP pixel. Without MSAA a triangle is moved a sixteenth of a
+PSP pixel, so the GPU's pixel centre is where the software samples. With MSAA the samples decide
+coverage, so triangles stay where the GE puts them: a shape's edge on a pixel boundary stays
+sharp, and where two meet, as in a movie or a screen drawn in strips, no seam shows.
+
+Above 1x a 2D draw that maps the game's own texture one texel to one PSP pixel (text, menus,
+logos; `bpr_one_to_one`) takes the nearest texel, even when the game asks for bilinear filtering.
+At the PSP's size the filter has almost nothing to blend there (a sixteenth, from where the PSP
+samples). Between the PSP's pixels it would reach past the sprite into the texels beside it, such
+as a font's next glyph or a tile's far side, and draw a line at every edge. Stretched or rotated
+sprites, a texture pack's images and videos keep their filtering.
+
+Filtering can also draw a line along the edge of a sprite cut from a texture sheet (many pictures
+in one texture). Above 1x, the pixels at the edge sample nearer to it than the PSP's outermost
+pixel does, and take more of the next picture's texel, up to half of it. So for a pixel nearer
+the edge than the PSP's outermost sample, BPR also reads the texture at that sample's place and
+keeps the more transparent of the two results. That place is where the PSP samples (a sprite's
+pixel centre, 7/16 into the pixel for a triangle), or half a texel inside the edge if that is
+nearer the edge. The half texel is measured in the coarsest mip level sampled, a texture pack's
+levels included; with anisotropic filtering on, half a pixel of the scaled picture is added. A
+sprite then shows no more of the texels past a transparent edge than at 1x. Opaque tiles and
+strips still meet as before, since both samples have the same alpha. This covers sprites (the
+GE's rectangle primitive) and 2D (through-mode) triangles with two sides along the axes, such as
+each half of a 2D quad, without texture projection, when the draw uses the texture's alpha and is
+not a video. 1x, slanted 2D triangles and 3D draws are unchanged.
 
 `bpr_backend_anisotropy(samples)` (1 to 16, from any thread at any time, taking effect from the
 next draw) turns on anisotropic filtering. Where a linearly filtered texture is seen at a slant,
@@ -688,7 +703,7 @@ their size (its header gives the steps).
 
 | Test (target) | Covers |
 |---|---|
-| `backend` (`test_backend`) | Primitives to triangles and lines, and which 2D draws map one texel to one pixel (no GPU) |
+| `backend` (`test_backend`) | Primitives to triangles and lines, which 2D draws map one texel to one pixel, which triangles get the sprite edge sampling above 1x, and the sprite corners it uses (no GPU) |
 | `texpack` (`test_texpack`) | Texture-pack hashes, keys, `textures.ini` and `textures.zip` lookups, levels, `[games]`, several packs at once, DDS and ZIM images, the untrusted-input limits (paths outside the pack, a zip entry too large, a broken `textures.zip`, bad PNGs) |
 | `frames` (`test_frames`) | Matrix blending, drawing a primitive again through other matrices, pairing 3D and 2D primitives across frames (copies of one picture scrolling on or off, rewritten text, tiles that wobble, a word moving as one), a 2D jump from rest drawn at its new place, when a 2D primitive moves (unchanged picture, within 64 pixels), and the scissor box for moved draws |
 | `acoustics` (`test_acoustics`) | The geometry-aware reverb: the rays through a closed room, one without a roof, open ground (also seen by a camera pitched down 50 degrees), a street and far walls, a roofed room whose back the camera never sees (and the same without the roof); the kept triangles (drawn again, in and out of view, drawn once, NaN, a new place, past the cap), a camera the game puts in the world matrix that moves and turns, and 60,000 triangles' cost; the view's estimate: distances against a plane's exact ones, a closed box, open ground, both windings, off-screen, overflowing, NaN and degenerate triangles, the worst case's cost; the reverb's tail, its level (a small closed room far louder than a big half-open space), nothing with no decay or all open, bad rates and room values |

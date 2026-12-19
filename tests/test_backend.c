@@ -150,6 +150,13 @@ int main(void) {
           "a triangle past 32 bits keeps the software's sums, in 64: flags 0x%X", out[0].ex.flags);
     n = bpr_triangles(PSP_PRIM_TRIANGLES, t, 3, &st, TW, TH, out, &skipped);
     CHECK(n == 3 && (out[0].ex.flags & BPR_EX_ON) && !(out[0].ex.flags & BPR_EX_WIDE), "a small one in 32: 0x%X", out[0].ex.flags);
+    CHECK(out[0].ex.flags & BPR_EX_FLAT, "half of a 2D quad is 2D for the shader's edges: 0x%X", out[0].ex.flags);
+    n = bpr_triangles(PSP_PRIM_TRIANGLES, big, 3, &st, TW, TH, out, &skipped);
+    CHECK(n == 3 && !(out[0].ex.flags & BPR_EX_FLAT), "a slanted 2D triangle is not (its box is not its shape): 0x%X", out[0].ex.flags);
+    st.tex_proj = 1;
+    n = bpr_triangles(PSP_PRIM_TRIANGLES, t, 3, &st, TW, TH, out, &skipped);
+    CHECK(n == 3 && !(out[0].ex.flags & BPR_EX_FLAT), "nor one with a projected texture: 0x%X", out[0].ex.flags);
+    st.tex_proj = 0;
 
     /* Sprites: corners at whole pixels 2..6 cover pixel centres 2.5..5.5, so
      * the far edge sits half a subpixel past 6. Colour and depth are the
@@ -169,6 +176,8 @@ int main(void) {
     CHECK(out[0].col[0] == 0x56 && out[0].col[2] == 0x12, "sprite colour from the second vertex");
     CHECK(fabsf(out[0].pos[2] * 65535.0f - 1000.0f) < 0.01f, "sprite depth from the second vertex");
     CHECK(fabsf(out[0].uv[0]) < 1e-4f && out[0].lin == 0.0f, "u 0 at the near corner; minify filter off");
+    CHECK(out[0].ex.pos[0] == 2 * 16 && out[0].ex.pos[1] == 3 * 16 && out[0].ex.pos[2] == 6 * 16 && out[0].ex.pos[3] == 5 * 16,
+          "a sprite's corners for the shader's edges: %d,%d %d,%d", out[0].ex.pos[0], out[0].ex.pos[1], out[0].ex.pos[2], out[0].ex.pos[3]);
     st.tex_min_linear = 1;
     n = bpr_triangles(PSP_PRIM_SPRITES, sp, 2, &st, TW, TH, out, &skipped);
     CHECK(out[0].lin == 1.0f, "2 texels per pixel minifies with TFLT's minify filter");
@@ -190,6 +199,7 @@ int main(void) {
     n = bpr_triangles(PSP_PRIM_TRIANGLES, c, 3, &st, TW, TH, out, &skipped);
     CHECK(n == 6, "a triangle cut by the near plane draws as two: %d", n);
     for (int i = 0; i < n; i++) CHECK(out[i].pos[3] > 0, "cut vertices are in front: w %f", out[i].pos[3]);
+    CHECK(!(out[0].ex.flags & BPR_EX_FLAT), "a transformed triangle is not: 0x%X", out[0].ex.flags);
     st.xf = NULL;
 
     skipped = 0;

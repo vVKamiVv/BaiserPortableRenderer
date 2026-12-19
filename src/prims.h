@@ -26,13 +26,19 @@ typedef struct {
     float q[3], pq_c;   /* 1 / w (perspective) */
 } bpr_exact;
 /* BPR_EX_SPRITE: a sprite's u and v as DrawRectangle's, from a's position (pos[0], pos[1]),
- * u[0] and v[0], and the steps per 16 subpixels in u[1] and v[1]. */
+ * u[0] and v[0], and the steps per 16 subpixels in u[1] and v[1]; b's position in pos[2], pos[3]. */
+/* BPR_EX_FLAT: a through-mode triangle with two sides along the axes (half of a 2D quad), its
+ * u and v linear on the screen (no texture projection). Drawn larger than the PSP's, such a
+ * triangle or a sprite is sampled between its edges and the PSP's outermost samples as at
+ * those samples (or half a texel in, if nearer), where the texture is more transparent
+ * there: a sprite from a sheet doesn't take more of the texels beyond its rectangle than
+ * the PSP shows. */
 /* BPR_EX_COVER: drawn as its pixel box, the shader keeping the pixels the software's edge
  * tests pass, with its three "sample on this edge is left out" bits (a-b, b-c, c-a) at
  * BPR_EX_EDGES: for a sliver where the software's rounded right-side test and the GPU's
  * exact top-left rule disagree. */
 enum { BPR_EX_ON = 1, BPR_EX_GOURAUD = 2, BPR_EX_PERSP = 4, BPR_EX_PROJ = 8, BPR_EX_SPRITE = 16,
-       BPR_EX_COVER = 32, BPR_EX_EDGES = 6, BPR_EX_WIDE = 512 };
+       BPR_EX_COVER = 32, BPR_EX_EDGES = 6, BPR_EX_WIDE = 512, BPR_EX_FLAT = 1024 };
 
 /* One GPU vertex, 180 bytes, as shaders/ge.hlsl reads it. */
 typedef struct {

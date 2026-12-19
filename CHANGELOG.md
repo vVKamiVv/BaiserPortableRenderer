@@ -3,6 +3,33 @@
 BaiserPortableRenderer follows [semantic versioning](https://semver.org/) with `include/bpr/bpr.h`
 and `include/bpr/platform.h` as the contract. Before 1.0, a minor version may also change the API.
 
+## Unreleased
+
+### Fixes
+- Drawing above 1x (`bpr_backend_options` with `scale` above 1): bilinearly filtered sprites cut
+  from a texture sheet no longer show thin lines along their edges. Previously, outermost pixels at
+  higher scales sampled closer to a sprite's texture edge than any 1x PSP pixel does, pulling up to
+  half of the neighbouring texel from the sheet (versus about an eighth in the measured Persona
+  scene) and turning a faint 1x bleed into a visible line. Now, for sprites (the GE's rectangle
+  primitive) and untransformed (through-mode) triangles with two axis-aligned sides and no texture
+  projection, when texture alpha is enabled and the draw is not a video frame, each edge uses an
+  inset cutoff at the nearer of two positions: the PSP's outermost sample (pixel centre for a
+  sprite, 7/16 into the pixel for a triangle) or half a texel inside the edge. The half-texel
+  distance uses the coarsest sampled mip level (including texture-pack mip levels), plus half a
+  target pixel when anisotropic filtering is active. Any pixel closer to the edge than that cutoff
+  also samples at the cutoff and keeps whichever of the two samples has lower alpha (`edge_place()`
+  in `shaders/ge.hlsl`; `axis_right()` in `src/prims.c`; `BPR_EX_FLAT` in `src/prims.h`). Opaque
+  tiles and strips cut from one texture still meet as before because both samples have equal alpha.
+  1x draws, 3D triangles, slanted or texture-projected 2D triangles, draws without texture alpha and
+  videos are unchanged. Unit tests in `test_backend` now check `BPR_EX_FLAT` assignment and sprite
+  corner coordinates. Measured in Persona at 8x (MSAA 1 with an HD texture pack and MSAA 8 without,
+  on Direct3D 12 and Vulkan): a battle sprite's edge pixel changed from RGB (114, 112, 105) to (155,
+  138, 142) with MSAA 8, and from (105, 108, 95) to (155, 139, 142) with MSAA 1 and the pack,
+  against the 1x value of (155, 138, 141). At 2x against 0.3.2 across eight scenes (40 game frames
+  each): the menu, a battle start and two cloud maps are identical; a city map differs on 146 pixels
+  by at most 2 of 255 per colour channel; and three fight scenes differ on about 22,000 pixels each,
+  all along sprite edges.
+
 ## 0.3.2 (2026-12-18)
 
 ### Fixes

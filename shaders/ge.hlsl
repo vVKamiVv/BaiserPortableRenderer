@@ -405,6 +405,59 @@ float4 dread(float4 pos, int4 c, int dth) {
 static bool g_exact_uv = false;     // u and v as the software's to the bit: no snapping
 static bool g_drop = false;         // outside a BPR_EX_COVER box's triangle: discarded once the derivatives are taken
 
+// Interpolation lands a hair either side of a 1/16 texel step the software hits exactly
+// (1:1 sprites and UI); that close, take the step.
+float2 snap16(float2 uv) {
+    const float2 g = round(uv * 16.0) / 16.0;
+    if (!g_exact_uv && abs(uv.x - g.x) < 1.0 / 1024.0) uv.x = g.x;
+    if (!g_exact_uv && abs(uv.y - g.y) < 1.0 / 1024.0) uv.y = g.y;
+    return uv;
+}
+
+// The texture at (u, v), du and dv its steps across and down the pixel. Anisotropic
+// (bpr_backend_anisotropy): where a pixel covers a long thin run of texels, up to u3.w samples
+// along it (one a texel at most), and the level from the run's short side, or its length over
+// u3.w if that is longer: a pack's level, and a cap on the game's.
+int4 tex_filtered(float2 uv, uint sel, bool lin, float lod, float2 du, float2 dv) {
+    if (!(lin && u3.w > 1.0)) return tex_at(uv, sel, lin, lod, 16.0);
+    const float la = length(du), lb = length(dv), lmax = max(la, lb), lmin = min(la, lb);
+    // A helper lane's derivatives can be infinite or NaN: no samples along them, a finite level.
+    const bool valid = !isnan(la) && !isnan(lb), finite = valid && !isinf(lmax) && lmax < 65536.0;   // isnan survives fast math
+    const float lodn = finite ? clamp(log2(max(max(lmin, lmax / u3.w), 1e-6)), 0.0, u3.z - 1.0)
+                              : (valid ? u3.z - 1.0 : 0.0);
+    const int n = finite && lmax > 1.0 ? (int)min(ceil(lmax / max(lmin, 1.0)), u3.w) : 1;
+    if (n <= 1) return tex_at(uv, sel, lin, lodn, valid ? lodn : 16.0);   // NaN: the game's own level
+    const float2 run = la >= lb ? du : dv;
+    int4 acc = 0;
+    for (int k = 0; k < n; k++) acc += tex_at(uv + run * ((k + 0.5) / n - 0.5), sel, lin, lodn, lodn);
+    return (acc + n / 2) / n;
+}
+
+// Where a pixel of a 2D triangle (BPR_EX_FLAT) or a sprite drawn larger than the PSP's lies
+// nearer the primitive's edges than the PSP's outermost samples, the place it takes the
+// texture from instead, in the target's pixels (shade): those samples', or half a texel
+// inside the edge if that is nearer, as no nearer sample reaches past it. du, dv: the texture
+// as sampled (a pack's included), in level-0 texels; coarse: level-0 texels in a texel of
+// the coarsest level sampled; spread: anisotropic filtering's samples reach half a target
+// pixel further along the pixel. The PSP samples a triangle's pixel 7/16 into it, its
+// left and top edges in, and a sprite's at the centre, both corners in; without MSAA the
+// GPU's triangles lie a sixteenth right and down (prims.c). A primitive the PSP draws no
+// column or row of stays as it is.
+float2 edge_place(VSOut i, float s, float2 du, float2 dv, float2 coarse, bool spread, bool msaa) {
+    const bool spr = (i.e1.w & 16u) != 0u;
+    const int2 a = asint(i.e0.xy), b = asint(i.e0.zw), c = spr ? a : asint(i.e1.xy);
+    const int2 lo = min(a, min(b, c)), hi = max(a, max(b, c));
+    const int2 n0 = spr ? (lo + 7) >> 4 : (lo + 8) >> 4;            // the first pixel the PSP draws...
+    const int2 n1 = spr ? (hi - 8) >> 4 : ((hi + 8) >> 4) - 1;      // ...and the last
+    const float k = spr ? 8.0 : 7.0, sh = spr || msaa ? 0.0 : 1.0;  // in 16ths of a PSP pixel
+    const float2 cu = abs(du) / coarse, cv = abs(dv) / coarse;      // in texels of that level, u and v
+    const float2 run = float2(max(cu.x, cu.y), max(cv.x, cv.y)) * s;    // its texels a PSP pixel, across and down
+    const float2 half_texel = 8.0 / max(run, 1e-6) + (spread ? 8.0 / s : 0.0);
+    const float2 l = min(float2(n0 * 16) + k, float2(lo) + half_texel), h = max(float2(n1 * 16) + k, float2(hi) - half_texel);
+    const float2 p = i.pos.xy, c0 = (l + sh) / 16.0 * s, c1 = (h + sh) / 16.0 * s;
+    return float2(n1.x >= n0.x ? clamp(p.x, c0.x, c1.x) : p.x, n1.y >= n0.y ? clamp(p.y, c0.y, c1.y) : p.y);
+}
+
 // Edge function p->q at (x, y), 12.4, in 32-bit wrapping arithmetic: right whenever the result
 // fits, which bpr_exact's area makes so for pixels inside.
 int edge_fn(int2 p, int2 q, int x, int y) {
@@ -546,7 +599,7 @@ VSOut exact(VSOut i) {
 // strict tests between near-equal depths, as where surfaces meet, the other way.
 float zround(float z) { return clamp(floor(z + 0.5), 0.0, 65535.0); }
 
-float4 shade(VSOut i) {
+float4 shade(VSOut i, bool msaa) {
     uint fl = u0.x;
     // Projected with a q at or below 0 (prims.c): u and v over q here, per pixel.
     if (((uint)i.lin & 512u) && !g_exact_uv) i.uv /= i.pq;
@@ -568,38 +621,31 @@ float4 shade(VSOut i) {
     if (fl & F_DNEG) d = -d;
     if (!(fl & F_CLEAR)) {
         if (fl & F_TEX) {
-            // Interpolation lands a hair either side of a 1/16 texel step the
-            // software hits exactly (1:1 sprites and UI); that close, take the step.
-            float2 uv = i.uv * u3.xy, g = round(uv * 16.0) / 16.0;
-            if (!g_exact_uv && abs(uv.x - g.x) < 1.0 / 1024.0) uv.x = g.x;
-            if (!g_exact_uv && abs(uv.y - g.y) < 1.0 / 1024.0) uv.y = g.y;
+            const float2 uv = snap16(i.uv * u3.xy);
             int4 t;
             uint sel = (uint)i.lin & 511u;
             if (sel & 256u) sel = slope_sel(i.sw);      // slope mode on a triangle whose w varies
             const bool lin = (fl & F_LINEAR) != 0 || ((fl & F_NEAREST) == 0 && (sel & 1u) != 0);
-            // Anisotropic (bpr_backend_anisotropy): where a pixel covers a long thin run of
-            // texels, up to u3.w samples along it (one a texel at most), and the level from
-            // the run's short side, or its length over u3.w if that is longer: a pack's
-            // level, and a cap on the game's.
             if (fl & F_VIDEO) {
                 t = bicubic(uv);
-            } else if (lin && u3.w > 1.0) {
-                const float la = length(du), lb = length(dv), lmax = max(la, lb), lmin = min(la, lb);
-                // A helper lane's derivatives can be infinite or NaN: no samples along them, a finite level.
-                const bool valid = !isnan(la) && !isnan(lb), finite = valid && !isinf(lmax) && lmax < 65536.0;   // isnan survives fast math
-                const float lodn = finite ? clamp(log2(max(max(lmin, lmax / u3.w), 1e-6)), 0.0, u3.z - 1.0)
-                                          : (valid ? u3.z - 1.0 : 0.0);
-                const int n = finite && lmax > 1.0 ? (int)min(ceil(lmax / max(lmin, 1.0)), u3.w) : 1;
-                if (n > 1) {
-                    const float2 run = la >= lb ? du : dv;
-                    int4 acc = 0;
-                    for (int k = 0; k < n; k++) acc += tex_at(uv + run * ((k + 0.5) / n - 0.5), sel, lin, lodn, lodn);
-                    t = (acc + n / 2) / n;
-                } else {
-                    t = tex_at(uv, sel, lin, lodn, valid ? lodn : 16.0);   // NaN: the game's own level
-                }
             } else {
-                t = tex_at(uv, sel, lin, lod, 16.0);
+                t = tex_filtered(uv, sel, lin, lod, du, dv);
+                // Nearer a 2D primitive's edge than the PSP's outermost pixel centres, the texture
+                // as at that centre where it is more transparent there: at 8x a sprite's edge took
+                // half of the texel beyond its rectangle on the sheet and the PSP's an eighth (a
+                // line along it), while opaque tiles and strips still meet as they are drawn.
+                if ((i.e1.w & (16u | 1024u)) && u2.z > 1u && (fl & F_TALPHA) && t.a > 0) {
+                    int lc = 0;     // the coarsest level tex_at takes: the next one too where it blends
+                    if (fl & F_MIPS) lc = min((int)((sel >> 1) & 7u) + ((sel >> 4) > 0u ? 1 : 0), (int)u6.z);
+                    else if (u3.z > 1.0) lc = min((int)floor(lod) + (lod > floor(lod) ? 1 : 0), (int)u3.z - 1);
+                    const level lv = level_of(lc);
+                    const float2 coarse = float2(u1.xy) / max(float2(lv.w, lv.h), 1.0);
+                    const float2 e = edge_place(i, (float)u2.z, du, dv, coarse, lin && u3.w > 1.0, msaa) - i.pos.xy;
+                    if (any(e != 0.0)) {
+                        const int4 tc = tex_filtered(snap16(i.uv * u3.xy + du * e.x + dv * e.y), sel, lin, lod, du, dv);
+                        if (tc.a < t.a) t = tc;
+                    }
+                }
             }
             c = combine(t, c);
         }
@@ -632,14 +678,14 @@ float4 shade(VSOut i) {
 float4 ps_main(VSOut i, out float depth : SV_Depth) : SV_Target0 {
     i = exact(i);
     depth = zround(i.z) / 65535.0;
-    return shade(i);
+    return shade(i, false);
 }
 
 // With MSAA the GPU's own depth, per sample, so surfaces that cross stay smooth; the
 // depth as the software's goes to a second target, which is what reads it back.
 float4 ps_msaa(VSOut i, out float zc : SV_Target1) : SV_Target0 {
     zc = zround(i.z) / 65535.0;
-    return shade(i);
+    return shade(i, true);
 }
 
 // The guest's depth buffer over the GPU's, after a primitive the software drew

@@ -258,6 +258,23 @@ Call the backend's `shutdown` (`bpr_backend.shutdown()`) on the game's thread af
 present and before exiting. It stops the pipeline cache's thread, the upscaling workers and the
 reverb's thread.
 
+Drawing above 1x: with `scale` above 1, VRAM stays at 1x, lines draw as smooth quads one PSP pixel
+wide, and video frames without mip levels use Catmull-Rom bicubic filtering. A 2D draw that maps
+the game's own texture one texel to one PSP pixel (`bpr_one_to_one`) uses nearest-neighbour
+sampling even when the game requests bilinear filtering, keeping text and menus sharp without
+pulling adjacent texels across edges. Stretched or rotated sprites, texture-pack images and those
+video frames are not forced to nearest-neighbour. For sprites (the GE's rectangle primitive) and
+untransformed (through-mode) triangles with two axis-aligned sides and no texture projection, when
+texture alpha is enabled and the draw is not a video, each edge uses an inset cutoff at the nearer
+of two positions: the PSP's outermost sample (pixel centre for a sprite, 7/16 into the pixel for a
+triangle) or half a texel inside the edge. That half-texel distance uses the coarsest sampled mip
+level (including texture-pack mip levels), plus half a target pixel when anisotropic filtering is
+active. A pixel closer to the edge than the cutoff also samples at the cutoff and keeps whichever
+of the two samples has lower alpha. Sprites cut from a texture sheet then pull no more of
+neighbouring texels across a transparent border than at 1x, while opaque tiles and strips still
+meet as before. Scale 1, 3D triangles, slanted or texture-projected 2D triangles, draws without
+texture alpha and videos are unchanged.
+
 Texture packs: a pack folder holds `textures.ini`, or hash-named images alone, or `textures.zip`
 (which must contain `textures.ini` and is used instead of the folder's files). Images may be PNG,
 DDS (BC1, BC2, BC3, BC7), KTX2 (Basis ETC1S or UASTC) or ZIM. Textures are matched by PPSSPP's
