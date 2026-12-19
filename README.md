@@ -415,6 +415,11 @@ game on a thread of its own: `bpr_window_open` opens the window on the main thre
 thread, then `bpr_window_run(quit)` runs the window there until it is closed or `quit` returns
 nonzero. `bpr_window_closed` can be asked from any thread.
 
+Each `bpr_backend.present`, on the game's thread, sends the frame's draws to the GPU and then
+waits until the GPU has finished the frame from two presents before, with a window or without. At
+most two frames are then queued on the GPU: a GPU slower than the game holds the game back instead
+of filling memory, and a GPU that keeps up never makes the game wait.
+
 The window reads the game's front buffer (`psp_display_read`) and presents it through SDL's GPU
 API (Direct3D 12, Vulkan or Metal), scaled with the picture's aspect (the PSP's, or wider with
 widescreen). It presents a picture only when
@@ -462,44 +467,53 @@ the window draws the plain scale for the rest of the run. There is no SMAA.
 
 ### Frames in between
 
-`bpr_backend_smooth(1)`, before `init`, turns on frames in between, so a display faster than the
-game's frame rate gets a new picture at every refresh. Each frame the game shows is recorded:
-every primitive's draw state, input vertices and matrices. A present keeps a frame only when new
-primitives were drawn into the target it shows, so a game showing a buffer again changes nothing.
-BPR keeps the last two frames. The window presents at every refresh and draws the newest kept
-frame again for that moment (`src/frames.c` holds the maths, tested without a GPU in
-`test_frames`):
+Calling `bpr_backend_smooth(1)` before `init` turns on frames in between, so a display faster than
+the game's frame rate gets a new picture at every refresh. Each time the game presents a target
+with new primitives in it, BPR records that frame: every primitive's draw state, input vertices and
+matrices. A present with no new draws (a game showing a buffer again) changes nothing. BPR keeps
+the last two frames. The window presents at every refresh and redraws the newest kept frame for
+that moment (`src/frames.c` holds the maths, tested without a GPU in `test_frames`):
 
 - **With a host camera hook (`bpr_backend_camera(capture, move)`):** `capture` runs on the game's
-  thread as each frame is shown. It reports whether the camera is moving by a rule the host knows
-  and saves up to `BPR_CAMERA_STATE` (256) bytes of state. `move` runs on the window's thread. It
-  writes `from`, the VIEW matrix the game drew its 3D world with, and `to`, the VIEW matrix for
-  `t` game frames later, or returns 0 to draw the frame as it is. BPR draws the 3D primitives
-  drawn with `from` through `to`, with no delay. Other 3D primitives and all 2D stay as drawn.
-  When a camera move ends, BPR shows the newest frame as drawn, rather than going back toward the
-  older one, until the next kept frame.
-- **Without a camera move (interpolation):** BPR draws each primitive between its places in the
-  two kept frames, so the picture runs one game frame late. A primitive with no partner in the
-  older frame is drawn as in the newer one. 3D primitives are paired by vertex address, primitive
-  type and vertex count, then draw order. Their world and view matrices blend (rotation by
-  quaternion slerp, scale and translation linearly), and the projection element by element. If the
-  world or view matrix moves 2000 units or more on an axis, or an element of its rotation and
-  scale part changes by 0.75 or more, BPR treats it as a cut and uses the newer frame's matrices.
-- **2D primitives** (through-mode draws, whose vertices are already in screen coordinates) are
-  paired by their picture, not their position: primitive type, vertex count, texture address, and
-  every vertex's texture coordinates and colour. Copies of one picture (tiles, repeated letters)
-  are paired in draw order, or shifted a few copies along when that lowers the median distance
-  they moved, as when copies scroll on or off at the front. A paired 2D primitive moves only when
-  its picture is unchanged (the same texture, texture coordinates and colours) and no vertex moved
-  more than 64 pixels. An animation frame change, a fade, a scroll by texture coordinates or a larger jump
-  is drawn as in the newer frame.
+  thread as each frame is presented. It reports whether the camera is moving by a rule the host
+  knows and saves up to `BPR_CAMERA_STATE` (256) bytes of state. `move` runs on the window's
+  thread. It writes `from`, the VIEW matrix the game drew its 3D world with, and `to`, the VIEW
+  matrix `t` game frames later, or returns 0 to draw the frame as it is. BPR redraws the 3D
+  primitives drawn with `from` as seen through `to`, with no one-frame delay. Other 3D primitives
+  and all 2D primitives stay as drawn. When a camera move ends, BPR shows the newest frame as drawn
+  until the next kept frame, rather than going back toward the older one.
+- **Without a camera move (interpolation):** BPR pairs each primitive in the newer frame with one
+  in the older frame and draws it between its two places, so the picture runs one game frame late.
+  A primitive without a pair is drawn as in the newer frame. 3D primitives are paired by vertex
+  address in PSP memory, primitive type and vertex count, then draw order. Their `world` and
+  `view` matrices blend (rotation by spherical interpolation of quaternions along the shorter arc,
+  scale and translation linearly, mirrors and shears element by element), and the projection
+  blends element by element. If `world` or `view` moves 2000 units or more on an axis, or an
+  element of its 3x3 rotation and scale part changes by 0.75 or more, BPR takes it as a cut and
+  uses the newer frame's matrices.
+- **2D primitives in interpolation** (through-mode draws, whose vertices are already in screen
+  coordinates) are paired by their picture, not their position: primitive type, vertex count,
+  texture address (0 when untextured or a clear), and every vertex's texture coordinates and
+  colour. Distances are in PSP pixels. Copies of one picture (tiles, repeated letters) are paired
+  in draw order, or shifted a few copies along when that lowers the median distance they moved, as
+  when copies scroll on or off at the front. A copy whose first vertex moved more than 2 pixels in
+  x or y keeps its pair only if the 2D primitive drawn just before or just after it in the newer
+  frame moved by exactly the same offset. The letters of a line the game rewrites (a battle menu's
+  help line) then don't slide to other copies' places, while a row or panel moving as one, or tiles
+  wobbling by a pixel or two, still move. A 2D primitive at rest in the older frame (it had not
+  moved since the frame before, or was new) whose first vertex then moves more than 8 pixels in x
+  or y is drawn at its new place: a menu cursor or highlight jumping a row snaps instead of showing
+  halfway between rows. A paired 2D primitive moves only when its picture is unchanged (the same
+  texture contents, texture coordinates and colours) and no vertex moved more than 64 pixels. A
+  texture update, an animation frame change, a fade, a scroll by texture coordinates or a larger
+  jump is drawn as in the newer frame.
 
-In both modes, a moved draw gets a new scissor box (the rectangle a draw can't write outside) for
-where it is drawn now, within the game's scissor, the target's stride and its rows. The box from
-the game's frame ends at the right and bottom edges the draw's vertices reached there, so it would
+In both modes, a moved draw gets a new scissor box (the rectangle a draw can't write outside) from
+its moved vertices, within the game's scissor, the target's stride and its rows. The box from the
+game's frame ends at the right and bottom edges the draw's vertices reached there, so it would
 clip the moved draw at its old edges. VRAM snapshots and draws that wrap past the target's stride
-keep their recorded box. [docs/usage.md](docs/usage.md#frames-in-between-and-the-camera-hook) gives
-the exact rules.
+keep their recorded box. [docs/usage.md](docs/usage.md#frames-in-between-and-the-camera-hook)
+gives the exact rules.
 
 A frame that begins by covering the 480 columns shown (clear sprites, or VRAM the CPU wrote) is
 drawn again from black. A frame that repaints only part of its buffer is drawn again from a copy
@@ -605,7 +619,7 @@ The feature is complete for now, opt-in and not yet shipped in a game. What it l
 | 9. The last GE cases drawn through the software, one primitive at a time, drawn on the GPU | Done: projected vertices with q at or below 0 and primitives past a target's stride are drawn on the GPU; left to the software are mip levels past 1024 texels and, past the stride, primitives as wide as it, behind the eye or with depth of another stride, which none of the game runs logged reaches |
 | 10. Widescreen, opt-in: a wider projection and viewport for 3D, with 2D kept at the PSP's aspect; the HUD needs a per-game setting | Done, opt-in (`bpr_backend_widescreen`, `BPR_WIDE`): 3D squeezed through its transform into a buffer the game shows, the window stretching it to its aspect; 2D kept at the PSP's aspect in the middle, or pinned to the screen's edges with `bpr_backend_widescreen_hud(BPR_HUD_EDGES)` (`BPR_WIDE_HUD=edges`), which a host sets per game. Tried in Monster Hunter Freedom Unite at 2.37 and Kingdom Hearts Birth by Sleep at 21:9 (see [its limits](#widescreen)) |
 | 11. Post-processing, opt-in: sharpening, FXAA or SMAA where MSAA is off, CRT and LCD filters | Done, opt-in, in the window only (`bpr_window_post`, `BPR_POST`, F3): FXAA while MSAA is off, contrast-adaptive sharpening, a CRT and an LCD look; VRAM and the backend's picture untouched. SMAA is not done (see [its limits](#post-processing)) |
-| 12. Upscaled textures without a pack: an xBRZ-style filter applied as textures are loaded | Done, opt-in (`bpr_backend_upscale`, `BPR_UPSCALE`): 2 to 4 times, every mip level, through an edge-directed filter in the manner of xBR written for this library (xBRZ's code is GPL and was not used), on worker threads, so the game's thread never waits. Kingdom Hearts Birth by Sleep at 3x ran at the same frame rate as without (see [its limits](#texture-upscaling)) |
+| 12. Upscaled textures without a pack: an xBRZ-style filter applied as textures are loaded | Done, opt-in (`bpr_backend_upscale`, `BPR_UPSCALE`): 2 to 4 times, every mip level, through an edge-directed filter in the manner of xBR written for this library (xBRZ's code is GPL and was not used), on worker threads, so the game's thread never waits for the filter. Kingdom Hearts Birth by Sleep at 3x ran at the same frame rate as without (see [its limits](#texture-upscaling)) |
 | 13. VRAM's swizzled depth view (0x04200000 and 0x04600000), once a game is found that reads it | Planned |
 | 14. Android and iOS, through SDL3's GPU layer (Vulkan and Metal) | Planned |
 
@@ -676,7 +690,7 @@ their size (its header gives the steps).
 |---|---|
 | `backend` (`test_backend`) | Primitives to triangles and lines, and which 2D draws map one texel to one pixel (no GPU) |
 | `texpack` (`test_texpack`) | Texture-pack hashes, keys, `textures.ini` and `textures.zip` lookups, levels, `[games]`, several packs at once, DDS and ZIM images, the untrusted-input limits (paths outside the pack, a zip entry too large, a broken `textures.zip`, bad PNGs) |
-| `frames` (`test_frames`) | Matrix blending, drawing a primitive again through other matrices, pairing 3D and 2D primitives across frames (copies of one picture scrolling on or off too), when a 2D primitive moves (unchanged picture, within 64 pixels), and the scissor box for moved draws |
+| `frames` (`test_frames`) | Matrix blending, drawing a primitive again through other matrices, pairing 3D and 2D primitives across frames (copies of one picture scrolling on or off, rewritten text, tiles that wobble, a word moving as one), a 2D jump from rest drawn at its new place, when a 2D primitive moves (unchanged picture, within 64 pixels), and the scissor box for moved draws |
 | `acoustics` (`test_acoustics`) | The geometry-aware reverb: the rays through a closed room, one without a roof, open ground (also seen by a camera pitched down 50 degrees), a street and far walls, a roofed room whose back the camera never sees (and the same without the roof); the kept triangles (drawn again, in and out of view, drawn once, NaN, a new place, past the cap), a camera the game puts in the world matrix that moves and turns, and 60,000 triangles' cost; the view's estimate: distances against a plane's exact ones, a closed box, open ground, both windings, off-screen, overflowing, NaN and degenerate triangles, the worst case's cost; the reverb's tail, its level (a small closed room far louder than a big half-open space), nothing with no decay or all open, bad rates and room values |
 | `upscale` (`test_upscale`) | The upscaling filter: flat textures unchanged at every factor, a straight edge left sharp, a diagonal staircase smoothed, no colour from transparent texels, a gentle ramp smooth and rising, an alpha-0 texture's RGB kept, an odd factor on an odd, non-square size, bad sizes refused |
 | `platform` (`test_platform`) | With SDL3: letterbox maths (a 21:9 picture too), stick mapping and `bpr_audio_start` refusing bad arguments (it opens no window or audio device) |

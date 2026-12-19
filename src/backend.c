@@ -262,6 +262,7 @@ static SDL_AtomicInt g_up_ndone;        /* jobs done, waiting for up_install */
 static uint64_t g_up_bytes;             /* texels copied for jobs not yet put in (game thread) */
 static int g_up_failed;                 /* no worker could be made: upscaling stays off */
 static uint64_t g_present_ns;           /* the last present (SDL_GetTicksNS) */
+static SDL_GPUFence *g_inflight[2];     /* the last two frames' ends on the GPU (bpr_present) */
 #define UP_QUEUE_BYTES (256ull << 20)
 static uint32_t g_up_gen;
 void bpr_backend_upscale(int factor) { SDL_SetAtomicInt(&g_up_want, factor >= 2 ? SDL_min(factor, 4) : 0); }
@@ -719,7 +720,8 @@ typedef struct {
     uint64_t *key;                  /* per primitive: its name (bpr_prim_key, bpr_prim_key_2d) */
     int *pair;                      /* and the same primitive in the frame before, or -1 */
     int *xy;                        /* and its first vertex, x then y (bpr_pair) */
-    int ckey, cpair, cxy;
+    unsigned char *mv;              /* and whether it is 2D and moved from its pair (bpr_pair_starts) */
+    int ckey, cpair, cxy, cmv;
     int t;                          /* the target shown */
     uint64_t at;                    /* when, SDL_GetTicksNS */
     int ok;                         /* complete, and nothing it names released */
@@ -856,7 +858,9 @@ static int cut(int t) {
         if (pr) f->pair = pr;
         int *xy = pr ? grow(f->xy, &f->cxy, 2 * f->np, sizeof *f->xy) : NULL;
         if (xy) f->xy = xy;
-        if (!xy) f->ok = 0;
+        unsigned char *mv = xy ? grow(f->mv, &f->cmv, f->np, 1) : NULL;
+        if (mv) f->mv = mv;
+        if (!mv) f->ok = 0;
     }
     if (f->ok) {
         for (int i = 0; i < f->np; i++) {
@@ -870,6 +874,7 @@ static int cut(int t) {
         const frame_rec *a = &g_shown[1];   /* only this thread writes g_shown */
         if (a->ok) bpr_pair(a->key, a->np, f->key, f->np, a->xy, f->xy, f->pair);
         else for (int i = 0; i < f->np; i++) f->pair[i] = -1;
+        bpr_pair_starts(f->key, f->np, a->xy, f->xy, a->ok ? a->mv : NULL, f->mv, f->pair);
         f->moving = g_cam_capture && g_cam_capture(f->cam);
         f->whole = covers(f, t);
         g_part += !f->whole;
@@ -3811,6 +3816,11 @@ static void bpr_shutdown(void) {
     g_pipe_th = NULL;
     up_stop();
     room_stop();
+    for (int i = 0; i < 2; i++)
+        if (g_inflight[i]) {
+            SDL_ReleaseGPUFence(g_dev, g_inflight[i]);
+            g_inflight[i] = NULL;
+        }
     psp_render_software.shutdown();
 }
 
@@ -4065,6 +4075,17 @@ static void bpr_present(uint32_t addr, uint32_t stride, int fmt) {
     if (t && t->dirty) snapshot(t, zbuf_for(0));    /* the CPU wrote it: a movie frame, say */
     if (!t) vm_flush(addr, stride * SH * (fmt == 3 ? 4u : 2u));     /* the window shows VRAM */
     flush();
+    /* At most two frames queued on the GPU, as a swapchain allows: the window's thread waits for
+     * its own presents, not for the game's draws, so a GPU slower than the game (high scale and
+     * MSAA, or a run without a window on a fast clock) queued frames, each holding its uploads
+     * and uniform buffers, until memory ran out. */
+    SDL_GPUFence **slot = &g_inflight[g_frame & 1];
+    if (*slot) {
+        SDL_WaitForGPUFences(g_dev, true, slot, 1);
+        SDL_ReleaseGPUFence(g_dev, *slot);
+    }
+    SDL_GPUCommandBuffer *mark = SDL_AcquireGPUCommandBuffer(g_dev);
+    *slot = mark ? SDL_SubmitGPUCommandBufferAndAcquireFence(mark) : NULL;
     up_install();                       /* textures the workers upscaled, from the next frame */
     g_present_ns = SDL_GetTicksNS();
     if (t) resolve(t);                  /* the window, check and kept frames read the picture */
