@@ -3,7 +3,7 @@
 BaiserPortableRenderer follows [semantic versioning](https://semver.org/) with `include/bpr/bpr.h`
 and `include/bpr/platform.h` as the contract. Before 1.0, a minor version may also change the API.
 
-## Unreleased
+## 0.3.3 (2026-12-18)
 
 ### Fixes
 - Drawing above 1x (`bpr_backend_options` with `scale` above 1): bilinearly filtered sprites cut
