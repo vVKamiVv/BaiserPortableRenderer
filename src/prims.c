@@ -108,6 +108,17 @@ static uint32_t cover(const psp_vertex *a, const psp_vertex *b, const psp_vertex
     return BPR_EX_COVER | (uint32_t)(x0 | x1 << 1 | x2 << 2) << BPR_EX_EDGES;
 }
 
+/* Two sides along the axes, as each half of a 2D quad: its bounding box is the quad's, which
+ * the shader's edges (BPR_EX_FLAT) take the PSP's outermost samples from. */
+static int axis_right(const psp_vertex *a, const psp_vertex *b, const psp_vertex *c) {
+    const psp_vertex *p[3] = { a, b, c };
+    for (int i = 0; i < 3; i++) {
+        const psp_vertex *o = p[i], *q = p[(i + 1) % 3], *r = p[(i + 2) % 3];
+        if ((o->x == q->x && o->y == r->y) || (o->x == r->x && o->y == q->y)) return 1;
+    }
+    return 0;
+}
+
 /* The software samples a pixel 7/16 into it, a GPU at its centre: moving the
  * triangle a sixteenth right and down makes the two the same point, and the
  * top-left rule then leaves right edges and flat bottoms to the neighbour, as
@@ -131,6 +142,7 @@ static int tri(const psp_vertex *a, const psp_vertex *b, const psp_vertex *c, co
                       (per_pixel ? 256.0f : 0.0f);
     bpr_exact ex;
     exact(a, b, c, area, st, &ex);
+    if (!st->xf && !st->tex_proj && axis_right(a, b, c)) ex.flags |= BPR_EX_FLAT;
     const uint32_t cv = (ex.flags & BPR_EX_ON) ? cover(a, b, c, area) : 0;
     if (cv) {           /* its pixel box; the shader keeps what the software draws */
         ex.flags |= cv;
@@ -187,6 +199,8 @@ static int sprite(const psp_vertex *a, const psp_vertex *b, const psp_draw_state
     ex.flags = BPR_EX_SPRITE;
     ex.pos[0] = a->x;
     ex.pos[1] = a->y;
+    ex.pos[2] = b->x;
+    ex.pos[3] = b->y;
     ex.u[0] = a->u;
     ex.v[0] = a->v;
     ex.u[1] = du;
