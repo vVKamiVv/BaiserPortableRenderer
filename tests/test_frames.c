@@ -209,7 +209,62 @@ int main(void) {
     const int xo_b[12] = { 160, 160, 288, 160, 416, 160, 544, 160, 672, 160, 800, 160 };
     int p6[6];
     bpr_pair(kt6, 6, kt6, 6, xo_a, xo_b, p6);
-    CHECK(p6[0] == 0 && p6[1] == 1 && p6[4] == 4 && p6[5] == 5, "one far off: no shift: %d %d %d %d", p6[0], p6[1], p6[4], p6[5]);
+    /* ...and the far one, moved alone among still copies, is left unpaired (drawn as in b). */
+    CHECK(p6[0] == 0 && p6[1] == 1 && p6[4] == 4 && p6[5] == -1, "one far off: no shift: %d %d %d %d", p6[0], p6[1], p6[4], p6[5]);
+    /* Text rewritten in place: x t y t -> x t y t with the t's elsewhere; x and y (drawn once each) stay. */
+    psp_vertex gx[2] = { 0 }, gy[2] = { 0 };
+    gx[1].u = 8; gy[0].u = 8; gy[1].u = 16; gx[1].v = gy[1].v = 16; gx[0].rgba = gx[1].rgba = gy[0].rgba = gy[1].rgba = 0xFFFFFFFF;
+    const uint64_t kx = bpr_prim_key_2d(PSP_PRIM_SPRITES, gx, 2, 0x04100000), ky = bpr_prim_key_2d(PSP_PRIM_SPRITES, gy, 2, 0x04100000);
+    const uint64_t kw[4] = { kx, kt, ky, kt };
+    const int xw_a[8] = { 0, 0, 16 * 16, 0, 32 * 16, 0, 48 * 16, 0 }, xw_b[8] = { 0, 0, 8 * 16, 0, 32 * 16, 0, 56 * 16, 0 };
+    bpr_pair(kw, 4, kw, 4, xw_a, xw_b, p4);
+    CHECK(p4[0] == 0 && p4[1] == -1 && p4[2] == 2 && p4[3] == -1, "rewritten text: letters not slid: %d %d %d %d", p4[0], p4[1], p4[2], p4[3]);
+    /* A wobble of a pixel or two among still copies (a tiled background): kept. */
+    const int xb_b[8] = { 0, 0, 16 * 16 + 16, 16, 32 * 16, 0, 48 * 16 - 32, 0 };
+    bpr_pair(kw, 4, kw, 4, xw_a, xb_b, p4);
+    CHECK(p4[1] == 1 && p4[3] == 3, "a wobble: kept: %d %d", p4[1], p4[3]);
+    /* The same letters moving with their word: kept. */
+    const int xm_b[8] = { 8 * 16, 0, 24 * 16, 0, 40 * 16, 0, 56 * 16, 0 };
+    bpr_pair(kw, 4, kw, 4, xw_a, xm_b, p4);
+    CHECK(p4[0] == 0 && p4[1] == 1 && p4[2] == 2 && p4[3] == 3, "a word moving: kept: %d %d %d %d", p4[0], p4[1], p4[2], p4[3]);
+    /* A 2D move from rest (a cursor's jump) is unpaired; one already under way is kept. */
+    {
+        const uint64_t ks[3] = { kx, ky, bpr_prim_key(0x100, 3, 3) };
+        const int sa[6] = { 0, 0, 32 * 16, 0, 0, 0 }, sb[6] = { 0, 21 * 16, 32 * 16, 0, 40 * 16, 0 };
+        int ps[3] = { 0, 1, 2 };
+        unsigned char ma[3] = { 0, 0, 0 }, mb[3];
+        bpr_pair_starts(ks, 3, sa, sb, ma, mb, ps);
+        CHECK(ps[0] == -1 && mb[0] == 1, "a jump from rest: unpaired, moved: %d %d", ps[0], mb[0]);
+        CHECK(ps[1] == 1 && mb[1] == 0, "still: kept: %d %d", ps[1], mb[1]);
+        CHECK(ps[2] == 2 && mb[2] == 0, "3D: untouched: %d %d", ps[2], mb[2]);
+        int pm[3] = { 0, 1, 2 };
+        ma[0] = 1;
+        bpr_pair_starts(ks, 3, sa, sb, ma, mb, pm);
+        CHECK(pm[0] == 0 && mb[0] == 1, "moving on: kept: %d %d", pm[0], mb[0]);
+        int pn[3] = { 0, 1, 2 };
+        bpr_pair_starts(ks, 3, sa, sb, NULL, mb, pn);
+        CHECK(pn[0] == -1 && pn[1] == 1, "no frame before: a move is a start: %d %d", pn[0], pn[1]);
+        int pw[3] = { 0, 1, 2 };
+        const int sw[6] = { 0, 16, 32 * 16, 8 * 16, 0, 0 };
+        ma[0] = 0;
+        bpr_pair_starts(ks, 3, sa, sw, ma, mb, pw);
+        CHECK(pw[0] == 0 && pw[1] == 1 && mb[0] == 1 && mb[1] == 1, "a wobble from rest: kept: %d %d", pw[0], pw[1]);
+        ma[0] = 1;
+        int pu[3] = { -1, 1, 2 };
+        bpr_pair_starts(ks, 3, sa, sb, ma, mb, pu);
+        CHECK(pu[0] == -1 && mb[0] == 0, "unpaired: not moved: %d %d", pu[0], mb[0]);
+        /* moved_a is read at the pair's index in a, not b's: b's 0 pairs with a's 1. */
+        const int sc_a[4] = { 0, 0, 0, 0 }, sc_b[4] = { 0, 21 * 16, 0, 0 };
+        unsigned char mc_a[2] = { 0, 1 }, mc_b[2];
+        int pc[2] = { 1, 0 };
+        bpr_pair_starts(ks, 2, sc_a, sc_b, mc_a, mc_b, pc);
+        CHECK(pc[0] == 1 && mc_b[0] == 1, "moved_a at the pair's index: kept: %d %d", pc[0], mc_b[0]);
+        mc_a[1] = 0;
+        pc[0] = 1;
+        pc[1] = 0;
+        bpr_pair_starts(ks, 2, sc_a, sc_b, mc_a, mc_b, pc);
+        CHECK(pc[0] == -1, "moved_a at the pair's index: a start: %d", pc[0]);
+    }
     const int x3[6] = { 0, 0, 16 * 16, 0, 32 * 16, 0 };     /* 3D keys are never shifted */
     const uint64_t k3[3] = { bpr_prim_key(0x100, 3, 3), bpr_prim_key(0x100, 3, 3), bpr_prim_key(0x100, 3, 3) };
     bpr_pair(k3, 3, k3, 3, x3, xa, pt);

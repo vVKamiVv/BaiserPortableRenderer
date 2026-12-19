@@ -227,6 +227,7 @@ void bpr_pair(const uint64_t *keys_a, int na, const uint64_t *keys_b, int nb, co
     for (int i = 0; i < nb; i++) pair[i] = -1;
     keyed *a = malloc(((size_t)na + 1) * sizeof *a), *b = malloc(((size_t)nb + 1) * sizeof *b);
     int64_t *d = xy_a && xy_b ? malloc(((size_t)nb + 1) * sizeof *d) : NULL;
+    unsigned char *copy = d ? calloc((size_t)nb + 1, 1) : NULL;        /* one of several copies: 1, gone: 2 */
     if (a && b) {
         for (int i = 0; i < na; i++) a[i] = (keyed){ keys_a[i], i };
         for (int i = 0; i < nb; i++) b[i] = (keyed){ keys_b[i], i };
@@ -242,15 +243,47 @@ void bpr_pair(const uint64_t *keys_a, int na, const uint64_t *keys_b, int nb, co
             const int ra = i1 - i, rb = j1 - j;
             const int s = d && (a[i].key >> 27 & 1) && (ra > 1 || rb > 1)
                               ? best_shift(a + i, ra, b + j, rb, xy_a, xy_b, d) : 0;
-            for (int m = 0; m < rb; m++)
+            for (int m = 0; m < rb; m++) {
                 if (m + s >= 0 && m + s < ra) pair[b[j + m].i] = a[i + m + s].i;
+                if (copy && (a[i].key >> 27 & 1) && (ra > 1 || rb > 1)) copy[b[j + m].i] = 1;
+            }
             i = i1;
             j = j1;
         }
     }
+    /* A copy that moved more than 2 pixels keeps its pair only beside a 2D neighbour in b's draw
+     * order that moved by the same offset: text rewritten in place leaves each letter's copies
+     * elsewhere, so letters paired across it would slide, where a row or panel moving together
+     * moves as one. */
+    for (int i = 0; copy && i < nb; i++) {
+        if (copy[i] != 1 || pair[i] < 0) continue;
+        const int dx = xy_b[2 * i] - xy_a[2 * pair[i]], dy = xy_b[2 * i + 1] - xy_a[2 * pair[i] + 1];
+        int with = abs(dx) <= 2 * 16 && abs(dy) <= 2 * 16;     /* a wobble: tiles of a moving background */
+        for (int n = i - 1; n <= i + 1 && !with; n += 2)
+            with = n >= 0 && n < nb && (keys_b[n] >> 27 & 1) && pair[n] >= 0 &&
+                   xy_b[2 * n] - xy_a[2 * pair[n]] == dx && xy_b[2 * n + 1] - xy_a[2 * pair[n] + 1] == dy;
+        if (!with) copy[i] = 2;
+    }
+    for (int i = 0; copy && i < nb; i++)
+        if (copy[i] == 2) pair[i] = -1;
     free(a);
     free(b);
     free(d);
+    free(copy);
+}
+
+void bpr_pair_starts(const uint64_t *keys_b, int nb, const int *xy_a, const int *xy_b, const unsigned char *moved_a,
+                     unsigned char *moved_b, int *pair) {
+    for (int i = 0; i < nb; i++) {
+        moved_b[i] = 0;
+        const int j = pair[i];
+        if (j < 0 || !(keys_b[i] >> 27 & 1) || (xy_b[2 * i] == xy_a[2 * j] && xy_b[2 * i + 1] == xy_a[2 * j + 1])) continue;
+        moved_b[i] = 1;
+        const int jump = 8 * 16;    /* a few pixels from rest is a wobble or a slow start; more is a jump */
+        if ((!moved_a || !moved_a[j]) &&
+            (abs(xy_b[2 * i] - xy_a[2 * j]) > jump || abs(xy_b[2 * i + 1] - xy_a[2 * j + 1]) > jump))
+            pair[i] = -1;
+    }
 }
 
 void bpr_reach(const psp_vertex *v, int count, int lines, int x0, int y0, int x1, int y1,

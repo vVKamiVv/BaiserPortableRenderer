@@ -3,6 +3,41 @@
 BaiserPortableRenderer follows [semantic versioning](https://semver.org/) with `include/bpr/bpr.h`
 and `include/bpr/platform.h` as the contract. Before 1.0, a minor version may also change the API.
 
+## Unreleased
+
+### Fixes
+- Frames in between (`bpr_backend_smooth`): rewritten 2D text no longer slides repeated letters
+  across a line, and menu cursors or highlights jumping a row no longer appear halfway between
+  rows. When one 2D picture appears more than once in either frame (such as tiles or repeated
+  letters), a copy whose first vertex moved more than 2 PSP pixels in x or y now keeps its pair
+  (`bpr_pair`) only when the primitive drawn immediately before or immediately after it in the
+  newer frame is also a paired 2D primitive whose first vertex moved by the exact same (x, y)
+  offset; otherwise BPR draws it as in the newer frame. The 2-pixel allowance keeps a tiled
+  background whose tiles wobble by a pixel or two moving together without opening seams. After
+  pairing, BPR unpairs any 2D primitive whose first vertex moved more than 8 PSP pixels in x or y
+  from rest (`bpr_pair_starts`) and draws it as in the newer frame; a primitive counts as at rest
+  when its pair in the older frame had not moved since the kept frame before that, or was new
+  there. Primitives already moving (such as a sliding
+  panel or scrolling row) and moves of up to 8 PSP pixels from rest still interpolate. Measured
+  headless in Persona with the same game frames (in-between pixels more than 24 off both
+  neighbouring game frames, 0.3.1 to this change): battle menu while the cursor moves 7,158 to 192;
+  a second cursor stretch 480 to 480; menu 0, city map 0, two cloud maps and four battle scenes
+  equal or lower.
+- Presenting a frame (`bpr_backend.present`) now limits queued GPU work to at most two frames:
+  after submitting the current frame's draws, the game's thread waits for the GPU to finish the
+  frame from two presents earlier, and `bpr_backend.shutdown` releases any remaining fences. When
+  the GPU keeps up, the game's thread does not wait; when the GPU falls two frames behind, the
+  game's thread waits for it. Before, nothing made the game's thread wait for the GPU (the window's
+  thread waited only for its own presents, and headless runs had no wait at all). When the GPU was
+  slower than the game (for example at high scale with MSAA, or in a headless run on a fixed
+  clock), frames queued without limit, each holding its cycled upload and uniform buffers, until
+  memory ran out and SDL crashed. Seen in 0.3.0 and 0.3.1 at 8x scale with 8x MSAA and an HD
+  texture pack without a window: private memory rose from 1.6 GB to 9.7 GB in seconds before a
+  segfault (3 of 3 runs crashed at the same frame); now 6 of 6 runs reach the end with private
+  memory peaking at 2.8 GB, and 400 headless Persona game frames are byte-identical with and without
+  the wait. Runs in a window at 8x scale, 8x MSAA, full colour, frames in between and the HD
+  texture pack ran 134 and 150 seconds with no errors.
+
 ## 0.3.1 (2026-12-18)
 
 ### Fixes

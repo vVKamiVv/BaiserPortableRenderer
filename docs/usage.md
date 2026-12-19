@@ -168,9 +168,14 @@ Create the game's thread with a 16 MiB stack. psprecomp gives each guest thread 
 stack, and its boot thread is whichever thread calls `psp_threadman_reset`, which here is the
 game's thread.
 
-The window reads the game's front buffer, so neither the window nor the game waits on the other.
-It presents with vsync when the game shows a new picture, when the window changes, and at least
-every 100 ms; with frames in between on, it presents at every display refresh.
+The window reads the game's front buffer, so neither the window nor the game waits on the other's
+presents. When the game presents a frame (`bpr_backend.present`), BPR submits that frame's draws
+and then waits for the GPU to finish the frame from two presents earlier. This caps queued GPU work
+at two frames, both with a window and headless. Without this wait, a GPU slower than the game (for
+example at high scale with MSAA, or in a headless run) would accumulate queued frames and their
+upload and uniform buffers until memory ran out; when the GPU keeps up, the game's thread does not
+wait. The window presents with vsync when the game shows a new picture, when the window changes,
+and at least every 100 ms; with frames in between on, it presents at every display refresh.
 
 Input and window keys (keyboard input is read only while the window has focus; the first gamepad
 connected is read even when it does not):
@@ -486,30 +491,42 @@ at every display refresh:
   falls back to interpolation.
 
 **Pairing and moving primitives.** In interpolation mode, BPR pairs each primitive in the newer
-kept frame with one in the older frame by a key (3D and 2D keys never match each other):
+kept frame with one in the older frame by a key (3D and 2D keys never match each other). All 2D
+distance thresholds below are in PSP pixels (480 x 272 screen coordinates):
 
-- **3D primitives** (transformed draws) are paired by vertex buffer address in guest memory,
-  primitive type and vertex count, then draw order. For a paired primitive, BPR checks the
-  difference between the older and newer `world` and `view` matrices: if either changes by 2000
-  units or more on any translation axis, or by 0.75 or more in any element of its 3x3
-  rotation/scale part, BPR treats it as a cut and draws the primitive with the newer frame's
-  matrices. Otherwise, `world` and `view` blend (rotation by quaternion spherical linear
-  interpolation along the shorter arc, per-axis scale and translation linearly; mirrors and shears
-  blend element by element), the 4x4 projection matrix blends element by element linearly, and BPR
-  retransforms the vertices (recomputing fog if enabled).
-- **2D primitives** (through-mode draws, whose vertices are already in screen coordinates without
-  a 3D transform) are paired by their picture: primitive type, vertex count, texture address (0 when
-  untextured or a clear), and every vertex's texture coordinates and colour, ignoring screen
-  position. When one picture appears several times in a frame (tiles, repeated letters), BPR pairs
-  the copies in draw order, or with a small index shift around the difference in copy counts when
-  that lowers the median distance their first vertices moved (for example, when copies scroll on
-  or off at the front of the list; ties keep the smaller shift).
-- **When a 2D primitive moves:** a paired 2D primitive's vertices move linearly in x and y between
-  the two kept frames only when both frames use the same GPU texture buffer (texels were not
-  overwritten at that address), both have matching vertex count, texture coordinates and colour on
-  every vertex, and no vertex moved more than 64 pixels in x or y. An unpaired primitive, a
-  texture update, an animation frame change, a fade, a scroll by texture coordinates or a jump
-  past 64 pixels is drawn as in the newer frame.
+- **3D primitives** (transformed draws): BPR pairs them by vertex buffer address in guest memory,
+  primitive type and vertex count, then draw order. For each pair, BPR compares the older and newer
+  `world` and `view` matrices. If either changes by 2000 units or more on any translation axis, or
+  by 0.75 or more in any element of its 3x3 rotation/scale part, BPR treats it as a cut and draws
+  the primitive with the newer frame's matrices. Otherwise, BPR blends `world` and `view` (rotation
+  by shortest-arc quaternion spherical linear interpolation, per-axis scale and translation
+  linearly; mirrors and shears element by element), blends the 4x4 projection matrix linearly
+  element by element, and retransforms the vertices (recomputing fog if enabled).
+- **2D primitives** (GE through-mode draws, whose vertices are already in screen coordinates
+  without a 3D transform): BPR pairs them by their picture, ignoring screen position. The key
+  covers primitive type, vertex count, texture address (0 when untextured or a clear), and every
+  vertex's texture coordinates and colour. When one picture appears more than once in either frame
+  (such as tiles or repeated letters), BPR pairs the copies in draw order, or applies a small index
+  shift around the difference in copy counts when that lowers the median distance their first
+  vertices moved (for example, when copies scroll on or off at the front of the list; ties keep the
+  smaller shift). If such a copy's first vertex moved more than 2 pixels in x or y, it keeps its
+  pair only when the primitive drawn immediately before or immediately after it in the newer frame
+  is also a paired 2D primitive whose first vertex moved by the exact same (x, y) offset; otherwise
+  BPR unpairs it. This stops rewritten text (such as a menu's help line) from sliding repeated
+  letters across the line, while keeping wobbling tiles (up to 2 pixels) and rows or panels moving
+  together paired. A picture drawn once in each frame keeps its pair regardless of its neighbours.
+- **2D movement checks:** after pairing, BPR unpairs any 2D primitive whose first vertex moved more
+  than 8 pixels in x or y from rest and draws it as in the newer frame. A primitive counts as at
+  rest when its pair in the older frame had not moved since the kept frame before that, or was new
+  there (with no pair in it). Menu cursors and highlights jumping a row
+  therefore snap instead of appearing halfway between rows, while primitives already in motion
+  (such as a sliding panel or scrolling row) and moves of up to 8 pixels from rest still
+  interpolate. At redraw time, a primitive that kept its pair interpolates linearly in x and y only
+  when both frames use the same GPU texture buffer (texels were not overwritten at that address),
+  have matching vertex count, texture coordinates and colour on every vertex, and have no vertex
+  that moved more than 64 pixels in x or y. BPR draws any unpaired primitive, texture update,
+  animation frame change, fade, scroll by texture coordinates or jump past 64 pixels as in the
+  newer frame.
 
 **Scissor box for moved draws.** A scissor box is the clipping rectangle that limits which pixels
 a draw can write to. During normal drawing, BPR shrinks each plain draw's GPU scissor box on the
@@ -675,7 +692,7 @@ never succeeded. Its parts:
 | textures, new layouts and depth buffers taken from the GPU instead | Reads the GPU served from its own copy of VRAM, with no wait |
 | VRAM pages read back after | Pages of that GPU copy read back later because the CPU side reached them |
 | pack images let go for the budget | Texture-pack images released to stay within `BPR_PACK_MB` |
-| s waiting on read-backs | All the time spent waiting on the GPU, depth's share, and the worst single frame's |
+| s waiting on read-backs | Time spent waiting on GPU read-backs (VRAM and depth copy-backs, checks and screenshots), depth's share, and the worst single frame's; excludes the two-frame GPU wait at present |
 
 With frames in between on, a second line counts the frames kept, how many of them repaint only
 part of the picture, how many redraws started from the picture before, and the GPU buffers

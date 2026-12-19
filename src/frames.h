@@ -40,6 +40,11 @@ void bpr_retransform(const psp_xform *xf, const psp_vertex *in, int n, int fog, 
  * max(0, na' - nb') + 1, na' and nb' the copies in each frame; a tie keeps the
  * smaller shift. One tile scrolled out at the front pairs the rest each with
  * itself, not with its neighbour; one copy far off doesn't shift the rest.
+ * Such a copy that moved more than 2 pixels keeps its pair only when the 2D
+ * primitive drawn just before or after it in b moved by the same offset:
+ * letters of text rewritten in place (a menu's help line) land at other
+ * copies' places, and a row or panel that moves, moves together. A picture
+ * drawn once in each frame keeps its pair however it moved.
  * A transformed primitive's key (bpr_prim_key) is its vertex address, type and
  * vertex count: its model's vertices stay where they are. A 2D (through-mode)
  * one's (bpr_prim_key_2d) is its picture: type, count, texture address (0 when
@@ -52,6 +57,17 @@ uint64_t bpr_prim_key(uint32_t vaddr, int prim, int count);
 uint64_t bpr_prim_key_2d(int prim, const psp_vertex *v, int count, uint32_t tex);
 void bpr_pair(const uint64_t *keys_a, int na, const uint64_t *keys_b, int nb, const int *xy_a, const int *xy_b,
               int *pair);
+
+/* After bpr_pair: which of b's 2D primitives moved from their pair in a
+ * (moved_b, 1 or 0), and the pairs of those that were still before and moved
+ * more than 8 pixels, unpaired: such a jump from rest is drawn as in b. A
+ * game's menu cursor or highlight jumps from one row to the next; a panel
+ * sliding or a row scrolling was already moving and is drawn between its
+ * places, and so is a wobble of a pixel or two (a background drawn as tiles
+ * that each move a little: snapping some of them would open seams). moved_a: the
+ * same for a against the frame before it, or NULL (nothing was moving). */
+void bpr_pair_starts(const uint64_t *keys_b, int nb, const int *xy_a, const int *xy_b, const unsigned char *moved_a,
+                     unsigned char *moved_b, int *pair);
 
 /* The lowest row and the leftmost and rightmost columns a primitive's vertices
  * reach, in pixels, within the box x0..x1, y0..y1: an edge on a row's top or a
