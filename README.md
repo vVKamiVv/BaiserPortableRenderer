@@ -233,9 +233,10 @@ from the depth test on. That covers:
 - dither under a blend whose source term isn't made in the shader;
 - the absolute-difference op, two fixed colours, and a doubled destination alpha (2 * Ad,
   1 - 2 * Ad);
-- a blend whose two terms the GPU would round together where the software rounds each, or one
-  term, on a GPU whose blend unit rounds a product unlike the software (`init` draws two blends
-  to find out, and AMD's integrated Radeon rounds some a step low where NVIDIA's don't);
+- at 1x without MSAA, a blend whose two terms the GPU multiplies by a factor other than one or
+  zero (the GPU rounds their sum once, where the software rounds each product), or one such term
+  on a GPU whose blend unit rounds a product unlike the software (`init` draws two blends to find
+  out; AMD's integrated Radeon rounds some products a step low, NVIDIA's GPUs don't);
 - the stencil test and its operations: the alpha byte is the stencil; the pixels the stencil test
   fails, and those it passes where depth fails, get passes of their own before the draw. A test
   every pixel passes, whose operations keep the stencil or set it to zero or the reference, and
@@ -243,11 +244,18 @@ from the depth test on. That covers:
   the GPU's blend takes the source alpha as a factor;
 - logic ops, and a write mask that keeps part of a channel.
 
-A primitive whose triangles overlap each other is drawn in runs that don't, each copying the
-target again, so each pixel reads what the triangle before left, as the software's do (counted
-in `bpr_backend_report`). With MSAA the samples are resolved into the picture first and the
-shader reads that, so at an edge it reads their mean; the rounding refinements (16-bit cuts,
-dither, two terms rounded apart) are left to the fixed function there.
+A primitive whose triangles overlap each other is drawn in runs that don't overlap. Each run
+copies the target again, so each pixel reads what the triangle before it left, as in the software
+(`bpr_backend_report` counts the runs). With MSAA, the shader reads the picture resolved from the
+samples, so at an edge it reads their mean.
+
+Three cases read the target only without MSAA: a blend on a 16-bit framebuffer, dither, and a
+blend that differs from the software's only in rounding. With MSAA, the GPU's fixed-function
+blending draws them, without the software's 16-bit cut, dither or rounding. Above 1x without
+MSAA, the first two still read the target, but the rounding case doesn't: edges and
+interpolation already differ from the software's there, so a rounding step isn't worth a copy of
+the target for every run. So above 1x or with MSAA, a blended picture that a game reads back as
+data (a CLUT index, a colour key) can be a step off.
 
 ### What the software draws
 
@@ -279,7 +287,8 @@ logging the difference. It compares each picture and depth buffer copied back wi
 software's, instead of writing it, as well as each picture and depth buffer taken into the GPU's
 copy of VRAM. `bpr_backend_report` counts them, with the time spent waiting on read-backs, the
 check's own included. When scaled, `BPR_CHECK` compares each scale x scale block's mean with the
-software pixel, so edges differ (a mean of about 0.7 in Persona's dungeon at 2x and 4x).
+software pixel, so edges differ (a mean of about 0.7 in Persona's dungeon at 2x and 4x), and a
+blend can be a rounding step off.
 
 ### Resolution and MSAA
 

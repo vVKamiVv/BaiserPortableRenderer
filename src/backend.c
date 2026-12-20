@@ -2799,9 +2799,13 @@ static void gpu_draw(int prim, const psp_vertex *v, int count, const psp_draw_st
             const int rounded = (!(fl & F_PREMUL) && sf != SDL_GPU_BLENDFACTOR_ONE && sf != SDL_GPU_BLENDFACTOR_ZERO) +
                                 (df != SDL_GPU_BLENDFACTOR_ONE && df != SDL_GPU_BLENDFACTOR_ZERO);
             if (!exact && op != 3 && op != 4) dread = 1;    /* min and max read no factor */
-            /* Rounding as the software's: not with MSAA, whose edges aren't the software's anyway. */
+            /* The software's 16-bit cut and dither: not with MSAA, whose edges aren't the software's
+             * anyway. Its rounding only at the PSP's size: larger, edges and interpolation aren't the
+             * software's pixel for pixel, and a step of rounding isn't worth a read of the target per
+             * run. shortcut: a blended picture a game reads back as data above 1x (a CLUT index, a
+             * colour key) may be a step off, as with MSAA; read the target there if a game needs it. */
             if (!ms && ((t->fmt != 3 && !g_full) || (st->dither && !g_full && !(fl & F_PREMUL)) ||
-                        (op <= 2 && rounded >= (g_blend_rounds ? 2 : 1))))
+                        (g_scale == 1 && op <= 2 && rounded >= (g_blend_rounds ? 2 : 1))))
                 dread = 1;
             key |= 1u | (uint32_t)sf << 1 | (uint32_t)df << 5 | (uint32_t)OP[op < 5 ? op : 4] << 9;
         }
@@ -3772,7 +3776,9 @@ static int bpr_init(int width, int height) {
         return -1;
     }
     g_blend_rounds = blend_rounds();
-    if (!g_blend_rounds) SDL_Log("bpr: the GPU's blending rounds unlike the software's: those blends read the target");
+    if (!g_blend_rounds)
+        SDL_Log("bpr: the GPU's blending rounds unlike the software's: %s", g_scale == 1 && g_samples == SDL_GPU_SAMPLECOUNT_1
+                ? "those blends read the target" : "left to the GPU's blending above 1x and with MSAA");
     bpr_prims_cover = g_scale == 1 && g_samples == SDL_GPU_SAMPLECOUNT_1;  /* the shader's exact path (u6.w bit 3) */
     bpr_prims_msaa = g_samples != SDL_GPU_SAMPLECOUNT_1;
     bpr_pack_close();
