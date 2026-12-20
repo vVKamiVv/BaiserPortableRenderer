@@ -3,7 +3,7 @@
 BaiserPortableRenderer follows [semantic versioning](https://semver.org/) with `include/bpr/bpr.h`
 and `include/bpr/platform.h` as the contract. Before 1.0, a minor version may also change the API.
 
-## Unreleased
+## 0.3.4 (2026-12-19)
 
 ### Fixes
 - Drawing above 1x without MSAA (`bpr_backend_options` with `scale` above 1 and `msaa` 1): a blend
