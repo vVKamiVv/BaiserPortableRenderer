@@ -3,6 +3,32 @@
 BaiserPortableRenderer follows [semantic versioning](https://semver.org/) with `include/bpr/bpr.h`
 and `include/bpr/platform.h` as the contract. Before 1.0, a minor version may also change the API.
 
+## Unreleased
+
+### Fixes
+- Drawing above 1x without MSAA (`bpr_backend_options` with `scale` above 1 and `msaa` 1): a blend
+  that differs from the software's only in rounding no longer reads its target (README, "Blending,
+  and drawing that reads the target"); the GPU's fixed-function blending draws it, as it already did
+  with MSAA. This covers two cases. On any GPU: a blend whose two terms the GPU multiplies by a
+  factor other than one or zero, since the GPU rounds their sum once where the software rounds each
+  product. On a GPU whose blend unit rounds a product unlike the software (`init` tests for this): a
+  blend with one such term. Above 1x, edges and interpolation already differ from the software's, so
+  exact rounding isn't worth a copy of the target for every run. The cost showed on AMD's integrated
+  Radeon (Direct3D 12, 8x), whose blend unit rounds unlike the software: nearly every alpha blend
+  (source term made in the shader, destination factor 1 - As) read its target, about 100 runs a
+  frame, and Persona's cutscenes lagged. Unchanged: at 1x without MSAA these blends still read the
+  target, and without MSAA the README list's 16-bit framebuffer and dither cases still read it at
+  every scale. Known limit: above 1x, a blended picture that a game reads back as data (a CLUT
+  index, a colour key) can be a rounding step off, as it already could with MSAA. Measured headless
+  on Persona's scripted route (boot, load, a dungeon walk into a battle, about 7,080 game frames) at
+  8x without MSAA, with `init`'s rounding test forced to report such a GPU: runs that read their
+  target (`bpr_backend_report`) fell from 723,490 to 0, and the route, timed twice, took 16.1 s and
+  16.9 s instead of 25.5 s and 20.8 s. The last frame is identical in every measurement. At 1x,
+  726,975 runs read their target before and after.
+- On a GPU whose blending rounds unlike the software's, `init`'s log line now ends in "left to the
+  GPU's blending above 1x and with MSAA", except at 1x without MSAA, where it still ends in "those
+  blends read the target".
+
 ## 0.3.3 (2026-12-18)
 
 ### Fixes

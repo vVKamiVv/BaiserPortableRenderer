@@ -668,7 +668,8 @@ bpr check: frame 12359 mad 0.000 (0.00% of pixels off by >8); 12360 frames mean 
 `mad` is the mean absolute difference per colour channel (0 to 255) over the area the frame
 covered in the target. The percentage counts pixels where any channel differs by more than 8.
 At scale 1 without MSAA it should be 0.000. Above scale 1, each scale x scale block's mean is
-compared with the software pixel, so edges differ; they differ under MSAA too.
+compared with the software pixel, so edges differ, and a blend can be a rounding step off,
+because the GPU's blending rounds it there. Both also differ with MSAA.
 
 To bring up a new game:
 
