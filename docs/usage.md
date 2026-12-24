@@ -613,17 +613,19 @@ bpr_reverb(send, mix, frames, 44100);
 (the send levels of sceSasCore's `SetVolume`), not music streamed outside SAS. psprecomp mixes
 those sends and passes them to a hook every SAS frame, on the thread that calls `__sceSasCore`,
 then scales what the hook adds by the effect volume the game sets. While the game has its reverb
-off, `send` is silence and the hook's output is not heard. A recomp built on psprecomp connects
-the two with one line, before the game starts:
+off, `send` is silence and the hook's output is not heard. With no hook, psprecomp runs its own
+reverb, the PSP's nine types. Until the game calls `RevVON`, its switch for the reverb, a hook
+counts as switched on and psprecomp's own reverb as off. A recomp built on psprecomp puts BPR's
+reverb in place of psprecomp's with one line, before the game starts:
 
 ```c
 psp_sas_set_effect(bpr_reverb);               /* psprecomp's SAS reverb sends, into the room */
 ```
 
 `psp_sas_set_effect` is declared in `psprecomp/hle.h` on the `persona` branch of
-[vVKamiVv/psprecomp](https://github.com/vVKamiVv/psprecomp/tree/persona) from commit 2d64ac5 on,
-the commit BPR's submodule pins. A host that attaches the reverb builds against that commit or
-later.
+[vVKamiVv/psprecomp](https://github.com/vVKamiVv/psprecomp/tree/persona) from commit 2d64ac5 on.
+A host that attaches the reverb builds against that commit or later. psprecomp's own reverb came
+with commit 6d4e8a1; before it, a game without a hook had no reverb.
 
 The reverb's level against the direct sound follows the room constant (Sabine's reverberant
 field, from the surface around the listener at the room's size and its absorption, with open

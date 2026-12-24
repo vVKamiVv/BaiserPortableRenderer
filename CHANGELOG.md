@@ -3,6 +3,18 @@
 BaiserPortableRenderer follows [semantic versioning](https://semver.org/) with `include/bpr/bpr.h`
 and `include/bpr/platform.h` as the contract. Before 1.0, a minor version may also change the API.
 
+## Unreleased
+
+### psprecomp
+- The submodule moves to psprecomp 6d4e8a1, whose sound mixer (sceSasCore) follows the PSP's
+  interpolation and envelopes and has the PSP's nine reverb types, used when no hook is set. Nothing
+  in BPR's API changes: `psp_sas_set_effect(bpr_reverb)` still puts the geometry-aware reverb in
+  place of psprecomp's. `psp_sas_set_effect(NULL)`, the default, now means psprecomp's own reverb
+  instead of none.
+- Voices can be louder or quieter than before, with either reverb: `SetSimpleADSR`'s envelopes and
+  `CoreWithMix`'s volumes are now followed. `RevVON` can now mute the direct sound without a hook
+  too.
+
 ## 0.3.4 (2026-12-19)
 
 ### Fixes
