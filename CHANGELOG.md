@@ -11,9 +11,9 @@ and `include/bpr/platform.h` as the contract. Before 1.0, a minor version may al
   in BPR's API changes: `psp_sas_set_effect(bpr_reverb)` still puts the geometry-aware reverb in
   place of psprecomp's. `psp_sas_set_effect(NULL)`, the default, now means psprecomp's own reverb
   instead of none.
-- Voices can be louder or quieter than before, with either reverb: `SetSimpleADSR`'s envelopes and
-  `CoreWithMix`'s volumes are now followed. `RevVON` can now mute the direct sound without a hook
-  too.
+- A game's sound can be louder or quieter than before, with either reverb: `SetSimpleADSR`'s
+  envelopes are now followed, and so are `CoreWithMix`'s volumes for the sound already in its
+  buffer. `RevVON` can now mute the direct sound without a hook too.
 
 ## 0.3.4 (2026-12-19)
 
