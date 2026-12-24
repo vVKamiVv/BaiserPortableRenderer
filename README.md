@@ -604,13 +604,14 @@ the thread can't be made, the estimate runs on the drawing path as before. `bpr_
 shows it: a ping every half second in the open, then in a hall that closes round the scene
 (below).
 
-With psprecomp, `psp_sas_set_effect(bpr_reverb)` feeds it the reverb sends a game gives its SAS
-voices, and the game's effect volume and on/off switches still apply to what comes back. Tried in
-a local Monster Hunter Freedom Unite build (100 of its units to the metre): in the player's house
-it reads about 6.6 m and 12% open (16% while the walls behind the fixed camera, never drawn, still
-counted as open); in Pokke village 20 to 40 m and about half open (the sky, and the gaps between
-buildings), with the reverb about 20 dB under the house's (10 dB before its level followed the
-room constant), figures from a recorded play.
+psprecomp has a reverb of its own, the PSP's nine types, used when no hook is set.
+`psp_sas_set_effect(bpr_reverb)` runs this one in its place: it gets the reverb sends a game gives
+its SAS voices, and the game's effect volume and on/off switches still apply to what comes back.
+Tried in a local Monster Hunter Freedom Unite build (100 of its units to the metre): in the player's
+house it reads about 6.6 m and 12% open (16% while the walls behind the fixed camera, never drawn,
+still counted as open); in Pokke village 20 to 40 m and about half open (the sky, and the gaps
+between buildings), with the reverb about 20 dB under the house's (10 dB before its level followed
+the room constant), figures from a recorded play.
 
 Tried also in a local God of War: Chains of Olympus build, whose runtime is its own (not
 psprecomp): it links `src/acoustics.c` alone and hands it its opaque 3D draws and SAS mix. At about
