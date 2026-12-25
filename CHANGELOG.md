@@ -15,6 +15,18 @@ and `include/bpr/platform.h` as the contract. Before 1.0, a minor version may al
   envelopes are now followed, and so are `CoreWithMix`'s volumes for the sound already in its
   buffer. `RevVON` can now mute the direct sound without a hook too.
 
+### Website
+- A new look in night blue, gold and magenta, with Space Grotesk for the text and the blackletter
+  name kept. Captions sit under the footage instead of on it, and nothing covers or tints a picture.
+- The exactness clip is recorded again from `bpr_demo` at 480 x 272 (240 frames, 30 a second, each
+  pixel shown as 2 x 2), with a second version for phones, its three pictures one above another. The
+  4K clip is recorded again at 1920 x 1088 without text on it.
+- The reverb player shows each clip's own loudness and the room to scale, with the measured distance,
+  openness and tail beside it.
+- Clips load when they come near and rest out of view. F3 cycles none, CRT and LCD on the page, as in
+  the renderer's window. Releases before 0.3.0 are folded away.
+- More motion: sparks, and cuts between far sections. All of it is off under reduced motion.
+
 ## 0.3.4 (2026-12-19)
 
 ### Fixes
