@@ -13,15 +13,17 @@
   const menuBtn = document.getElementById('menu-toggle');
   const navLinks = document.getElementById('nav-links');
   if (menuBtn && navLinks) {
-    menuBtn.addEventListener('click', () => {
-      const open = navLinks.classList.toggle('open');
+    const setMenu = (open) => {
+      navLinks.classList.toggle('open', open);
       menuBtn.setAttribute('aria-expanded', String(open));
-    });
-    navLinks.querySelectorAll('a').forEach((a) => {
-      a.addEventListener('click', () => {
-        navLinks.classList.remove('open');
-        menuBtn.setAttribute('aria-expanded', 'false');
-      });
+      if (open) navLinks.querySelector('a').focus(); // the links come before the button in the page
+    };
+    menuBtn.addEventListener('click', () => setMenu(!navLinks.classList.contains('open')));
+    navLinks.querySelectorAll('a').forEach((a) => a.addEventListener('click', () => setMenu(false)));
+    window.addEventListener('keydown', (e) => {
+      if (e.key !== 'Escape' || !navLinks.classList.contains('open')) return;
+      setMenu(false);
+      menuBtn.focus();
     });
   }
 
@@ -42,18 +44,30 @@
       }))
     : null;
 
-  document.querySelectorAll('video[data-media]').forEach((vid) => {
-    const poster = vid.getAttribute('data-poster');
-    const src = vid.getAttribute('data-media');
+  // a clip may have a second version for narrow screens, with its panels one above another
+  const narrow = window.matchMedia('(max-width: 760px)');
+  const hydrate = (vid) => {
+    const pick = (name) => (narrow.matches && vid.getAttribute(`${name}-tall`)) || vid.getAttribute(name);
+    const poster = pick('data-poster');
+    const src = pick('data-media');
     if (poster) vid.poster = mediaUrl(poster);
     if (src) {
       vid.src = mediaUrl(src);
       vid.load();
-      if (!reduceMotion) vid.play().catch(() => {});
-      if (offscreenObs) offscreenObs.observe(vid);
+      // it starts, and loads, when it is first seen
+      if (offscreenObs) {
+        if (!reduceMotion) autoPaused.add(vid);
+        offscreenObs.unobserve(vid);
+        offscreenObs.observe(vid);
+      } else if (!reduceMotion) {
+        vid.play().catch(() => {});
+      }
     }
-  });
+  };
+  document.querySelectorAll('video[data-media]').forEach(hydrate);
+  narrow.addEventListener?.('change', () => document.querySelectorAll('video[data-media-tall]').forEach(hydrate));
 
+  const canFill = Boolean(document.fullscreenEnabled || document.webkitFullscreenEnabled);
   function bindVideoControls(ctrlEl, getVideo, getFsTarget) {
     if (!ctrlEl) return;
     const playBtn = ctrlEl.querySelector('[data-act="play"]');
@@ -61,6 +75,8 @@
 
     const syncPlayLabel = () => {
       const v = getVideo();
+      // an iPhone shows only a video of the page in full screen, and only in its own player
+      if (fsBtn) fsBtn.hidden = !canFill && !(v && v.isConnected && v.webkitEnterFullscreen);
       if (!playBtn || !v) return;
       playBtn.textContent = v.paused ? 'Play' : 'Pause';
     };
@@ -88,6 +104,8 @@
           target.requestFullscreen().catch(() => {});
         } else if (target.webkitRequestFullscreen) {
           target.webkitRequestFullscreen();
+        } else if (getVideo().webkitEnterFullscreen) {
+          getVideo().webkitEnterFullscreen();
         }
       });
     }
@@ -237,10 +255,11 @@
       kind: 'audio',
       title: 'Room reverb',
       desc: 'A ping every half second, heard through the reverb. For 12 seconds the scene stands in an open field; then a hall 40 m across closes round it, and the 128 rays from the camera find the walls: the tail grows from 0.1 s to 2 s.',
-      tracks: [{ label: 'Field → Hall', src: 'reverb.mp3' }],
+      tracks: [{ label: 'Field → Hall', src: 'reverb.mp3', level: '82 0 82 0 82 0 82 0 82 0 82 0 82 0 82 0 82 0 83 0 82 0 82 0 82 0 82 0 82 0 82 0 82 0 82 0 82 0 82 0 82 0 82 0 82 0 82 0 85 23 96 35 99 36 98 36 99 36 99 36 99 36 99 36 99 36 99 36 99 35 98 36 99 36 99 37 99 37 99 37 100 38 100 38 100 38 100 38 100 38 99 37 99 37 99 37' }],
+      scale: 20,
       zones: [
-        { start: 0, end: 12, name: 'Open field · 12 m · 97% open · 0.12 s', radius: 0.92, open: 0.97 },
-        { start: 12, end: 26, name: 'Closed hall · 14 m · closed · 2.0 s', radius: 0.52, open: 0 },
+        { start: 0, end: 12, name: 'Open field', metres: 12, open: 0.97, tail: 0.12 },
+        { start: 12, end: 24, name: 'Closed hall', metres: 14, open: 0, tail: 2.0 },
       ],
       dl: [
         ['Field (measured)', '12 m, 97% open, 0.12 s'],
@@ -254,13 +273,14 @@
       title: 'Reverb in God of War',
       desc: 'God of War: Chains of Olympus, whose recomp draws with a runtime of its own and takes only the room from this library. Ten seconds each in the fields, the throne room and the foyer hallway, the game’s own sound through the reverb; switch between off and on at any point. The rays find the fields wide and mostly open, the throne room large and mostly closed, the hallway small and closed.',
       tracks: [
-        { label: 'Reverb off', src: 'gow-reverb-off.mp3' },
-        { label: 'Reverb on', src: 'gow-reverb-on.mp3' },
+        { label: 'Reverb off', src: 'gow-reverb-off.mp3', level: '22 26 31 27 7 2 5 12 25 23 22 17 15 13 9 6 6 6 4 32 24 17 38 41 21 18 19 19 15 44 100 0 15 25 25 33 19 2 2 4 6 13 13 12 12 14 17 11 14 20 18 24 31 21 28 44 28 30 14 18 14 15 15 12 0 21 26 30 28 8 3 3 5 9 14 13 12 13 17 12 13 18 18 17 18 20 18 28 41 31 20 14 14 15 14 15' },
+        { label: 'Reverb on', src: 'gow-reverb-on.mp3', level: '22 26 31 27 7 2 5 12 25 23 22 17 15 13 9 6 6 6 4 32 24 17 38 41 21 18 19 20 16 44 100 0 15 25 25 33 19 2 2 4 6 14 13 12 12 14 17 11 14 20 17 24 31 21 28 44 28 30 14 17 14 16 15 11 0 21 26 30 28 8 3 3 5 9 14 13 12 13 17 12 13 18 18 17 18 20 18 28 41 31 20 14 14 16 13 14' },
       ],
+      scale: 48,
       zones: [
-        { start: 0, end: 10.25, name: 'Fields · 41 m · 77% open · 0.95 s', radius: 0.95, open: 0.77 },
-        { start: 10.25, end: 20.75, name: 'Throne room · 17 m · 12% open · 1.6 s', radius: 0.64, open: 0.12 },
-        { start: 20.75, end: 32, name: 'Foyer hallway · 10 m · 2% open · 1.3 s', radius: 0.42, open: 0.02 },
+        { start: 0, end: 10.25, name: 'Fields', metres: 41, open: 0.77, tail: 0.95 },
+        { start: 10.25, end: 20.75, name: 'Throne room', metres: 17, open: 0.12, tail: 1.6 },
+        { start: 20.75, end: 31, name: 'Foyer hallway', metres: 10, open: 0.02, tail: 1.3 },
       ],
       dl: [
         ['Fields', '41 m, 77% open, 0.95 s'],
@@ -287,8 +307,49 @@
   const syncDemoCtl = bindVideoControls(
     dctlEl,
     () => activeVideo,
-    () => stageEl
+    () => stageEl.parentElement // the frame: the stage keeps its shape inside it
   );
+
+  // What the picture shows, under it: the text for both sides of a comparison, or one line
+  const stripEl = document.getElementById('dstrip');
+  const caption = (...texts) => stripEl.replaceChildren(...texts.map((text) => {
+    const el = document.createElement('span');
+    el.textContent = text;
+    return el;
+  }));
+
+  // The clips are big: the first one is fetched when the visitor comes near, not with the page
+  const near = new Promise((come) => {
+    if (!stageEl || !('IntersectionObserver' in window)) { come(); return; }
+    new IntersectionObserver((entries, eye) => {
+      if (!entries.some((e) => e.isIntersecting)) return;
+      eye.disconnect();
+      come();
+    }, { rootMargin: '700px 0px' }).observe(stageEl);
+  });
+
+  // The demo rests while it is out of view. Sound goes on: people listen to it while they read.
+  let stageSeen = true;
+  let onStage = null; // set by the demo that is up
+  if (stageEl && 'IntersectionObserver' in window) {
+    new IntersectionObserver((entries) => {
+      stageSeen = entries[entries.length - 1].isIntersecting;
+      if (onStage) onStage();
+    }).observe(stageEl);
+  }
+  // Plays a video only while the stage is in view. Returns what starts it.
+  function playInView(vid, refused = () => {}) {
+    let waiting = false;
+    const start = () => {
+      waiting = !stageSeen;
+      if (stageSeen) vid.play().catch(refused);
+    };
+    const follow = () => {
+      if (stageSeen) { if (waiting) start(); }
+      else if (!vid.paused) { vid.pause(); waiting = true; }
+    };
+    return { start, follow };
+  }
 
   function fmtTime(sec) {
     if (!Number.isFinite(sec) || sec < 0) return '0:00';
@@ -299,12 +360,11 @@
 
   function mountSlider(demo) {
     stageEl.style.aspectRatio = '';
+    stageEl.parentElement.style.removeProperty('--ar');
     stageEl.style.setProperty('--p', '50%');
     stageEl.innerHTML = `
       <canvas class="cmpc" role="img" width="1920" height="1088" aria-label="${demo.alt}"></canvas>
       <div class="stage-loading" role="status">Loading the comparison…</div>
-      <span class="cl l" aria-hidden="true">${demo.left}</span>
-      <span class="cl r" aria-hidden="true">${demo.right}</span>
       <div class="cline" aria-hidden="true">
         <div class="chandle"><span class="chandle-inner">◂▸</span></div>
       </div>
@@ -312,6 +372,7 @@
              aria-label="Comparison split between ${demo.left} and ${demo.right}"
              aria-valuetext="50% ${demo.left}, 50% ${demo.right}">
     `;
+    caption(`◂ ${demo.left}`, `${demo.right} ▸`);
 
     dctlEl.style.display = 'flex';
 
@@ -324,11 +385,10 @@
     vid.muted = true;
     vid.loop = true;
     vid.playsInline = true;
-    vid.autoplay = !reduceMotion;
     vid.crossOrigin = 'anonymous';
     vid.preload = 'auto';
-    vid.src = mediaUrl(demo.src);
     activeVideo = vid;
+    if (syncDemoCtl) syncDemoCtl();
 
     let pct = 0.5;
     let dirty = true;
@@ -336,9 +396,20 @@
     let destroyed = false;
     let layout = 'sbs'; // auto-detected on loadedmetadata
 
+    const show = playInView(vid, (err) => {
+      // AbortError: paused out of view while still loading, not refused
+      if (err.name !== 'AbortError' && vid.readyState < 2) loading.textContent = 'Press Play to load the comparison.';
+    });
+    // one drawing loop, and only while there is something new to draw
+    const draw = () => {
+      if (!rafId && stageSeen && !destroyed) rafId = requestAnimationFrame(drawFrame);
+    };
+    onStage = () => { show.follow(); draw(); };
+
     const updateSplit = (val) => {
       pct = Math.max(0, Math.min(1, val / 1000));
       dirty = true;
+      draw();
       const pNum = Math.round(pct * 100);
       stageEl.style.setProperty('--p', `${pNum}%`);
       range.setAttribute('aria-valuetext', `${pNum}% ${demo.left}, ${100 - pNum}% ${demo.right}`);
@@ -375,24 +446,27 @@
         canvas.height = vh;
       }
       stageEl.style.aspectRatio = `${canvas.width} / ${canvas.height}`;
+      stageEl.parentElement.style.setProperty('--ar', canvas.width / canvas.height); // for the caption too
+      if (vid.paused) vid.currentTime = 0.01; // some phones fetch a first picture only when asked for one
     });
 
     vid.addEventListener('error', () => {
       if (loading) loading.textContent = 'The comparison didn’t load.';
     });
-    vid.addEventListener('seeked', () => { dirty = true; });
+    vid.addEventListener('seeked', () => { dirty = true; draw(); });
 
     vid.addEventListener('loadeddata', () => {
       dirty = true;
+      draw();
       if (loading) loading.classList.add('hidden');
-      if (!reduceMotion) vid.play().catch(() => {});
       if (syncDemoCtl) syncDemoCtl();
     });
 
-    vid.addEventListener('play', () => syncDemoCtl && syncDemoCtl());
+    vid.addEventListener('play', () => { draw(); if (syncDemoCtl) syncDemoCtl(); });
     vid.addEventListener('pause', () => syncDemoCtl && syncDemoCtl());
 
     function drawFrame() {
+      rafId = 0;
       if (destroyed) return;
       if (vid.readyState >= 2 && (dirty || !vid.paused)) {
         dirty = false;
@@ -424,15 +498,19 @@
           ctx.drawImage(vid, 0, 0, vw, vh, 0, 0, cw, ch);
         }
       }
-      rafId = requestAnimationFrame(drawFrame);
+      if (!vid.paused) draw();
     }
 
-    vid.load();
-    if (!reduceMotion) vid.play().catch(() => {});
-    rafId = requestAnimationFrame(drawFrame);
+    near.then(() => {
+      if (destroyed) return;
+      vid.src = mediaUrl(demo.src);
+      vid.load();
+      if (!reduceMotion) show.start();
+    });
 
     return () => {
       destroyed = true;
+      onStage = null;
       cancelAnimationFrame(rafId);
       window.removeEventListener('pointerup', stopDrag);
       window.removeEventListener('pointercancel', stopDrag);
@@ -446,10 +524,11 @@
 
   function mountVideo(demo) {
     stageEl.style.aspectRatio = '1920 / 1088';
+    stageEl.parentElement.style.setProperty('--ar', 1920 / 1088);
     stageEl.innerHTML = `
       <video class="vid" muted loop playsinline preload="metadata" poster="${mediaUrl(demo.poster)}" aria-label="${demo.alt}"></video>
-      <span class="stage-badge">3840 × 2176 (8x) · 4x MSAA</span>
     `;
+    caption('bpr_demo · 3840 × 2176 (8x), 4x MSAA');
     dctlEl.style.display = 'flex';
     const vid = stageEl.querySelector('video');
     vid.src = mediaUrl(demo.src);
@@ -457,10 +536,13 @@
     vid.addEventListener('play', () => syncDemoCtl && syncDemoCtl());
     vid.addEventListener('pause', () => syncDemoCtl && syncDemoCtl());
     vid.load();
-    if (!reduceMotion) vid.play().catch(() => {});
+    const show = playInView(vid);
+    onStage = show.follow;
+    if (!reduceMotion) show.start();
     if (syncDemoCtl) syncDemoCtl();
 
     return () => {
+      onStage = null;
       vid.pause();
       vid.removeAttribute('src');
       vid.load();
@@ -474,10 +556,19 @@
     activeVideo = null;
 
     const hasAB = demo.tracks.length > 1;
+    const length = demo.zones[demo.zones.length - 1].end;
+    caption();
     stageEl.innerHTML = `
       <div class="aud">
-        <div class="wave" role="slider" tabindex="0" aria-label="Audio playback position" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0">
-          <canvas width="1255" height="520"></canvas>
+        <div class="aud-room">
+          <canvas class="rays" aria-hidden="true"></canvas>
+          <div class="aud-side">
+            <p class="aud-now"></p>
+            <div class="wave" role="slider" tabindex="0" aria-label="Audio playback position" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0">
+              <canvas></canvas>
+            </div>
+            <ol class="aud-zones">${demo.zones.map((z) => `<li style="--share: ${z.end - z.start}">${z.name}</li>`).join('')}</ol>
+          </div>
         </div>
         <div class="aud-bar">
           <div class="aud-left">
@@ -493,12 +584,15 @@
               : ''
           }
         </div>
+        <p class="aud-how">The bars are this clip’s own loudness. The rays are a drawing of the measured distance and openness, not a recording of each ray.</p>
       </div>
     `;
 
     const waveEl = stageEl.querySelector('.wave');
-    const canvas = waveEl.querySelector('canvas');
-    const ctx = canvas.getContext('2d');
+    const waveCanvas = waveEl.querySelector('canvas');
+    const raysCanvas = stageEl.querySelector('.rays');
+    const nowEl = stageEl.querySelector('.aud-now');
+    const zoneEls = Array.from(stageEl.querySelectorAll('.aud-zones li'));
     const playBtn = stageEl.querySelector('.play');
     const timeEl = stageEl.querySelector('.time');
     const abBtns = Array.from(stageEl.querySelectorAll('.ab button'));
@@ -515,24 +609,18 @@
     let rafId = 0;
     let destroyed = false;
 
-    // Deterministic synthetic waveform envelope so visualization looks razor-sharp even before decode
-    const barCount = 96;
-    const bars = Array.from({ length: barCount }, (_, i) => {
-      const x = i / barCount;
-      const seed = Math.sin(i * 12.9898 + (hasAB ? 4.2 : 1.7)) * 43758.5453;
-      const n = seed - Math.floor(seed);
-      if (!hasAB) {
-        // Periodic pings with longer tail in the hall (second half)
-        const inHall = x > 0.46;
-        const pulse = Math.pow(Math.abs(Math.sin(i * 1.15)), inHall ? 1.4 : 4.2);
-        return Math.min(1, 0.14 + pulse * (inHall ? 0.78 : 0.62) + n * 0.12);
-      }
-      return Math.min(1, 0.22 + n * 0.62 + 0.16 * Math.sin(x * Math.PI * 6));
-    });
+    const levels = demo.tracks.map((track) => track.level.split(' ').map(Number)); // 96 steps, 0 to 100
 
     const getCur = () => audios[activeTrack];
 
+    // it moves while a clip plays and the stage is in view; otherwise it is drawn once, when something changed
+    const draw = () => {
+      if (!rafId && stageSeen && !destroyed) rafId = requestAnimationFrame(drawAudioViz);
+    };
+    onStage = draw;
+
     const syncButtons = () => {
+      draw();
       playBtn.textContent = isPlaying ? '❚❚' : '▶';
       playBtn.setAttribute('aria-label', isPlaying ? 'Pause audio' : 'Play audio');
     };
@@ -552,6 +640,7 @@
       a.addEventListener('pause', () => {
         if (a === getCur()) { isPlaying = false; syncButtons(); }
       });
+      ['loadedmetadata', 'seeked', 'timeupdate'].forEach((t) => a.addEventListener(t, draw));
       a.addEventListener('ended', () => {
         a.currentTime = 0;
       });
@@ -602,170 +691,134 @@
       } else if (e.key === 'ArrowLeft' || e.key === 'ArrowDown') {
         e.preventDefault();
         a.currentTime = Math.max(0, a.currentTime - 2);
+      } else if (e.key === 'Home' || e.key === 'End') {
+        e.preventDefault();
+        a.currentTime = e.key === 'Home' ? 0 : Math.max(0, a.duration - 0.1);
       }
     });
 
-    function drawAudioViz(now) {
+    // a canvas as sharp as the screen, drawn in CSS pixels
+    const sheet = (canvas) => {
+      const w = canvas.clientWidth;
+      const h = canvas.clientHeight;
+      const k = Math.min(2, window.devicePixelRatio || 1);
+      if (canvas.width !== Math.round(w * k) || canvas.height !== Math.round(h * k)) {
+        canvas.width = Math.round(w * k);
+        canvas.height = Math.round(h * k);
+      }
+      const ctx = canvas.getContext('2d');
+      ctx.setTransform(k, 0, 0, k, 0, 0);
+      ctx.clearRect(0, 0, w, h);
+      return [ctx, w, h];
+    };
+
+    // The room round the camera, to scale. While the clip plays, a sound leaves the camera twice a second
+    // and lights each wall it reaches.
+    const RAYS = 64;
+    function drawRays(zone, wet, cur) {
+      const [ctx, w] = sheet(raysCanvas);
+      const c = w / 2;
+      const edge = c - 1;
+      const perMetre = edge / demo.scale;
+      const front = isPlaying && !reduceMotion ? (cur % 0.5) / 0.5 * edge * 1.15 : -1;
+
+      ctx.font = '500 11px "JetBrains Mono", monospace';
+      ctx.lineWidth = 1;
+      [demo.scale / 2, demo.scale].forEach((m) => {
+        ctx.beginPath();
+        ctx.arc(c, c, m * perMetre, 0, Math.PI * 2);
+        ctx.strokeStyle = 'rgba(201,209,230,0.16)';
+        ctx.stroke();
+        ctx.fillStyle = '#8f9abb';
+        ctx.textAlign = 'center';
+        ctx.fillText(`${m} m`, c, c - m * perMetre + 14);
+      });
+
+      for (let i = 0; i < RAYS; i++) {
+        const a = ((i + 0.5) / RAYS) * Math.PI * 2;
+        const sky = ((i * 19) % RAYS) / RAYS < zone.open;
+        const r = sky ? edge : Math.min(edge, zone.metres * perMetre * (1 + 0.13 * Math.sin(i * 3.1)));
+        const x = c + Math.cos(a) * r;
+        const y = c + Math.sin(a) * r;
+        ctx.beginPath();
+        ctx.moveTo(c, c);
+        ctx.lineTo(x, y);
+        ctx.strokeStyle = sky ? 'rgba(201,209,230,0.13)' : wet ? 'rgba(217,43,107,0.5)' : 'rgba(143,154,187,0.25)';
+        ctx.stroke();
+        if (sky) continue;
+        const struck = wet && front >= r ? Math.max(0, 1 - (front - r) / (edge * 0.5)) : 0;
+        ctx.beginPath();
+        ctx.arc(x, y, 2 + struck * 2.5, 0, Math.PI * 2);
+        ctx.fillStyle = wet ? (struck ? '#f7e0ab' : '#e5c07b') : '#6b7596';
+        ctx.fill();
+      }
+
+      if (front > 0 && front < edge) {
+        ctx.beginPath();
+        ctx.arc(c, c, front, 0, Math.PI * 2);
+        ctx.strokeStyle = `rgba(244,241,234,${0.4 * (1 - front / edge)})`;
+        ctx.stroke();
+      }
+      ctx.beginPath(); // the camera, where the rays start
+      ctx.arc(c, c, 4, 0, Math.PI * 2);
+      ctx.fillStyle = '#f4f1ea';
+      ctx.fill();
+    }
+
+    function drawWave(prog, wet) {
+      const [ctx, w, h] = sheet(waveCanvas);
+      const bars = levels[activeTrack];
+      const step = w / bars.length;
+      bars.forEach((level, i) => {
+        const bh = Math.max(2, (level / 100) * (h - 4));
+        ctx.fillStyle = i / bars.length > prog ? 'rgba(201,209,230,0.26)' : wet ? '#f2619a' : '#8f9abb';
+        ctx.fillRect(i * step, (h - bh) / 2, Math.max(1, step - Math.min(3, step * 0.35)), bh);
+      });
+      ctx.fillStyle = '#e5c07b';
+      ctx.fillRect(Math.min(w - 2, prog * w), 0, 2, h);
+    }
+
+    let told = '';
+    function drawAudioViz() {
+      rafId = 0;
       if (destroyed) return;
       const a = getCur();
-      const dur = Number.isFinite(a.duration) && a.duration > 0 ? a.duration : demo.zones[demo.zones.length - 1].end;
+      const dur = Number.isFinite(a.duration) && a.duration > 0 ? a.duration : length;
       const cur = a.currentTime || 0;
-      const prog = dur > 0 ? Math.min(1, cur / dur) : 0;
+      const prog = Math.min(1, cur / dur);
+      const wet = !hasAB || activeTrack === 1;
 
       timeEl.textContent = `${fmtTime(cur)} / ${fmtTime(dur)}`;
       waveEl.setAttribute('aria-valuenow', String(Math.round(prog * 100)));
       waveEl.setAttribute('aria-valuetext', `${fmtTime(cur)} of ${fmtTime(dur)}`);
 
-      const zone =
-        demo.zones.find((z) => cur >= z.start && cur < z.end) || demo.zones[demo.zones.length - 1];
-
-      const W = canvas.width;
-      const H = canvas.height;
-
-      ctx.clearRect(0, 0, W, H);
-
-      // Left Panel: 128-Ray Night Spider's Web Room Geometry Radar
-      const cx = 240;
-      const cy = H * 0.5;
-      const maxR = 175;
-      const tAnim = reduceMotion ? 0 : now * 0.0012;
-      const reverbOn = !hasAB || activeTrack === 1;
-
-      // Concentric web rings
-      ctx.save();
-      for (let ring = 1; ring <= 4; ring++) {
-        ctx.beginPath();
-        const r = (maxR * ring) / 4;
-        ctx.arc(cx, cy, r, 0, Math.PI * 2);
-        ctx.strokeStyle = 'rgba(182,138,255,0.16)';
-        ctx.lineWidth = 1;
-        ctx.stroke();
+      const found = demo.zones.findIndex((zone) => cur < zone.end);
+      const z = found < 0 ? demo.zones.length - 1 : found; // at the very end: still the last room
+      const zone = demo.zones[z];
+      if (told !== `${z} ${wet}`) {
+        told = `${z} ${wet}`;
+        const open = zone.open ? `${Math.round(zone.open * 100)}% open` : 'closed';
+        const parts = [`${zone.metres} m to the walls`, open, wet ? `${zone.tail} s tail` : 'reverb off'];
+        const name = document.createElement('strong');
+        name.textContent = zone.name;
+        nowEl.replaceChildren(name, ...parts.map((text) => Object.assign(document.createElement('span'), { textContent: text })));
+        zoneEls.forEach((el, i) => el.classList.toggle('now', i === z));
       }
 
-      // 64 visual rays representing the 128 camera rays hitting walls vs sky
-      const rayN = 64;
-      const wallPts = [];
-      for (let i = 0; i < rayN; i++) {
-        const ang = (i / rayN) * Math.PI * 2 + (isPlaying ? tAnim * 0.14 : 0);
-        const wobble = Math.sin(i * 3.1 + tAnim * (isPlaying ? 1.8 : 0.4)) * 0.14;
-        const isSkyRay = ((i * 19) % 100) / 100 < zone.open;
-        const dist = isSkyRay ? maxR * 0.98 : maxR * Math.max(0.28, zone.radius + wobble);
-        const px = cx + Math.cos(ang) * dist;
-        const py = cy + Math.sin(ang) * dist;
-        wallPts.push({ x: px, y: py, sky: isSkyRay });
-
-        ctx.beginPath();
-        ctx.moveTo(cx, cy);
-        ctx.lineTo(px, py);
-        if (isSkyRay) {
-          ctx.strokeStyle = 'rgba(182,138,255,0.14)';
-        } else {
-          ctx.strokeStyle = reverbOn
-            ? 'rgba(140,77,255,0.58)'
-            : 'rgba(144,130,170,0.22)';
-        }
-        ctx.lineWidth = isSkyRay ? 1 : 1.3;
-        ctx.stroke();
-      }
-
-      // Connect hit points into Night Spider's Web polygon
-      ctx.beginPath();
-      wallPts.forEach((pt, idx) => {
-        if (idx === 0) ctx.moveTo(pt.x, pt.y);
-        else ctx.lineTo(pt.x, pt.y);
-      });
-      ctx.closePath();
-      ctx.strokeStyle = reverbOn
-        ? 'rgba(245,200,76,0.85)'
-        : 'rgba(144,130,170,0.4)';
-      ctx.lineWidth = 1.6;
-      ctx.stroke();
-
-      // The camera, where the rays start
-      ctx.fillStyle = '#f5c84c';
-      ctx.beginPath();
-      ctx.arc(cx, cy, 6, 0, Math.PI * 2);
-      ctx.fill();
-      ctx.restore();
-
-      // Right Panel: Waveform Timeline + Room Zone Markers
-      const wx = 465;
-      const ww = W - wx - 36;
-      const wy = H * 0.54;
-      const maxBarH = 148;
-
-      // Zone header label
-      ctx.font = '600 18px "JetBrains Mono", monospace';
-      ctx.fillStyle = '#ffe58f';
-      ctx.fillText(zone.name, wx, 58);
-
-      ctx.font = '500 14px "Archivo", sans-serif';
-      ctx.fillStyle = '#9c8db8';
-      ctx.fillText(
-        hasAB
-          ? `128 camera rays · ${reverbOn ? 'Reverb active' : 'Dry game audio (Reverb off)'}`
-          : '128 camera rays measuring room distance & sky openness',
-        wx,
-        86
-      );
-
-      // Zone divider lines on timeline
-      demo.zones.forEach((z, idx) => {
-        if (idx === 0) return;
-        const zx = wx + (z.start / dur) * ww;
-        ctx.beginPath();
-        ctx.moveTo(zx, 125);
-        ctx.lineTo(zx, H - 55);
-        ctx.strokeStyle = 'rgba(245,200,76,0.35)';
-        ctx.setLineDash([5, 5]);
-        ctx.stroke();
-        ctx.setLineDash([]);
-      });
-
-      // Waveform bars
-      const step = ww / barCount;
-      for (let i = 0; i < barCount; i++) {
-        const bx = wx + i * step;
-        const barProg = i / barCount;
-        const livePulse = isPlaying && !reduceMotion ? 0.88 + 0.24 * Math.sin(tAnim * 7 + i * 0.55) : 1;
-        const bh = bars[i] * maxBarH * livePulse;
-        const played = barProg <= prog;
-
-        if (played) {
-          ctx.fillStyle = reverbOn
-            ? '#b68aff'
-            : '#7c6f96';
-        } else {
-          ctx.fillStyle = 'rgba(182,138,255,0.22)';
-        }
-        ctx.fillRect(bx, wy - bh, Math.max(3, step - 3), bh * 2);
-      }
-
-      // Playhead beam
-      const px = wx + prog * ww;
-      ctx.beginPath();
-      ctx.moveTo(px, 120);
-      ctx.lineTo(px, H - 52);
-      ctx.strokeStyle = '#f5c84c';
-      ctx.lineWidth = 2.5;
-      ctx.stroke();
-
-      // Zone labels at bottom
-      ctx.font = '600 13px "JetBrains Mono", monospace';
-      ctx.fillStyle = '#cbc0df';
-      demo.zones.forEach((z) => {
-        const zx = wx + (z.start / dur) * ww + 6;
-        ctx.fillText(z.name.split(' · ')[0], zx, H - 24);
-      });
-
-      rafId = requestAnimationFrame(drawAudioViz);
+      drawRays(zone, wet, cur);
+      drawWave(prog, wet);
+      if (isPlaying && !reduceMotion) draw();
     }
+    window.addEventListener('resize', draw);
 
-    rafId = requestAnimationFrame(drawAudioViz);
+    draw();
+    document.fonts.ready.then(draw);
 
     return () => {
       destroyed = true;
+      onStage = null;
       cancelAnimationFrame(rafId);
+      window.removeEventListener('resize', draw);
       audios.forEach((a) => {
         a.pause();
         a.removeAttribute('src');
@@ -788,12 +841,19 @@
       const selected = i === safeIdx;
       btn.setAttribute('aria-selected', String(selected));
       btn.setAttribute('tabindex', selected ? '0' : '-1');
+      // on a phone the demos are one line: bring the chosen one to its middle
+      if (selected) tabsEl.scrollLeft = btn.offsetLeft - tabsEl.offsetLeft - (tabsEl.clientWidth - btn.offsetWidth) / 2;
     });
 
     if (panelEl) panelEl.setAttribute('aria-labelledby', `tab-${demo.id}`);
     if (dtitleEl) dtitleEl.textContent = demo.title;
     if (ddescEl) ddescEl.textContent = demo.desc;
-    if (dposEl) dposEl.textContent = `${safeIdx + 1} of ${DEMOS.length}`;
+    if (dposEl) {
+      const name = document.createElement('span');
+      name.className = 'sr-only';
+      name.textContent = `: ${demo.title}`;
+      dposEl.replaceChildren(`${safeIdx + 1} of ${DEMOS.length}`, name);
+    }
     if (ddlEl) {
       ddlEl.innerHTML = demo.dl
         .map(([k, v]) => `<div class="ddl-row"><dt>${k}</dt><dd>${v}</dd></div>`)
@@ -803,6 +863,7 @@
     if (demo.kind === 'slider') activeCleanup = mountSlider(demo);
     else if (demo.kind === 'video') activeCleanup = mountVideo(demo);
     else if (demo.kind === 'audio') activeCleanup = mountAudio(demo);
+    document.dispatchEvent(new CustomEvent('demo', { detail: safeIdx })); // b.js answers it
 
     if (pushHash) {
       history.replaceState(null, '', `#demo-${demo.id}`);
@@ -850,6 +911,17 @@
   if (!fromHash()) selectDemo(0, false);
   window.addEventListener('hashchange', fromHash);
 
+  // A link to a section lands before the fonts have arrived, and the page grows a little when they do. Land again
+  // then, unless the visitor has already moved.
+  let moved = false;
+  for (const type of ['wheel', 'touchstart', 'keydown', 'pointerdown']) {
+    window.addEventListener(type, () => { moved = true; }, { once: true, passive: true });
+  }
+  window.addEventListener('load', () => document.fonts.ready.then(() => requestAnimationFrame(() => {
+    const target = location.hash && document.getElementById(decodeURIComponent(location.hash.slice(1)));
+    if (target && !moved) target.scrollIntoView({ behavior: 'instant' });
+  })));
+
   /* ========================================================================
      4. Status Feature Filter (All / Done / Opt-in)
      ======================================================================== */
@@ -885,21 +957,17 @@
   if (copyBtn && codeEl) {
     let copyTimer = 0;
     copyBtn.addEventListener('click', async () => {
-      const text = codeEl.textContent || '';
+      let copied = true;
       try {
-        await navigator.clipboard.writeText(text);
+        await navigator.clipboard.writeText(codeEl.textContent);
       } catch (_) {
-        const ta = document.createElement('textarea');
-        ta.value = text;
-        ta.style.position = 'fixed';
-        ta.style.opacity = '0';
-        document.body.appendChild(ta);
-        ta.select();
-        document.execCommand('copy');
-        ta.remove();
+        // the older way; if that is refused too, the code is left selected for the visitor to copy
+        getSelection().selectAllChildren(codeEl);
+        copied = document.execCommand('copy');
+        if (copied) getSelection().removeAllRanges();
       }
-      copyBtn.textContent = 'Copied';
-      copyBtn.classList.add('copied');
+      copyBtn.textContent = copied ? 'Copied' : 'Press Ctrl+C';
+      copyBtn.classList.toggle('copied', copied);
       clearTimeout(copyTimer);
       copyTimer = setTimeout(() => {
         copyBtn.textContent = 'Copy';

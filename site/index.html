@@ -12,18 +12,21 @@
   <meta property="og:image:alt" content="The bpr_demo scene at 4x: lit cubes and a crystal over a tiled floor at sunset">
   <meta property="og:url" content="https://vvkamivv.github.io/BaiserPortableRenderer/">
   <meta name="twitter:card" content="summary_large_image">
-  <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='4' fill='%2307050b'/%3E%3Cpath d='M16 3 L19.2 12.8 L29 16 L19.2 19.2 L16 29 L12.8 19.2 L3 16 L12.8 12.8 Z' fill='%23f4c84b'/%3E%3Cpath d='M16 7 L18 14 L25 16 L18 18 L16 25 L14 18 L7 16 L14 14 Z' fill='%238c4dff'/%3E%3C/svg%3E">
+  <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='4' fill='%23080a12'/%3E%3Cpath d='M16 3 L19.2 12.8 L29 16 L19.2 19.2 L16 29 L12.8 19.2 L3 16 L12.8 12.8 Z' fill='%23e5c07b'/%3E%3Cpath d='M16 7 L18 14 L25 16 L18 18 L16 25 L14 18 L7 16 L14 14 Z' fill='%23d92b6b'/%3E%3C/svg%3E">
   <link rel="preconnect" href="https://fonts.googleapis.com">
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-  <link href="https://fonts.googleapis.com/css2?family=Archivo:wght@400;600;800&family=JetBrains+Mono:wght@400;600&display=swap" rel="stylesheet">
-  <link href="https://fonts.googleapis.com/css2?family=Pirata+One&text=BAISER&display=swap" rel="stylesheet">
+  <link href="https://fonts.googleapis.com/css2?family=Space+Grotesk:wght@400;500;600;700&family=JetBrains+Mono:wght@400;600&display=swap" rel="stylesheet">
   <link rel="stylesheet" href="style.css">
   <link rel="stylesheet" href="b.css">
+  <script>
+    // .motion: things may move. .dawn: the opening, on a visit that starts at the top (b.css).
+    if (!matchMedia('(prefers-reduced-motion: reduce)').matches) document.documentElement.classList.add('motion', ...(location.hash ? [] : ['dawn']));
+  </script>
 </head>
 <body>
   <a class="skip" href="#main">Skip to content</a>
 
-  <!-- The 4-point star marks one thing only: matched the software rasterizer -->
+  <!-- The Baiser line-up's four-point star. On a run or a list it means: matched the software rasterizer -->
   <svg class="svg-defs" aria-hidden="true" width="0" height="0" focusable="false">
     <defs>
       <symbol id="star4" viewBox="0 0 24 24">
@@ -72,7 +75,7 @@
               <small class="wordmark-sub">Portable Renderer</small>
             </h1>
 
-            <p class="lead">A GPU renderer for PSP static recompilations on Direct3D 12, Vulkan or Metal, checked frame by frame against the software rasterizer.</p>
+            <p class="lead">A GPU renderer for PSP static recompilations: up to 8 times the PSP's resolution, smooth edges and texture packs, on Direct3D 12, Vulkan or Metal. At the PSP's own size its frames equal the software rasterizer's, pixel for pixel.</p>
 
             <div class="hero-cta">
               <a class="btn primary" href="https://github.com/vVKamiVv/BaiserPortableRenderer" target="_blank" rel="noopener">
@@ -87,8 +90,8 @@
               <div class="art">
                 <video id="hero-vid" class="vid" muted loop playsinline preload="metadata" data-media="demo.mp4" data-poster="demo.jpg" aria-label="The bpr_demo scene at 4x with 4x MSAA and 16x anisotropic filtering: a stone floor with fog, lit cubes, a see-through crystal and particles, the camera turning round it">
                 </video>
-                <span class="stage-badge">bpr_demo · 4x, 4x MSAA</span>
               </div>
+              <p class="strip"><span>bpr_demo · 4x, 4x MSAA</span></p>
             </div>
             <div class="mctl" data-for="hero-vid">
               <button type="button" class="mb" data-act="play">Pause</button>
@@ -98,6 +101,11 @@
         </div>
 
         <aside class="nums" aria-label="Renderer capabilities">
+            <div class="num-card">
+              <div class="num-val" data-still>0.000</div>
+              <div class="num-lbl">off the software rasterizer, over the demo's 240 frames</div>
+            </div>
+
             <div class="num-card">
               <div class="num-val">8x</div>
               <div class="num-lbl">up to 3840 × 2176</div>
@@ -131,63 +139,56 @@
 
         <div class="reel">
           <div class="dtabs" id="dtabs" role="tablist" aria-label="Renderer demos">
-            <button type="button" class="tab" role="tab" id="tab-resolution" data-id="resolution" aria-controls="dpanel" aria-selected="true" tabindex="0">
+            <button type="button" class="tab" role="tab" id="tab-resolution" aria-controls="dpanel" aria-selected="true" tabindex="0">
               <span class="tab-top">
                 <strong>PSP vs 4x</strong>
-                <span class="tbadge slider">Slider</span>
               </span>
               <span class="tab-sub">480 × 272 vs 4x, 4x MSAA</span>
             </button>
 
-            <button type="button" class="tab" role="tab" id="tab-msaa" data-id="msaa" aria-controls="dpanel" aria-selected="false" tabindex="-1">
+            <button type="button" class="tab" role="tab" id="tab-msaa" aria-controls="dpanel" aria-selected="false" tabindex="-1">
               <span class="tab-top">
                 <strong>MSAA</strong>
-                <span class="tbadge slider">Slider</span>
               </span>
               <span class="tab-sub">No MSAA vs 4x MSAA</span>
             </button>
 
-            <button type="button" class="tab" role="tab" id="tab-aniso" data-id="aniso" aria-controls="dpanel" aria-selected="false" tabindex="-1">
+            <button type="button" class="tab" role="tab" id="tab-aniso" aria-controls="dpanel" aria-selected="false" tabindex="-1">
               <span class="tab-top">
                 <strong>Anisotropic filtering</strong>
-                <span class="tbadge slider">Slider</span>
               </span>
               <span class="tab-sub">Mip levels only vs 16x anisotropic</span>
             </button>
 
-            <button type="button" class="tab" role="tab" id="tab-texture-pack" data-id="texture-pack" aria-controls="dpanel" aria-selected="false" tabindex="-1">
+            <button type="button" class="tab" role="tab" id="tab-texture-pack" aria-controls="dpanel" aria-selected="false" tabindex="-1">
               <span class="tab-top">
                 <strong>Texture packs</strong>
-                <span class="tbadge slider">Slider</span>
               </span>
               <span class="tab-sub">The scene’s textures vs A texture pack</span>
             </button>
 
-            <button type="button" class="tab" role="tab" id="tab-upscale" data-id="upscale" aria-controls="dpanel" aria-selected="false" tabindex="-1">
+            <button type="button" class="tab" role="tab" id="tab-upscale" aria-controls="dpanel" aria-selected="false" tabindex="-1">
               <span class="tab-top">
                 <strong>Texture upscaling</strong>
-                <span class="tbadge slider">Slider</span>
               </span>
               <span class="tab-sub">The scene’s textures vs Upscaled 4x</span>
             </button>
 
-            <button type="button" class="tab" role="tab" id="tab-widescreen" data-id="widescreen" aria-controls="dpanel" aria-selected="false" tabindex="-1">
+            <button type="button" class="tab" role="tab" id="tab-widescreen" aria-controls="dpanel" aria-selected="false" tabindex="-1">
               <span class="tab-top">
                 <strong>Widescreen</strong>
-                <span class="tbadge slider">Slider</span>
               </span>
               <span class="tab-sub">The PSP’s shape vs 21:9</span>
             </button>
 
-            <button type="button" class="tab" role="tab" id="tab-crt" data-id="crt" aria-controls="dpanel" aria-selected="false" tabindex="-1">
+            <button type="button" class="tab" role="tab" id="tab-crt" aria-controls="dpanel" aria-selected="false" tabindex="-1">
               <span class="tab-top">
                 <strong>CRT look</strong>
-                <span class="tbadge slider">Slider</span>
               </span>
               <span class="tab-sub">No pass vs CRT look</span>
             </button>
 
-            <button type="button" class="tab" role="tab" id="tab-4k" data-id="4k" aria-controls="dpanel" aria-selected="false" tabindex="-1">
+            <button type="button" class="tab" role="tab" id="tab-4k" aria-controls="dpanel" aria-selected="false" tabindex="-1">
               <span class="tab-top">
                 <strong>4K</strong>
                 <span class="tbadge video">Video</span>
@@ -195,7 +196,7 @@
               <span class="tab-sub">3840 × 2176 (8x)</span>
             </button>
 
-            <button type="button" class="tab" role="tab" id="tab-reverb" data-id="reverb" aria-controls="dpanel" aria-selected="false" tabindex="-1">
+            <button type="button" class="tab" role="tab" id="tab-reverb" aria-controls="dpanel" aria-selected="false" tabindex="-1">
               <span class="tab-top">
                 <strong>Room reverb</strong>
                 <span class="tbadge audio">Audio</span>
@@ -203,7 +204,7 @@
               <span class="tab-sub">Field, then hall</span>
             </button>
 
-            <button type="button" class="tab" role="tab" id="tab-reverb-gow" data-id="reverb-gow" aria-controls="dpanel" aria-selected="false" tabindex="-1">
+            <button type="button" class="tab" role="tab" id="tab-reverb-gow" aria-controls="dpanel" aria-selected="false" tabindex="-1">
               <span class="tab-top">
                 <strong>Reverb in God of War</strong>
                 <span class="tbadge audio">Audio</span>
@@ -218,6 +219,7 @@
                 <!-- app.js puts the slider, the 4K video or the reverb's player here -->
                 <noscript><p style="padding: 20px; margin: 0;">The demos need JavaScript. The <a href="https://github.com/vVKamiVv/BaiserPortableRenderer#readme">README</a> shows them as GIFs.</p></noscript>
               </div>
+              <p class="strip" id="dstrip" aria-hidden="true"></p>
             </div>
 
             <div class="mctl" id="dctl">
@@ -232,7 +234,7 @@
                 <div class="dnav">
                   <button type="button" class="btn small ghost" data-step="-1">Previous</button>
                   <button type="button" class="btn small ghost" data-step="1">Next</button>
-                  <span class="dpos" id="dpos">1 of 10</span>
+                  <span class="dpos" id="dpos" aria-live="polite">1 of 10</span>
                 </div>
               </div>
               <dl class="ddl" id="ddl"></dl>
@@ -245,7 +247,7 @@
     <!-- =================================================================
          EXACTNESS (#exact) — PIXEL FOR PIXEL
          ================================================================= -->
-    <section class="band cont exact-band" id="exact">
+    <section class="band cont" id="exact">
 
       <div class="wrap">
         <div class="exact-head">
@@ -259,11 +261,12 @@
 
         <div class="pn exact-pn">
           <div class="art exact-art">
-            <video id="exact-vid" class="vid" muted loop playsinline preload="metadata" data-media="exact.mp4" data-poster="exact.jpg" aria-label="Three strips side by side: the GPU's frame, the software rasterizer's frame, and their difference times 32, which stays black">
+            <video id="exact-vid" class="vid" muted loop playsinline preload="metadata" data-media="exact.mp4" data-poster="exact.jpg" data-media-tall="exact-tall.mp4" data-poster-tall="exact-tall.jpg" aria-label="The same turn of the camera three times: the GPU's frames, the software rasterizer's frames, and their difference times 32, which stays black">
             </video>
           </div>
+          <p class="strip exact-strip"><span>GPU</span><span>Software rasterizer</span><span>Difference × 32</span></p>
         </div>
-        <p class="readout">bpr check · 240 frames · mean 0.000 · worst 0.000</p>
+        <p class="readout">bpr check: 240 frames mean 0.000, worst 0.000 at 0</p>
         <div class="mctl" data-for="exact-vid">
           <button type="button" class="mb" data-act="play">Pause</button>
           <button type="button" class="mb" data-act="fs">Full screen</button>
@@ -394,7 +397,7 @@
         <div class="games-header-grid">
           <div class="games-header-copy">
             <h2>Tested against real games</h2>
-            <p class="intro">The aim is a renderer any PSP recomp can use, covering the GE rather than one game's needs. Each ran with <code>BPR_CHECK</code>, which compares every GPU frame with the software rasterizer's.</p>
+            <p class="intro">The aim is a renderer any PSP recomp can use, covering the GE rather than one game's needs. Each game below ran with <code>BPR_CHECK</code>, which compares every GPU frame with the software rasterizer's.</p>
 
             <div class="sum-card">
               <div class="sum-top">
@@ -423,37 +426,37 @@
           </div>
           <div class="grow">
             <div class="g-name">Kingdom Hearts Birth by Sleep</div>
-            <div class="g-desc">3D scenes.</div>
+            <div class="g-desc">3D scenes, over thousands of frames.</div>
             <div class="g-repo"><a href="https://github.com/dguillot-gh/kh-bbs-recomp" target="_blank" rel="noopener">kh-bbs-recomp</a></div>
             <div class="g-state"><span class="pill matched"><svg width="9" height="9" aria-hidden="true"><use href="#star4"/></svg>Matched</span></div>
           </div>
           <div class="grow">
             <div class="g-name">Monster Hunter Freedom Unite</div>
-            <div class="g-desc">3D scenes.</div>
+            <div class="g-desc">3D scenes, over thousands of frames.</div>
             <div class="g-repo"><a href="https://github.com/PateeerQ/FreedomUniteRecomp" target="_blank" rel="noopener">FreedomUniteRecomp</a></div>
             <div class="g-state"><span class="pill matched"><svg width="9" height="9" aria-hidden="true"><use href="#star4"/></svg>Matched</span></div>
           </div>
           <div class="grow">
             <div class="g-name">Valkyria Chronicles II</div>
-            <div class="g-desc">Into a battle.</div>
+            <div class="g-desc">Into a battle, over thousands of frames.</div>
             <div class="g-repo"><a href="https://github.com/amritadyne/gallian-chronicles" target="_blank" rel="noopener">gallian-chronicles</a></div>
             <div class="g-state"><span class="pill matched"><svg width="9" height="9" aria-hidden="true"><use href="#star4"/></svg>Matched</span></div>
           </div>
           <div class="grow">
             <div class="g-name">Valkyria Chronicles 3</div>
-            <div class="g-desc">3D scenes.</div>
+            <div class="g-desc">3D scenes, over thousands of frames.</div>
             <div class="g-repo"><a href="https://github.com/amritadyne/gallian-chronicles" target="_blank" rel="noopener">gallian-chronicles</a></div>
             <div class="g-state"><span class="pill matched"><svg width="9" height="9" aria-hidden="true"><use href="#star4"/></svg>Matched</span></div>
           </div>
           <div class="grow">
             <div class="g-name">Phantasy Star Portable 2 Infinity</div>
-            <div class="g-desc">The opening screens.</div>
+            <div class="g-desc">The opening screens, over 1,320 frames.</div>
             <div class="g-repo"><a href="https://github.com/zmbkilla/PSP2I_Recomp" target="_blank" rel="noopener">PSP2I_Recomp</a></div>
             <div class="g-state"><span class="pill matched"><svg width="9" height="9" aria-hidden="true"><use href="#star4"/></svg>Matched</span></div>
           </div>
         </div>
 
-        <p class="note">Phantasy Star Portable 2 Infinity's run was 1,320 frames; the runs in Kingdom Hearts, Monster Hunter and both Valkyria Chronicles went from about 5,000 to 22,000 frames each. What the runs found was fixed for every game: the Vulkan fallback when a Direct3D 12 device can't be made, pictures and depth over the same bytes copied back in draw order, a target's new layout handled on the GPU, and depth under a GPU-packed texture no longer read back. In Valkyria Chronicles II's battles the GPU path waits on no read-backs (the worst frame took 12 ms).</p>
+        <p class="note">The runs in Kingdom Hearts, Monster Hunter and both Valkyria Chronicles went from about 5,000 to 22,000 frames each. What the runs found was fixed for every game: the Vulkan fallback when a Direct3D 12 device can't be made, pictures and depth over the same bytes copied back in draw order, a target's new layout handled on the GPU, and depth under a GPU-packed texture no longer read back. In Valkyria Chronicles II's battles the GPU path waits on no read-backs (the worst frame took 12 ms).</p>
       </div>
     </section>
 
@@ -469,7 +472,7 @@
             <div class="code-card">
               <div class="code-bar">
                 <span class="code-title">bpr/bpr.h · host integration</span>
-                <button type="button" class="copy-btn" id="cp">Copy</button>
+                <button type="button" class="copy-btn" id="cp" aria-live="polite">Copy</button>
               </div>
               <pre id="code"><span class="c">/* before the game draws anything */</span>
 <span class="k">#include</span> <span class="q">"bpr/bpr.h"</span>
@@ -512,8 +515,8 @@ bpr_backend_smooth(0);         <span class="c">/* frames in between: off */</spa
                   <dd>Cycles sharp bilinear, nearest and linear</dd>
                 </div>
                 <div class="ref-row">
-                  <dt><kbd>F3</kbd></dt>
-                  <dd>Cycles the look: none, CRT, LCD</dd>
+                  <dt><button type="button" class="key" id="look" aria-label="F3: change this page's look"><kbd>F3</kbd></button></dt>
+                  <dd>Cycles the look: none, CRT, LCD. It works on this page too.</dd>
                 </div>
               </dl>
             </div>
@@ -635,6 +638,7 @@ bpr_backend_smooth(0);         <span class="c">/* frames in between: off */</spa
 
         <div class="rel-grid">
           <article class="rel-card latest">
+            <span class="rel-body" aria-hidden="true"></span>
             <header class="rel-head">
               <div class="rel-ver">
                 <a href="https://github.com/vVKamiVv/BaiserPortableRenderer/releases/tag/v0.3.4" target="_blank" rel="noopener">0.3.4</a>
@@ -648,6 +652,7 @@ bpr_backend_smooth(0);         <span class="c">/* frames in between: off */</spa
           </article>
 
           <article class="rel-card">
+            <span class="rel-body" aria-hidden="true"></span>
             <header class="rel-head">
               <div class="rel-ver">
                 <a href="https://github.com/vVKamiVv/BaiserPortableRenderer/releases/tag/v0.3.3" target="_blank" rel="noopener">0.3.3</a>
@@ -660,6 +665,7 @@ bpr_backend_smooth(0);         <span class="c">/* frames in between: off */</spa
           </article>
 
           <article class="rel-card">
+            <span class="rel-body" aria-hidden="true"></span>
             <header class="rel-head">
               <div class="rel-ver">
                 <a href="https://github.com/vVKamiVv/BaiserPortableRenderer/releases/tag/v0.3.2" target="_blank" rel="noopener">0.3.2</a>
@@ -673,6 +679,7 @@ bpr_backend_smooth(0);         <span class="c">/* frames in between: off */</spa
           </article>
 
           <article class="rel-card">
+            <span class="rel-body" aria-hidden="true"></span>
             <header class="rel-head">
               <div class="rel-ver">
                 <a href="https://github.com/vVKamiVv/BaiserPortableRenderer/releases/tag/v0.3.1" target="_blank" rel="noopener">0.3.1</a>
@@ -686,6 +693,7 @@ bpr_backend_smooth(0);         <span class="c">/* frames in between: off */</spa
           </article>
 
           <article class="rel-card">
+            <span class="rel-body" aria-hidden="true"></span>
             <header class="rel-head">
               <div class="rel-ver">
                 <a href="https://github.com/vVKamiVv/BaiserPortableRenderer/releases/tag/v0.3.0" target="_blank" rel="noopener">0.3.0</a>
@@ -701,63 +709,72 @@ bpr_backend_smooth(0);         <span class="c">/* frames in between: off */</spa
               <li>This website's violet and gold design.</li>
             </ul>
           </article>
-
-          <article class="rel-card">
-            <header class="rel-head">
-              <div class="rel-ver">
-                <a href="https://github.com/vVKamiVv/BaiserPortableRenderer/releases/tag/v0.2.0" target="_blank" rel="noopener">0.2.0</a>
-              </div>
-              <time datetime="2026-12-11">Dec 11, 2026</time>
-            </header>
-            <ul>
-              <li>Widescreen, opt-in: more of the scene at 21:9 or 32:9, the HUD kept in shape or pinned to the edges.</li>
-              <li>Window passes, opt-in: FXAA, sharpening, and CRT or LCD looks.</li>
-              <li>Texture upscaling without a pack, opt-in, filtered off the game's thread.</li>
-              <li>The reverb's room no longer takes a sky or undrawn walls for open space, and its level follows the room's size.</li>
-              <li>This website, with sliders to compare.</li>
-            </ul>
-          </article>
-
-          <article class="rel-card">
-            <header class="rel-head">
-              <div class="rel-ver">
-                <a href="https://github.com/vVKamiVv/BaiserPortableRenderer/releases/tag/v0.1.2" target="_blank" rel="noopener">0.1.2</a>
-              </div>
-              <time datetime="2026-12-10">Dec 10, 2026</time>
-            </header>
-            <ul>
-              <li>Text, menus and logos drawn larger keep sharp edges with no thin lines.</li>
-              <li>The reverb's room comes from rays through everything already drawn, not only the view.</li>
-            </ul>
-          </article>
-
-          <article class="rel-card">
-            <header class="rel-head">
-              <div class="rel-ver">
-                <a href="https://github.com/vVKamiVv/BaiserPortableRenderer/releases/tag/v0.1.1" target="_blank" rel="noopener">0.1.1</a>
-              </div>
-              <time datetime="2026-12-10">Dec 10, 2026</time>
-            </header>
-            <ul>
-              <li>MSAA without seams where triangles meet.</li>
-              <li>Now under the MPL 2.0.</li>
-              <li>Pipeline list: effects no longer stall the first time they appear.</li>
-              <li>Geometry-aware reverb, opt-in.</li>
-            </ul>
-          </article>
-
-          <article class="rel-card">
-            <header class="rel-head">
-              <div class="rel-ver">
-                <a href="https://github.com/vVKamiVv/BaiserPortableRenderer/releases/tag/v0.1.0" target="_blank" rel="noopener">0.1.0</a>
-              </div>
-              <time datetime="2026-12-09">Dec 9, 2026</time>
-            </header>
-            <ul>
-              <li>The first release: the GPU backend, up to 8x, MSAA, anisotropic filtering, texture packs, frames in between, SDL3 window, input and audio.</li>
-            </ul>
-          </article>
         </div>
+
+        <details class="rel-old">
+          <summary>Four earlier releases, back to 0.1.0<span class="faq-mark" aria-hidden="true"></span></summary>
+          <div class="rel-grid">
+            <article class="rel-card">
+              <span class="rel-body" aria-hidden="true"></span>
+              <header class="rel-head">
+                <div class="rel-ver">
+                  <a href="https://github.com/vVKamiVv/BaiserPortableRenderer/releases/tag/v0.2.0" target="_blank" rel="noopener">0.2.0</a>
+                </div>
+                <time datetime="2026-12-11">Dec 11, 2026</time>
+              </header>
+              <ul>
+                <li>Widescreen, opt-in: more of the scene at 21:9 or 32:9, the HUD kept in shape or pinned to the edges.</li>
+                <li>Window passes, opt-in: FXAA, sharpening, and CRT or LCD looks.</li>
+                <li>Texture upscaling without a pack, opt-in, filtered off the game's thread.</li>
+                <li>The reverb's room no longer takes a sky or undrawn walls for open space, and its level follows the room's size.</li>
+                <li>This website, with sliders to compare.</li>
+              </ul>
+            </article>
+
+            <article class="rel-card">
+              <span class="rel-body" aria-hidden="true"></span>
+              <header class="rel-head">
+                <div class="rel-ver">
+                  <a href="https://github.com/vVKamiVv/BaiserPortableRenderer/releases/tag/v0.1.2" target="_blank" rel="noopener">0.1.2</a>
+                </div>
+                <time datetime="2026-12-10">Dec 10, 2026</time>
+              </header>
+              <ul>
+                <li>Text, menus and logos drawn larger keep sharp edges with no thin lines.</li>
+                <li>The reverb's room comes from rays through everything already drawn, not only the view.</li>
+              </ul>
+            </article>
+
+            <article class="rel-card">
+              <span class="rel-body" aria-hidden="true"></span>
+              <header class="rel-head">
+                <div class="rel-ver">
+                  <a href="https://github.com/vVKamiVv/BaiserPortableRenderer/releases/tag/v0.1.1" target="_blank" rel="noopener">0.1.1</a>
+                </div>
+                <time datetime="2026-12-10">Dec 10, 2026</time>
+              </header>
+              <ul>
+                <li>MSAA without seams where triangles meet.</li>
+                <li>Now under the MPL 2.0.</li>
+                <li>Pipeline list: effects no longer stall the first time they appear.</li>
+                <li>Geometry-aware reverb, opt-in.</li>
+              </ul>
+            </article>
+
+            <article class="rel-card">
+              <span class="rel-body" aria-hidden="true"></span>
+              <header class="rel-head">
+                <div class="rel-ver">
+                  <a href="https://github.com/vVKamiVv/BaiserPortableRenderer/releases/tag/v0.1.0" target="_blank" rel="noopener">0.1.0</a>
+                </div>
+                <time datetime="2026-12-09">Dec 9, 2026</time>
+              </header>
+              <ul>
+                <li>The first release: the GPU backend, up to 8x, MSAA, anisotropic filtering, texture packs, frames in between, SDL3 window, input and audio.</li>
+              </ul>
+            </article>
+          </div>
+        </details>
 
         <p class="changelog-link">
           <a href="https://github.com/vVKamiVv/BaiserPortableRenderer/blob/main/CHANGELOG.md" target="_blank" rel="noopener">The full changelog</a>
@@ -771,7 +788,7 @@ bpr_backend_smooth(0);         <span class="c">/* frames in between: off */</spa
     <section class="band closing-band">
       <div class="wrap closing-grid">
         <div class="closing-copy">
-          <h2 class="big">Exact at 480 × 272. Up to 3840 × 2176 when you ask for it.</h2>
+          <h2 class="big">Exact at <span class="nb">480 × 272.</span> Up to <span class="nb">3840 × 2176</span> when you ask for it.</h2>
           <p class="body-copy">Built with CMake, C11 and C++17, and tested in CI on Windows, Linux and macOS.</p>
         </div>
 
@@ -798,6 +815,7 @@ bpr_backend_smooth(0);         <span class="c">/* frames in between: off */</spa
             <span>BAISER</span>
           </a>
           <p>A GPU renderer for PSP static recompilations, built on psprecomp. Open source under the MPL-2.0.</p>
+          <a class="btn small ghost hub" href="https://vvkamivv.github.io/">TruEKami, the hub</a>
         </div>
 
         <ul class="footer-links">
@@ -814,6 +832,7 @@ bpr_backend_smooth(0);         <span class="c">/* frames in between: off */</spa
   </footer>
 
   <script src="app.js"></script>
+  <script src="effects.js"></script>
   <script src="b.js"></script>
 </body>
 </html>
