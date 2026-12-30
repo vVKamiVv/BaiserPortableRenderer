@@ -254,7 +254,7 @@
           <div class="exact-copy">
             <h2 class="big">Pixel for pixel.</h2>
             <p class="intro">At the PSP's resolution the GPU's frames equal <code>psprecomp</code>'s software rasterizer on every pixel. The difference, multiplied by 32, stays black for the whole turn of the camera.</p>
-            <p class="body-copy">It follows the software's rules, not the GPU's: the GE's 7/16 sample point, integer edge functions, 1/16 bilinear weights, depth rounded to 16 bits, dither and the colour test.</p>
+            <p class="body-copy">It follows the software's rules, not the GPU's: the GE's 7/16 sample point, integer edge functions, 1/16 bilinear weights, depth rounded to 16 bits, dither and the colour test. One known exception: on AMD's integrated Radeon with Direct3D 12, 30 of the demo's 120 frames differ in 1 to 4 bytes each, by at most 4 of 255.</p>
           </div>
 
         </div>
@@ -297,7 +297,7 @@
             <div class="slist">
               <div class="srow" data-status="done">
                 <div class="s-name">GPU drawing at the PSP's size</div>
-                <div class="s-desc">Exact against the software rasterizer on every pixel in the demo and the games' checked scenes.</div>
+                <div class="s-desc">Exact against the software rasterizer in the demo and the games' checked scenes on an NVIDIA GPU. One known exception, on AMD's integrated Radeon: a few bytes in some of the demo's frames.</div>
                 <div class="s-code"><code>bpr_backend.init(480, 272)</code></div>
                 <div class="s-state"><span class="pill done">Done</span></div>
               </div>
