@@ -40,7 +40,7 @@ typedef struct {
 enum { BPR_EX_ON = 1, BPR_EX_GOURAUD = 2, BPR_EX_PERSP = 4, BPR_EX_PROJ = 8, BPR_EX_SPRITE = 16,
        BPR_EX_COVER = 32, BPR_EX_EDGES = 6, BPR_EX_WIDE = 512, BPR_EX_FLAT = 1024 };
 
-/* One GPU vertex, 180 bytes, as shaders/ge.hlsl reads it. */
+/* One GPU vertex, 184 bytes, as shaders/ge.hlsl reads it. */
 typedef struct {
     float pos[4];       /* clip space for a target tw x th pixels */
     float col[4];       /* 0..255 */
