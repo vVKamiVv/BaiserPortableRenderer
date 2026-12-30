@@ -34,14 +34,15 @@ compare it side by side, on the [website](https://vvkamivv.github.io/BaiserPorta
 
 ![The GPU's frames, the software rasterizer's and their difference](docs/media/exact.gif)
 
-At the PSP's resolution the GPU's frames equal the software rasterizer's pixel for pixel: the
-difference, times 32, stays black for the whole turn.
+At the PSP's resolution the GPU's frames in this recording equal the software rasterizer's pixel for
+pixel: the difference, times 32, stays black for the whole turn. The status table below names the
+one known exception.
 
 ## Status
 
 | Area | State |
 |---|---|
-| GPU drawing at the PSP's size | Done. Without MSAA, full colour, anisotropic filtering or a texture pack, exact against the software rasterizer on every pixel in the demo and the games' checked scenes |
+| GPU drawing at the PSP's size | Done. Without MSAA, full colour, anisotropic filtering or a texture pack, exact against the software rasterizer in the demo and the games' checked scenes on an NVIDIA GPU with Direct3D 12. One known exception: on AMD's integrated Radeon with Direct3D 12, 30 of the demo's 120 frames differ in 1 to 4 bytes each, by at most 4 of 255 |
 | Higher resolution, MSAA, full colour | Done: up to 8x, 2 to 8 samples, no dithering or 16-bit rounding (`bpr_backend_options`) |
 | Anisotropic filtering | Done: up to 16 samples (`bpr_backend_anisotropy`) |
 | Frames in between | Done, opt-in (`bpr_backend_smooth`): a frame drawn again matches the game's exactly; one moved on by a camera hook differs from the game's next by a mean of 0.1 to 0.8 per colour channel (0 to 255) |
@@ -616,8 +617,8 @@ the room constant), figures from a recorded play.
 Tried also in a local God of War: Chains of Olympus build, whose runtime is its own (not
 psprecomp): it links `src/acoustics.c` alone and hands it its opaque 3D draws and SAS mix. At about
 one unit to the metre (from the size of its characters), the fields of its first level read 26 to
-41 m and 60 to 77% open, its throne room 17 m and about a fifth open with a 1.35 s decay, and a
-hallway 10 m and closed. The game never turns the SAS reverb on, so that test sends a share of the
+41 m and 60 to 77% open, its throne room 17 m and 12% open with a 1.6 s decay, and a hallway 10 m
+and closed. The game never turns the SAS reverb on, so that test sends a share of the
 sound effects (not the music) through it instead.
 
 The feature is complete for now, opt-in and not yet shipped in a game. What it leaves open:

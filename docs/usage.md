@@ -469,7 +469,7 @@ the first texture to filter. The game's thread never waits for them:
   size until it stays unchanged for 30 frames, since filtering it every frame would cost too much.
 - If no worker thread can be made, upscaling stays off for the rest of the run, and BPR logs it.
 
-Measured cost, at commit e0e0a88: Kingdom Hearts Birth by Sleep at 3x scale, with
+Measured cost, at commit 509e0bf: Kingdom Hearts Birth by Sleep at 3x scale, with
 `BPR_UPSCALE=3` and widescreen, ran 4,206 game frames in 110 s, against 4,251 without either.
 
 Left at the game's size:
@@ -630,7 +630,7 @@ with commit 6d4e8a1; before it, a game without a hook had no reverb.
 The reverb's level against the direct sound follows the room constant (Sabine's reverberant
 field, from the surface around the listener at the room's size and its absorption, with open
 directions absorbing everything): a small closed room sounds loud, a big hall quieter, open ground
-nearly dry. Measured at commit e0e0a88 in Monster Hunter Freedom Unite, the village's reverb
+nearly dry. Measured at commit 509e0bf in Monster Hunter Freedom Unite, the village's reverb
 sits about 20 dB under the house's.
 
 **What it cannot know** is what the game never draws:
